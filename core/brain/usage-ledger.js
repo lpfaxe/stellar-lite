@@ -34,8 +34,24 @@ export function openaiUsageToBuckets(raw = {}) {
 
 export class UsageLedger {
   constructor(stateDir, cfg = {}) {
+    this.stateDir = stateDir;
     this.file = path.join(stateDir, 'token-usage.jsonl');
     this.cfg = cfg;
+    this._summaryCache = null;
+  }
+
+  monthFile(at = Date.now()) {
+    const d = new Date(at);
+    const ym = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+    return path.join(this.stateDir, `token-usage-${ym}.jsonl`);
+  }
+
+  _recentFiles(now = Date.now()) {
+    const d = new Date(now);
+    const curMonth = this.monthFile(now);
+    const prevDate = new Date(d.getFullYear(), d.getMonth() - 1, 1);
+    const prevMonth = this.monthFile(prevDate.getTime());
+    return [...new Set([prevMonth, curMonth, this.file])];
   }
 
   record({ sessionKey = 'unknown', category = 'other', peerId = '', model = 'dsv4.1', usage = {}, at = Date.now() } = {}) {
@@ -60,15 +76,17 @@ export class UsageLedger {
       },
     };
     try {
-      fs.mkdirSync(path.dirname(this.file), { recursive: true });
-      fs.appendFileSync(this.file, JSON.stringify(entry) + '\n', 'utf8');
+      const targetFile = this.monthFile(at);
+      fs.mkdirSync(path.dirname(targetFile), { recursive: true });
+      fs.appendFileSync(targetFile, JSON.stringify(entry) + '\n', 'utf8');
     } catch {}
+    this._summaryCache = null;
     return entry;
   }
 
-  readAll() {
-    if (!fs.existsSync(this.file)) return [];
-    const lines = fs.readFileSync(this.file, 'utf8').trim().split(/\r?\n/).filter(Boolean);
+  _readFileLines(filePath) {
+    if (!fs.existsSync(filePath)) return [];
+    const lines = fs.readFileSync(filePath, 'utf8').trim().split(/\r?\n/).filter(Boolean);
     const out = [];
     for (const line of lines) {
       try { out.push(JSON.parse(line)); } catch {}
@@ -76,9 +94,22 @@ export class UsageLedger {
     return out;
   }
 
-  todaySummary(now = Date.now()) {
+  readAll(now = Date.now()) {
+    const out = [];
+    for (const file of this._recentFiles(now)) {
+      out.push(...this._readFileLines(file));
+    }
+    return out;
+  }
+
+  todaySummary(now = Date.now(), { fresh = false } = {}) {
     const today = localDayKey(now);
-    const rows = this.readAll().filter((r) => r.day === today);
+    if (!fresh && this._summaryCache && this._summaryCache.day === today && Math.abs(now - this._summaryCache.at) < 30_000) {
+      return this._summaryCache.summary;
+    }
+
+    const allRows = this.readAll(now);
+    const rows = allRows.filter((r) => r.day === today);
     const byCategory = { qq: 0, bili: 0, other: 0 };
     const bySession = {};
     const byPeer = {};
@@ -104,7 +135,7 @@ export class UsageLedger {
 
     const hourly = Array.from({ length: 24 }, (_, h) => ({ hour: h, costCny: 0, tokens: 0 }));
     const cutoff = now - 24 * 3600 * 1000;
-    for (const r of this.readAll()) {
+    for (const r of allRows) {
       if (r.at >= cutoff && Number.isInteger(r.hour) && hourly[r.hour]) {
         hourly[r.hour].costCny += Number(r.costCny) || 0;
         hourly[r.hour].tokens += Number(r.tokens) || 0;
@@ -116,7 +147,7 @@ export class UsageLedger {
     const nowRates = ratesAt(this.cfg.model?.model || 'dsv4.1', now, DEFAULT_PRICE_TABLE);
     const dailyLimit = Number(this.cfg.budget?.dailyCny) || 15;
 
-    return {
+    const summary = {
       day: today,
       totalCostCny: Number(totalCost.toFixed(4)),
       dailyLimitCny: dailyLimit,
@@ -132,6 +163,8 @@ export class UsageLedger {
       peakNote: peakNote(DEFAULT_PRICE_TABLE),
       turns: rows.length,
     };
+    this._summaryCache = { day: today, at: now, summary };
+    return summary;
   }
 
   checkBudget(category = 'other', peerId = '') {

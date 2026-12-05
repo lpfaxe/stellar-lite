@@ -128,7 +128,7 @@ function normalizeFunctions(functions) {
   if (list.length > MAX_FUNCTIONS) throw new DiagramError('TOO_MANY_FUNCTIONS', '最多同时画 ' + MAX_FUNCTIONS + ' 条函数', '把不重要的曲线去掉，或分成两张图。');
   return list.map((raw, i) => {
     const item = typeof raw === 'string' ? { expression: raw } : (raw || {});
-    const expression = String(item.expression ?? '').trim();
+    const expression = String(item.expression ?? item.expr ?? '').trim();
     if (!expression) throw new DiagramError('EMPTY_EXPRESSION', '第 ' + (i + 1) + ' 条函数没有表达式', '例如 expression: "x^2 - 1"');
     let compiled;
     try { compiled = compileExpression(expression, { variables: ['x'] }); }
@@ -165,7 +165,10 @@ function normalizeFunctions(functions) {
  */
 export function plotFunction(options = {}) {
   const { width, height } = normalizePlotSize(options.width, options.height);
-  const fns = normalizeFunctions(options.functions);
+  const rawFunctions = options.functions ?? (options.expression || options.expr
+    ? [{ expression: options.expression || options.expr, label: options.label, domain: options.domain }]
+    : []);
+  const fns = normalizeFunctions(rawFunctions);
   const expressions = fns.map((f) => f.expression);
   const xRange = normalizeRange(options.xRange, 'xRange', defaultXRange(expressions));
   if (xRange[1] - xRange[0] > 1e6) throw new DiagramError('RANGE_TOO_LARGE', 'xRange 跨度太大', '跨度不要超过 1e6。');

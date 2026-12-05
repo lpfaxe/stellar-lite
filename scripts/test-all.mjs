@@ -628,7 +628,7 @@ await testCase('10. OneBot 多号隔离 (targetUin) 与 allowAllWhenEmpty=false 
   const obSrv = http.createServer(async (req, res) => {
     res.writeHead(200, { 'content-type': 'application/json' });
     if (req.url === '/get_login_info') {
-      res.end(JSON.stringify({ status: 'ok', retcode: 0, data: { user_id: 1000000002, nickname: 'Cetus' } }));
+      res.end(JSON.stringify({ status: 'ok', retcode: 0, data: { user_id: 2700564690, nickname: 'Cetus' } }));
     } else if (req.url === '/get_status') {
       res.end(JSON.stringify({ status: 'ok', retcode: 0, data: { online: true, good: true } }));
     } else {
@@ -638,14 +638,14 @@ await testCase('10. OneBot 多号隔离 (targetUin) 与 allowAllWhenEmpty=false 
   await new Promise((r) => obSrv.listen(0, '127.0.0.1', r));
   const obPort = obSrv.address().port;
   try {
-    const matchCfg = { snowluma: { enabled: true, targetUin: '1000000002', httpUrl: `http://127.0.0.1:${obPort}`, httpToken: 'tk1' } };
+    const matchCfg = { snowluma: { enabled: true, targetUin: '2700564690', httpUrl: `http://127.0.0.1:${obPort}`, httpToken: 'tk1' } };
     const obMatch = new OneBotClient(() => matchCfg);
     const st1 = await obMatch.checkLoginStatus({ fresh: true });
     assert.equal(st1.loggedIn, true);
-    assert.equal(st1.uin, '1000000002');
+    assert.equal(st1.uin, '2700564690');
     assert.equal(st1.nickname, 'Cetus');
 
-    const mismatchCfg = { snowluma: { enabled: true, targetUin: '1000000003', httpUrl: `http://127.0.0.1:${obPort}`, httpToken: 'tk1' } };
+    const mismatchCfg = { snowluma: { enabled: true, targetUin: '1000000002', httpUrl: `http://127.0.0.1:${obPort}`, httpToken: 'tk1' } };
     const obMis = new OneBotClient(() => mismatchCfg);
     const st2 = await obMis.checkLoginStatus({ fresh: true });
     assert.equal(st2.loggedIn, false, 'targetUin 不匹配时禁止串号判定为已登录');
@@ -655,7 +655,7 @@ await testCase('10. OneBot 多号隔离 (targetUin) 与 allowAllWhenEmpty=false 
       getConfig: () => ({
         ownerQQ: '1000000001',
         selfName: 'Cetus',
-        snowluma: { enabled: true, targetUin: '1000000002' },
+        snowluma: { enabled: true, targetUin: '2700564690' },
         qq: { enabled: true, allowAllWhenEmpty: false, allowPrivates: [], allowGroups: [] },
       }),
       socialStore: app.socialStore,
@@ -664,7 +664,7 @@ await testCase('10. OneBot 多号隔离 (targetUin) 与 allowAllWhenEmpty=false 
       eventBus: app.eventBus,
       logger: app.logger,
     });
-    wsTrig.selfId = '1000000002';
+    wsTrig.selfId = '2700564690';
     wsTrig.ingestEvent = async (m) => { ingested.push(m); return { woken: true }; };
 
     // 非主人私聊应被忽略
@@ -998,11 +998,11 @@ await testCase('16. Windows 系统进程托管与 Watchdog 契约校验', async 
   const { isStellarLiteProcessCmd, computeBackoffMs, shouldStopByFlag } = await import('./keepalive-watchdog.mjs');
   const { getAutostartStatus } = await import('./service-ctl.mjs');
 
-  assert.equal(isStellarLiteProcessCmd('"C:\\Program Files\\nodejs\\node.exe" C:\\Apps\\stellar-lite\\index.js'), true);
-  assert.equal(isStellarLiteProcessCmd('node C:/Apps/stellar-lite/scripts/keepalive-watchdog.mjs'), true);
-  assert.equal(isStellarLiteProcessCmd('node C:\\Apps\\stellar\\index.js'), false, '绝不误匹配原版 Stellar');
+  assert.equal(isStellarLiteProcessCmd('"C:\\Program Files\\nodejs\\node.exe" D:\\桌面\\AGY\\stellar-lite\\index.js'), true);
+  assert.equal(isStellarLiteProcessCmd('node D:/桌面/AGY/stellar-lite/scripts/keepalive-watchdog.mjs'), true);
+  assert.equal(isStellarLiteProcessCmd('node d:\\桌面\\Dsh\\Robot\\stellar\\index.js'), false, '绝不误匹配原版 Stellar');
   assert.equal(isStellarLiteProcessCmd('node D:\\SnowLuma\\index.js'), false, '绝不误匹配 SnowLuma');
-  assert.equal(isStellarLiteProcessCmd('node C:\\Apps\\stellar-publish\\index.js'), false);
+  assert.equal(isStellarLiteProcessCmd('node d:\\桌面\\Dsh\\Robot\\stellar-publish\\index.js'), false);
 
   const now = Date.now();
   assert.equal(computeBackoffMs([now - 5000, now - 2000], { now }), 3000);
@@ -1127,23 +1127,23 @@ await testCase('17. QQ 通讯录一键同步、白名单开关与失败路径透
 
 await testCase('18. 聊天限制：AI 账号互呛止损、主人豁免、小时/日上限与入队计数', async () => {
   const base = new Date(2026, 11, 5, 23, 0, 0).getTime();
-  const g = normalizeChatGuard({ maxRepliesPerHour: 0, maxRepliesPerDay: -3, botPeers: [1000000003, ' 1000000002 ', ''], botMaxRepliesPerHour: 999 });
+  const g = normalizeChatGuard({ maxRepliesPerHour: 0, maxRepliesPerDay: -3, botPeers: [1000000002, ' 2700564690 ', ''], botMaxRepliesPerHour: 999 });
   assert.equal(g.maxRepliesPerHour, 1);
   assert.equal(g.maxRepliesPerDay, 1);
   assert.equal(g.botMaxRepliesPerHour, 100);
-  assert.deepEqual(g.botPeers, ['1000000003', '1000000002']);
+  assert.deepEqual(g.botPeers, ['1000000002', '2700564690']);
 
-  const guardCfg = { botPeers: ['1000000003'], botMaxRepliesPerHour: 3, botMinGapMs: 120000 };
-  assert.equal(evaluateChatGuard({ key: 'private:1000000003', times: [], now: base, guard: guardCfg }).allowed, true);
-  const gap = evaluateChatGuard({ key: 'private:1000000003', times: [base - 5000], now: base, guard: guardCfg });
+  const guardCfg = { botPeers: ['1000000002'], botMaxRepliesPerHour: 3, botMinGapMs: 120000 };
+  assert.equal(evaluateChatGuard({ key: 'private:1000000002', times: [], now: base, guard: guardCfg }).allowed, true);
+  const gap = evaluateChatGuard({ key: 'private:1000000002', times: [base - 5000], now: base, guard: guardCfg });
   assert.equal(gap.allowed, false);
   assert.equal(gap.code, 'chat_guard.bot_min_gap');
   assert.ok(gap.error && gap.hint, '失败路径必须同时给 error 和 hint');
   const hour = evaluateChatGuard({
-    key: 'private:1000000003',
+    key: 'private:1000000002',
     times: [base - 50 * 60000, base - 40 * 60000, base - 30 * 60000],
     now: base,
-    guard: { botPeers: ['1000000003'], botMaxRepliesPerHour: 3, botMinGapMs: 0 },
+    guard: { botPeers: ['1000000002'], botMaxRepliesPerHour: 3, botMinGapMs: 0 },
   });
   assert.equal(hour.allowed, false);
   assert.equal(hour.code, 'chat_guard.bot_hour_limit');
@@ -1151,8 +1151,8 @@ await testCase('18. 聊天限制：AI 账号互呛止损、主人豁免、小时
 
   const dayGuard = { maxRepliesPerHour: 100, maxRepliesPerDay: 8 };
   const day = evaluateChatGuard({
-    key: 'group:2000000001',
-    uin: '1000000004',
+    key: 'group:1132808329',
+    uin: '3909220047',
     times: [0, 1, 2, 3, 4, 5, 6, 7].map((i) => base - i * 2.5 * 3600000),
     now: base,
     guard: dayGuard,
@@ -1160,16 +1160,474 @@ await testCase('18. 聊天限制：AI 账号互呛止损、主人豁免、小时
   assert.equal(day.allowed, false);
   assert.equal(day.code, 'chat_guard.day_limit');
 
-  let cfg = { qq: { chatGuard: { botPeers: ['1000000003'], botMaxRepliesPerHour: 2, botMinGapMs: 0 } } };
+  let cfg = { qq: { chatGuard: { botPeers: ['1000000002'], botMaxRepliesPerHour: 2, botMinGapMs: 0 } } };
   const cg = new ChatGuard(() => cfg);
-  assert.equal(cg.allow({ key: 'private:1000000003', userId: '1000000003', now: base }).allowed, true);
-  cg.note('private:1000000003', base - 60000);
-  cg.note('private:1000000003', base - 30000);
-  const blocked = cg.allow({ key: 'private:1000000003', userId: '1000000003', now: base });
+  assert.equal(cg.allow({ key: 'private:1000000002', userId: '1000000002', now: base }).allowed, true);
+  cg.note('private:1000000002', base - 60000);
+  cg.note('private:1000000002', base - 30000);
+  const blocked = cg.allow({ key: 'private:1000000002', userId: '1000000002', now: base });
   assert.equal(blocked.allowed, false);
   assert.equal(blocked.code, 'chat_guard.bot_hour_limit');
   assert.equal(cg.allow({ key: 'private:1000000001', userId: '1000000001', isOwner: true, now: base }).allowed, true);
-  assert.equal(cg.status('private:1000000003').hourCount, 2);
+  assert.equal(cg.status('private:1000000002').hourCount, 2);
+});
+
+await testCase('19. Cetus 功能修复回归：B站游客 WBI/Cookie、Bing 原图提取、绘图渲染与抖音文本入参', async () => {
+  const { mergeBiliCookie, extractBiliWbiKey } = await import('../tools/bili/api.js');
+  const { createMediaTool, extractBingImageUrls } = await import('../tools/media/index.js');
+  const { plotFunction } = await import('../tools/media/diagram/function-plot.js');
+  const { renderSvgToPng } = await import('../tools/media/diagram/render.js');
+
+  // 1) B站游客 Cookie 合并与未登录 nav wbi_img 提取
+  assert.equal(mergeBiliCookie('', 'buvid3=abc; buvid4=def'), 'buvid3=abc; buvid4=def');
+  assert.equal(mergeBiliCookie('SESSDATA=x; buvid3=old', 'buvid3=new'), 'SESSDATA=x; buvid3=old');
+  assert.equal(mergeBiliCookie('SESSDATA=x', 'buvid3=new; buvid4=b4'), 'SESSDATA=x; buvid3=new; buvid4=b4');
+  const wbiKey = extractBiliWbiKey({
+    wbi_img: {
+      img_url: 'https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png',
+      sub_url: 'https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png',
+    },
+  });
+  assert.match(wbiKey, /^[a-zA-Z0-9]{32}$/);
+
+  // 2) Bing 原图提取与站点图标过滤
+  const sampleHtml = [
+    '<meta property="og:image" content="http://www.bing.com/sa/simg/facebook_sharing_5.png">',
+    '<a m="murl&quot;:&quot;https://cdn.example.com/cat.jpg?a=1&amp;b=2&quot;"></a>',
+  ].join('\n');
+  assert.deepEqual(extractBingImageUrls(sampleHtml, 5), ['https://cdn.example.com/cat.jpg?a=1&b=2']);
+
+  // 3) 函数图简写 expr 支持与 @resvg/resvg-js index.js 渲染落盘
+  const fnSvg = plotFunction({ expr: 'sin(x)' });
+  assert.ok(fnSvg.svg.startsWith('<svg'));
+  const rendered = await renderSvgToPng(fnSvg.svg, { width: fnSvg.width, prefix: 'test19', prune: false });
+  try {
+    assert.ok(rendered.bytes > 500);
+    const sig = fs.readFileSync(rendered.file).subarray(0, 4);
+    assert.deepEqual([...sig], [0x89, 0x50, 0x4e, 0x47]);
+  } finally {
+    try { fs.unlinkSync(rendered.file); } catch {}
+    try { fs.unlinkSync(rendered.svgFile); } catch {}
+  }
+
+  // 4) douyin_read 支持 args.text 分享文案解析
+  const mediaExec = createMediaTool({ paths: app.paths });
+  await assert.rejects(
+    () => mediaExec({ action: 'douyin_read', text: '分享链接 https://example.com/test' }),
+    /仅允许 douyin\.com/,
+  );
+
+  // 5) bili.focus 搜索结果解析与选题契约
+  const { FOCUS_TOPICS, parseSearchItem, selectFocusPicks } = await import('../tools/bili/focus-core.mjs');
+  const focusNow = new Date();
+  const parsedFocus = parseSearchItem({
+    bvid: 'BV1xx411c7mD',
+    title: 'DeepSeek 最新 AI 大模型架构解析',
+    author: 'TestUP',
+    duration: '3:00',
+    pubdate: Math.floor(focusNow.getTime() / 1000) - 3600,
+    play: 10000,
+    danmaku: 50,
+    description: 'DeepSeek AI 智能体实测',
+  }, FOCUS_TOPICS[0], focusNow);
+  const focusPicks = selectFocusPicks(parsedFocus ? [parsedFocus] : [], { n: 3, perTopic: 1, now: focusNow });
+  assert.equal(focusPicks.length, 1);
+  assert.equal(focusPicks[0].bv, 'BV1xx411c7mD');
+});
+
+await testCase('20. REL-1 / REL-2：模型有限重试、失败可见、Outbox 兜底与回合分段落盘', async () => {
+  const { LlmClient } = await import('../core/brain/llm-client.js');
+  const { AgentLoop } = await import('../core/brain/agent-loop.js');
+  const origFetch = globalThis.fetch;
+  try {
+    let nCalls = 0;
+    globalThis.fetch = async () => {
+      nCalls += 1;
+      if (nCalls <= 2) return new Response('upstream busy', { status: 500 });
+      return new Response(JSON.stringify({
+        model: 'dsv4.1',
+        choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: '重试成功' } }],
+        usage: { prompt_tokens: 10, completion_tokens: 4 },
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    };
+    const fastClient = new LlmClient(app.getConfig(), app.logger);
+    const okRes = await fastClient.chat({ messages: [{ role: 'user', content: 'hi' }], retryDelaysMs: [1, 1] });
+    assert.equal(okRes.attempts, 3);
+    assert.equal(okRes.message.content, '重试成功');
+
+    // 三次全 500：AgentLoop 返回结构化失败、写 last-turn-failure.json、推 outbox、并持久化本轮 user 消息
+    globalThis.fetch = async () => new Response('down', { status: 500 });
+    const fastLoop = new AgentLoop({
+      paths: app.paths,
+      getConfig: app.getConfig,
+      memoryService: app.memoryService,
+      socialStore: app.socialStore,
+      sessionStore: app.sessionStore,
+      usageLedger: app.usageLedger,
+      turnTraceStore: app.turnTraceStore,
+      registry: app.registry,
+      llmClient: {
+        chat: (opts) => fastClient.chat({ ...opts, retryDelaysMs: [1, 1] }),
+      },
+      logger: app.logger,
+      outboxPush: (e) => app.outbox.push(e),
+    });
+    const outboxBefore = app.outbox.list().length;
+    const failRes = await fastLoop.run({
+      sessionKey: 'qq:private:retrytest',
+      conversationKey: 'private:retrytest',
+      category: 'qq',
+      audience: 'group',
+      isOwner: false,
+      trusted: false,
+      eventSummary: '测试模型断流兜底',
+    });
+    assert.equal(failRes.ok, false);
+    assert.equal(failRes.code, 'model.upstream_failed');
+    assert.ok(failRes.hint && failRes.attempts === 3);
+    assert.ok(app.agentLoop.getLastFailure()?.code === 'model.upstream_failed');
+    assert.equal(app.outbox.list().length, outboxBefore + 1);
+    const savedSess = app.sessionStore.load('qq:private:retrytest');
+    assert.ok(savedSess.messages.some((m) => m.role === 'user' && String(m.content).includes('测试模型断流兜底')), '失败回合 user 消息必须已落盘');
+
+    // REL-2: 模拟第 2 轮模型抛错时，第 1 轮工具调用与本轮 user 消息仍完整保留在会话文件中
+    let round2Attempt = 0;
+    const round2Loop = new AgentLoop({
+      paths: app.paths,
+      getConfig: app.getConfig,
+      memoryService: app.memoryService,
+      socialStore: app.socialStore,
+      sessionStore: app.sessionStore,
+      usageLedger: app.usageLedger,
+      turnTraceStore: app.turnTraceStore,
+      registry: app.registry,
+      llmClient: {
+        chat: async () => {
+          round2Attempt += 1;
+          if (round2Attempt === 1) {
+            return {
+              model: 'dsv4.1',
+              attempts: 1,
+              finishReason: 'tool_calls',
+              usage: { prompt_tokens: 100, completion_tokens: 20 },
+              message: {
+                role: 'assistant',
+                content: null,
+                tool_calls: [{ id: 'tc_r2', type: 'function', function: { name: 'tool_help', arguments: '{"topic":"qq"}' } }],
+              },
+            };
+          }
+          throw Object.assign(new Error('round2 boom'), { code: 'model.upstream_failed', status: 502, attempts: 3 });
+        },
+      },
+      logger: app.logger,
+    });
+    const r2Fail = await round2Loop.run({
+      sessionKey: 'console:round2fail',
+      category: 'other',
+      audience: 'owner',
+      isOwner: true,
+      trusted: true,
+      eventSummary: '第二轮崩溃落盘测试',
+    });
+    assert.equal(r2Fail.ok, false);
+    const r2Sess = app.sessionStore.load('console:round2fail');
+    assert.equal(r2Sess.messages.some((m) => m.role === 'user' && String(m.content).includes('第二轮崩溃落盘测试')), true);
+    assert.equal(r2Sess.messages.some((m) => m.role === 'tool' && String(m.content).includes('QQ 工具')), true);
+
+    // 恢复真实 fetch 后验证 /api/status 暴露 lastFailure
+    globalThis.fetch = origFetch;
+    const login = await fetch(`${srv.url}/api/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ code: srv.auth.passphrase }),
+    });
+    assert.equal(login.status, 200);
+    const cookie = login.headers.get('set-cookie').split(';')[0];
+    const stRes = await (await fetch(`${srv.url}/api/status`, { headers: { cookie } })).json();
+    assert.equal(stRes.lastFailure?.code, 'model.upstream_failed');
+  } finally {
+    globalThis.fetch = origFetch;
+    app.agentLoop._clearLastFailure();
+  }
+});
+
+await testCase('21. SEC-1：allowAllWhenEmpty 默认关闭、非主人私聊不授 trusted 与工具权限收紧', async () => {
+  const ingested = [];
+  const wsStrict = new QqWsTrigger({
+    getConfig: () => ({
+      ownerQQ: '1000000001',
+      selfName: 'Cetus',
+      snowluma: { enabled: true, targetUin: '2700564690' },
+      qq: { enabled: true, allowPrivates: [], allowGroups: [] },
+    }),
+    socialStore: app.socialStore,
+    waitQueue: app.waitQueue,
+    memoryService: null,
+    eventBus: { enqueue: async (t) => ({ ok: true, task: t }) },
+    logger: app.logger,
+  });
+  wsStrict.selfId = '2700564690';
+  wsStrict.ingestEvent = async (m) => { ingested.push(m); return { woken: true }; };
+  await wsStrict._handleFrame(JSON.stringify({ post_type: 'message', message_type: 'private', user_id: 99887766, message: 'hi' }));
+  assert.equal(ingested.length, 0, '未配置 allowAllWhenEmpty 时必须默认拦截陌生人私聊');
+
+  // 白名单非主人私聊唤醒时 trusted 必须为 false
+  const enqueuedTasks = [];
+  const wsAllow = new QqWsTrigger({
+    getConfig: () => ({
+      ownerQQ: '1000000001',
+      selfName: 'Cetus',
+      snowluma: { enabled: true, targetUin: '2700564690' },
+      qq: { enabled: true, debounceMs: 0, allowAllWhenEmpty: false, allowPrivates: ['99887766'], allowGroups: [] },
+    }),
+    socialStore: app.socialStore,
+    waitQueue: app.waitQueue,
+    memoryService: null,
+    eventBus: { enqueue: async (t) => { enqueuedTasks.push(t); return { ok: true }; } },
+    logger: app.logger,
+  });
+  wsAllow.selfId = '2700564690';
+  await wsAllow.ingestEvent({ key: 'private:99887766', userId: '99887766', sender: '好友', plain: '在吗', isOwner: false });
+  assert.equal(enqueuedTasks.length, 1);
+  assert.equal(enqueuedTasks[0].trusted, false, '非主人私聊严禁自动授予 trusted');
+
+  // 非 owner / 非 trusted 调高权限工具必须被拒；即使 trusted:true 但非 owner 也不能发 B站私信/分享
+  const untrustedCtx = { isOwner: false, trusted: false, peerId: '123', conversationKey: 'private:123' };
+  await assert.rejects(() => app.registry.execute('bili', { action: 'dm', receiverMid: '100', text: 'hi' }, untrustedCtx), /权限不足|仅在主人/);
+  await assert.rejects(() => app.registry.execute('bili', { action: 'share_to_qq', bvid: 'BV1xx411c7mD' }, untrustedCtx), /权限不足|仅在主人/);
+  await assert.rejects(() => app.registry.execute('bili', { action: 'dm', receiverMid: '100', text: 'hi' }, { isOwner: false, trusted: true, peerId: '123' }), /权限不足|仅在主人/);
+  await assert.rejects(() => app.registry.execute('qq', { action: 'contacts' }, untrustedCtx), /权限不足/);
+  await assert.rejects(() => app.registry.execute('qq', { action: 'todo', actionMode: 'add', text: 'x' }, untrustedCtx), /权限不足/);
+});
+
+await testCase('22. OBS-1：WS 心跳看门狗 90s 超时检测与重连观测字段', async () => {
+  const wsObs = new QqWsTrigger({
+    getConfig: () => ({ qq: { enabled: true }, snowluma: { enabled: false } }),
+    socialStore: app.socialStore,
+    waitQueue: app.waitQueue,
+    memoryService: null,
+    eventBus: app.eventBus,
+    logger: app.logger,
+  });
+  wsObs.running = true;
+  wsObs.connected = true;
+  wsObs.lastOpenAt = 1000;
+  wsObs.lastHeartbeatAt = 2000;
+  let closed = false;
+  wsObs.ws = { close() { closed = true; } };
+  assert.equal(wsObs.checkHeartbeat(50_000, { staleMs: 90_000 }), false);
+  assert.equal(wsObs.checkHeartbeat(100_000, { staleMs: 90_000 }), true);
+  assert.equal(closed, true);
+  assert.equal(wsObs.status().lastCloseReason, 'heartbeat_stale');
+  assert.ok(wsObs.status().reconnects >= 1);
+  wsObs.stop();
+});
+
+await testCase('23. BUD-1 / EB-1 / OUT-1 / SCH-1：账本按月轮转、队列上限、死信落盘与调度单飞锁', async () => {
+  const { UsageLedger } = await import('../core/brain/usage-ledger.js');
+  const { EventBus } = await import('../triggers/event-bus.js');
+  const { OutboxQueue } = await import('../triggers/outbox.js');
+  const { LiteScheduler } = await import('../triggers/scheduler.js');
+
+  const subDir = fs.mkdtempSync(path.join(tmpRoot, 'p2-'));
+  const ledger = new UsageLedger(subDir, { model: { model: 'dsv4.1' }, budget: { dailyCny: 15 } });
+  const now = Date.now();
+  ledger.record({ sessionKey: 's1', category: 'qq', peerId: '1', usage: { prompt_tokens: 100, completion_tokens: 20 }, at: now });
+  assert.equal(fs.existsSync(ledger.monthFile(now)), true, 'BUD-1 必须按月写入 token-usage-YYYY-MM.jsonl');
+  assert.equal(ledger.todaySummary(now).turns, 1);
+
+  // EventBus 上限与清理
+  let releaseFirst;
+  const firstGate = new Promise((r) => { releaseFirst = r; });
+  const bus = new EventBus({
+    stateDir: subDir,
+    agentLoop: { run: async (t) => { if (t.wait) await firstGate; return { ok: true }; } },
+    logger: app.logger,
+    maxPendingPerKey: 2,
+  });
+  const p1 = bus.enqueue({ sessionKey: 'k1', wait: true });
+  const p2 = bus.enqueue({ sessionKey: 'k1' });
+  const p3 = bus.enqueue({ sessionKey: 'k1' });
+  const p4 = bus.enqueue({ sessionKey: 'k1' }); // 超过 maxPendingPerKey=2，应挤掉 p2
+  assert.equal((await p2).dropped, true);
+  releaseFirst();
+  await Promise.all([p1, p3, p4]);
+  assert.equal(bus.queues.size, 0, 'EB-1 排空后必须清理 queues key');
+
+  // Outbox 100 条截断保留最新 + 死信落盘
+  const ob = new OutboxQueue(subDir, app.logger);
+  for (let i = 0; i < 105; i += 1) ob.push({ key: 'private:1', text: `msg-${i}` });
+  assert.equal(ob.list().length, 100);
+  assert.equal(ob.list()[0].text, 'msg-5', '截断应丢弃最旧而非最新消息');
+  assert.equal(ob.status().droppedCount, 5);
+  const deadOb = new OutboxQueue(subDir, app.logger);
+  const items = deadOb.load().items;
+  items[0].attempts = 11;
+  items[0].nextRetryAt = 0;
+  deadOb.save(items);
+  await deadOb.flush({
+    onebot: { sendPrivateMsg: async () => { throw new Error('send failed'); } },
+    getConfig: () => ({ snowluma: { enabled: true } }),
+    force: true,
+  });
+  assert.equal(fs.existsSync(deadOb.deadFile), true, 'OUT-1 超限重试应写 outbox-dead.jsonl');
+
+  // Scheduler 单飞锁 + 失败不置位 lastDreamDay
+  let releaseTick;
+  const tickGate = new Promise((r) => { releaseTick = r; });
+  const sched = new LiteScheduler({
+    paths: { ...app.paths, stateDir: subDir },
+    getConfig: () => ({ proactive: { enabled: false }, memory: { worker: true, model: true, window: { hour: 0, minute: 0 } } }),
+    eventBus: bus,
+    outbox: ob,
+    onebot: null,
+    memoryService: {
+      runMaintenance: async () => {
+        await tickGate;
+        throw new Error('dream boom');
+      },
+    },
+    askDream: async () => '{}',
+    logger: app.logger,
+  });
+  const t1 = sched.tick(now);
+  const t2 = await sched.tick(now);
+  assert.equal(t2.skipped, true);
+  assert.equal(t2.reason, 'tick_in_progress');
+  releaseTick();
+  await t1;
+  assert.equal(sched.status().lastDreamDay, '', 'SCH-1 记忆维护失败时严禁提前置位 lastDreamDay');
+  assert.equal(sched.status().pendingDream, true);
+});
+
+await testCase('24. CON-1 / CON-2 / DEP-1：IP 边界匹配、静态文件安全与本地可选依赖落地', async () => {
+  const { matchIpPrefix } = await import('../console/auth.js');
+  assert.equal(matchIpPrefix('1.2.3.99', '1.2.3'), true);
+  assert.equal(matchIpPrefix('1.2.34.1', '1.2.3'), false, '1.2.3 绝不能误放行 1.2.34.1');
+  assert.equal(matchIpPrefix('1.2.3.4', '1.2.3.4'), true);
+
+  const { serveStaticFile } = await import('../console/http-util.js');
+  const login = await fetch(`${srv.url}/api/login`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ code: srv.auth.passphrase }),
+  });
+  const cookie = login.headers.get('set-cookie').split(';')[0];
+  const missingStatic = await fetch(`${srv.url}/nonexistent-file-check.js`, { headers: { cookie } });
+  assert.equal(missingStatic.status, 404);
+  assert.equal(typeof serveStaticFile, 'function');
+
+  // DEP-1: 强制禁用 STELLAR_SOURCE_REPO 验证本地 node_modules 独立可用
+  const prevRepo = process.env.STELLAR_SOURCE_REPO;
+  process.env.STELLAR_SOURCE_REPO = 'Z:\\nonexistent-stellar-dir';
+  try {
+    const resvg = await import('@resvg/resvg-js');
+    const yaml = await import('js-yaml');
+    const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
+    assert.ok(resvg?.Resvg || resvg?.default?.Resvg);
+    assert.ok(yaml?.load);
+    assert.ok(pdfjs?.getDocument);
+  } finally {
+    if (prevRepo === undefined) delete process.env.STELLAR_SOURCE_REPO;
+    else process.env.STELLAR_SOURCE_REPO = prevRepo;
+  }
+});
+
+await testCase('25. 思考强度（reasoningEffort）透传、askDream 对象适配与控制台热切换', async () => {
+  const { normalizeReasoningEffort, LlmClient } = await import('../core/brain/llm-client.js');
+
+  assert.equal(normalizeReasoningEffort(''), '');
+  assert.equal(normalizeReasoningEffort('auto'), '');
+  assert.equal(normalizeReasoningEffort('invalid'), '');
+  assert.equal(normalizeReasoningEffort('off'), 'none');
+  assert.equal(normalizeReasoningEffort('disabled'), 'none');
+  assert.equal(normalizeReasoningEffort('NONE'), 'none');
+  assert.equal(normalizeReasoningEffort('LOW'), 'low');
+  assert.equal(normalizeReasoningEffort('medium'), 'medium');
+  assert.equal(normalizeReasoningEffort('high'), 'high');
+  assert.equal(normalizeReasoningEffort('max'), 'max');
+
+  const captured = [];
+  const capSrv = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      captured.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        model: 'deepseek-flash',
+        choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 10, completion_tokens: 5 },
+      }));
+    });
+  });
+  await new Promise((r) => capSrv.listen(0, '127.0.0.1', r));
+  const capPort = capSrv.address().port;
+  try {
+    const cfgObj = {
+      model: { baseUrl: `http://127.0.0.1:${capPort}`, model: 'deepseek-flash', apiKey: 'test-key', reasoningEffort: '' },
+    };
+    const cli = new LlmClient(cfgObj, app.logger);
+    await cli.chat({ messages: [{ role: 'user', content: 'hi' }] });
+    assert.equal('reasoning_effort' in captured[0], false, '空默认时不应附带 reasoning_effort 字段');
+
+    cfgObj.model.reasoningEffort = 'low';
+    await cli.chat({ messages: [{ role: 'user', content: 'hi' }] });
+    assert.equal(captured[1].reasoning_effort, 'low');
+
+    await cli.chat({ messages: [{ role: 'user', content: 'hi' }], reasoningEffort: 'off' });
+    assert.equal(captured[2].reasoning_effort, 'none', '单次入参 off 应覆盖配置为 none');
+
+    await cli.chat({ messages: [{ role: 'user', content: 'hi' }], reasoningEffort: '' });
+    assert.equal('reasoning_effort' in captured[3], false, '单次入参空串应不附带 reasoning_effort');
+  } finally {
+    await new Promise((r) => capSrv.close(r));
+  }
+
+  // askDream 对象参数解包验证
+  const origChat = app.llmClient.chat.bind(app.llmClient);
+  const dreamCalls = [];
+  app.llmClient.chat = async (opts) => {
+    dreamCalls.push(opts);
+    return { model: 'deepseek-flash', message: { content: '{}' }, usage: {} };
+  };
+  try {
+    await app.askDream({ system: 'sys-x', user: 'usr-y', maxTokens: 777, reasoningEffort: 'low' });
+    assert.equal(dreamCalls.length, 1);
+    assert.equal(dreamCalls[0].messages[0].content, 'sys-x');
+    assert.equal(dreamCalls[0].messages[1].content, 'usr-y');
+    assert.equal(dreamCalls[0].maxTokens, 777);
+    assert.equal(dreamCalls[0].reasoningEffort, 'low');
+  } finally {
+    app.llmClient.chat = origChat;
+  }
+
+  // 控制台热切换 API + /api/status 回显 + 异常值归一化
+  const login = await fetch(`${srv.url}/api/login`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ code: srv.auth.passphrase }),
+  });
+  const cookie = login.headers.get('set-cookie').split(';')[0];
+
+  const rLow = await fetch(`${srv.url}/api/brain/config`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', cookie },
+    body: JSON.stringify({ patch: { model: { reasoningEffort: 'low' } } }),
+  });
+  assert.equal(rLow.status, 200);
+  const stLow = await (await fetch(`${srv.url}/api/status`, { headers: { cookie } })).json();
+  assert.equal(stLow.model?.reasoningEffort, 'low');
+
+  const rBad = await fetch(`${srv.url}/api/brain/config`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', cookie },
+    body: JSON.stringify({ patch: { model: { reasoningEffort: 'invalid_tier' } } }),
+  });
+  assert.equal(rBad.status, 200);
+  const stBad = await (await fetch(`${srv.url}/api/status`, { headers: { cookie } })).json();
+  assert.equal(stBad.model?.reasoningEffort, '');
 });
 
 await srv.close();

@@ -12,6 +12,55 @@ const MIXIN_KEY_ENC_TAB = [
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
 let cachedWbi = { key: '', at: 0 };
+let cachedGuestBuvid = { cookie: '', at: 0 };
+const GUEST_BUVID_TTL_MS = 6 * 60 * 60 * 1000;
+
+export function mergeBiliCookie(cookieHeader = '', guestCookie = '') {
+  const base = String(cookieHeader || '').trim();
+  const guest = String(guestCookie || '').trim();
+  if (!guest || /(?:^|;\s*)buvid3=/i.test(base)) return base;
+  return base ? `${base}; ${guest}` : guest;
+}
+
+export async function getGuestBuvidCookie({ timeoutMs = 8000 } = {}) {
+  if (cachedGuestBuvid.cookie && Date.now() - cachedGuestBuvid.at < GUEST_BUVID_TTL_MS) {
+    return cachedGuestBuvid.cookie;
+  }
+  try {
+    const res = await fetch('https://api.bilibili.com/x/frontend/finger/spi', {
+      headers: {
+        'user-agent': UA,
+        referer: 'https://www.bilibili.com/',
+      },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const json = await res.json();
+    const b3 = String(json?.data?.b_3 || '').trim();
+    const b4 = String(json?.data?.b_4 || '').trim();
+    if (!b3) return '';
+    const cookie = b4 ? `buvid3=${b3}; buvid4=${b4}` : `buvid3=${b3}`;
+    cachedGuestBuvid = { cookie, at: Date.now() };
+    return cookie;
+  } catch {
+    return '';
+  }
+}
+
+export async function ensureBiliCookie(cookieHeader = '') {
+  const base = String(cookieHeader || '').trim();
+  if (/(?:^|;\s*)buvid3=/i.test(base)) return base;
+  const guest = await getGuestBuvidCookie();
+  return mergeBiliCookie(base, guest);
+}
+
+export function extractBiliWbiKey(navData) {
+  const imgUrl = navData?.wbi_img?.img_url || '';
+  const subUrl = navData?.wbi_img?.sub_url || '';
+  const imgKey = imgUrl.split('/').pop()?.split('.')[0] || '';
+  const subKey = subUrl.split('/').pop()?.split('.')[0] || '';
+  if (!imgKey || !subKey) throw new Error('获取 B站 WBI 密钥失败');
+  return getMixinKey(imgKey + subKey);
+}
 
 export function biliCredentialsFile(paths) {
   return path.join(paths.biliDir, 'credentials.json');
@@ -51,12 +100,13 @@ function getMixinKey(orig) {
   return MIXIN_KEY_ENC_TAB.map((n) => orig[n] || '').join('').slice(0, 32);
 }
 
-export async function biliGet(url, { cookieHeader = '', timeoutMs = 15000 } = {}) {
+export async function biliGet(url, { cookieHeader = '', timeoutMs = 15000, allowCodes = [0] } = {}) {
+  const effectiveCookie = await ensureBiliCookie(cookieHeader);
   const res = await fetch(url, {
     headers: {
       'user-agent': UA,
       referer: 'https://www.bilibili.com/',
-      ...(cookieHeader ? { cookie: cookieHeader } : {}),
+      ...(effectiveCookie ? { cookie: effectiveCookie } : {}),
     },
     signal: AbortSignal.timeout(timeoutMs),
   });
@@ -65,7 +115,7 @@ export async function biliGet(url, { cookieHeader = '', timeoutMs = 15000 } = {}
   try { json = JSON.parse(text); } catch {
     throw new Error(`B站接口非 JSON 响应 HTTP ${res.status}`);
   }
-  if (json.code !== 0) {
+  if (!allowCodes.includes(json.code)) {
     throw new Error(`B站接口错误(${json.code}): ${json.message || '未知错误'}`);
   }
   return json.data;
@@ -94,13 +144,12 @@ export async function biliPostForm(url, formObj = {}, { cookieHeader = '', csrf 
 
 export async function getWbiKeys(cookieHeader = '') {
   if (cachedWbi.key && Date.now() - cachedWbi.at < 30 * 60 * 1000) return cachedWbi.key;
-  const nav = await biliGet('https://api.bilibili.com/x/web-interface/nav', { cookieHeader });
-  const imgUrl = nav?.wbi_img?.img_url || '';
-  const subUrl = nav?.wbi_img?.sub_url || '';
-  const imgKey = imgUrl.split('/').pop()?.split('.')[0] || '';
-  const subKey = subUrl.split('/').pop()?.split('.')[0] || '';
-  if (!imgKey || !subKey) throw new Error('获取 B站 WBI 密钥失败');
-  const key = getMixinKey(imgKey + subKey);
+  // B站未登录访问 nav 会返回 code: -101，但响应里依然带有有效的 wbi_img
+  const nav = await biliGet('https://api.bilibili.com/x/web-interface/nav', {
+    cookieHeader,
+    allowCodes: [0, -101],
+  });
+  const key = extractBiliWbiKey(nav);
   cachedWbi = { key, at: Date.now() };
   return key;
 }
@@ -119,4 +168,15 @@ export function signWbiParams(params, mixinKey) {
 export function extractBvid(input = '') {
   const m = String(input).match(/BV[0-9A-Za-z]{10}/);
   return m ? m[0] : '';
+}
+
+export async function fetchBiliView(bvid, { cookieHeader = '' } = {}) {
+  const id = String(bvid || '').trim();
+  try {
+    const mixin = await getWbiKeys(cookieHeader);
+    const qs = signWbiParams({ bvid: id }, mixin);
+    return await biliGet(`https://api.bilibili.com/x/web-interface/wbi/view?${qs}`, { cookieHeader });
+  } catch {
+    return await biliGet(`https://api.bilibili.com/x/web-interface/wbi/view?bvid=${encodeURIComponent(id)}`, { cookieHeader });
+  }
 }

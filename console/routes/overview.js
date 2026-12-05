@@ -1,9 +1,10 @@
 import { sendJson, readJsonBody } from '../http-util.js';
 import { clientIp, requestScope } from '../auth.js';
 import { localDayKey } from '../../core/brain/usage-ledger.js';
+import { normalizeReasoningEffort } from '../../core/brain/llm-client.js';
 
 export async function handleOverviewRoutes({ req, res, url, app, auth }) {
-  const { getConfig, updateConfig, usageLedger, eventBus, qqWs, onebot, scheduler, outbox, memoryService } = app;
+  const { getConfig, updateConfig, usageLedger, eventBus, qqWs, onebot, scheduler, outbox, memoryService, agentLoop } = app;
 
   if (url.pathname === '/api/status' && req.method === 'GET') {
     const cfg = getConfig();
@@ -20,6 +21,9 @@ export async function handleOverviewRoutes({ req, res, url, app, auth }) {
     const memStats = memoryService.stats();
     const qqStat = qqWs.status();
     const busStat = eventBus.status();
+    const outboxStat = outbox.status ? outbox.status() : { pending: outbox.list().length };
+    const schedStat = scheduler.status ? scheduler.status() : {};
+    const lastFailure = agentLoop?.getLastFailure ? agentLoop.getLastFailure() : null;
     const cost = usageLedger.todaySummary();
     return sendJson(res, 200, {
       ok: true,
@@ -30,15 +34,30 @@ export async function handleOverviewRoutes({ req, res, url, app, auth }) {
       stop: busStat.stop,
       activeSessions: busStat.activeSessions,
       lastActivity: busStat.lastActivity,
+      lastFailure,
+      health: {
+        eventBus: {
+          pendingCount: busStat.pendingCount || 0,
+          failureCount: busStat.failureCount || 0,
+          droppedCount: busStat.droppedCount || 0,
+          lastFailure: busStat.lastFailure || null,
+        },
+        outbox: outboxStat,
+        scheduler: schedStat,
+      },
       model: {
         model: cfg.model?.model || 'dsv4.1',
         baseUrl: cfg.model?.baseUrl || '',
         apiKeySet: Boolean(cfg.model?.apiKey || process.env.DEEPSEEK_API_KEY || process.env.STELLAR_LITE_API_KEY),
+        reasoningEffort: normalizeReasoningEffort(cfg.model?.reasoningEffort),
       },
       qq: {
         enabled: cfg.qq?.enabled !== false,
         snowlumaEnabled: Boolean(cfg.snowluma?.enabled),
         wsConnected: qqStat.connected,
+        stale: Boolean(qqStat.stale),
+        reconnects: qqStat.reconnects || 0,
+        lastCloseReason: qqStat.lastCloseReason || '',
         httpOnline: Boolean(loginStat.online),
         loggedIn: Boolean(loginStat.loggedIn),
         good: Boolean(loginStat.good),

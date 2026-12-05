@@ -9,6 +9,32 @@ import { plotCurve } from './diagram/curve-plot.js';
 import { drawMindmap } from './diagram/mindmap.js';
 import { renderSvgToPng } from './diagram/render.js';
 
+const BING_NOISE_RE = /(?:bing\.com\/sa\/simg\/|facebook_sharing|r\.bing\.com\/)/i;
+
+export function extractBingImageUrls(html = '', limit = 5) {
+  const cap = Math.max(1, Math.min(20, Number(limit) || 5));
+  const body = String(html || '');
+  const clean = (raw) => String(raw || '').replace(/&amp;/gi, '&').replace(/\\u002f/gi, '/').trim();
+  const isCandidate = (u) => /^https?:\/\//i.test(u) && !BING_NOISE_RE.test(u);
+
+  const murls = [];
+  for (const m of body.matchAll(/murl&quot;:&quot;(https?:\/\/[^"\s<>]+?)&quot;/gi)) {
+    const u = clean(m[1]);
+    if (isCandidate(u)) murls.push(u);
+  }
+  for (const m of body.matchAll(/"murl":"(https?:\/\/[^"]+)"/gi)) {
+    const u = clean(m[1]);
+    if (isCandidate(u)) murls.push(u);
+  }
+  const uniqueMurls = [...new Set(murls)];
+  if (uniqueMurls.length) return uniqueMurls.slice(0, cap);
+
+  const generic = (body.match(/https?:\/\/[^"'\s<>]+\.(?:jpg|jpeg|png|webp)(?:\?[^"'\s<>]*)?/gi) || [])
+    .map(clean)
+    .filter(isCandidate);
+  return [...new Set(generic)].slice(0, cap);
+}
+
 export function createMediaTool({ paths }) {
   const webimgDir = path.join(paths.mediaDir, 'webimg');
   fs.mkdirSync(webimgDir, { recursive: true });
@@ -68,8 +94,8 @@ export function createMediaTool({ paths }) {
       const q = String(args.query || '').trim();
       if (!q) throw new Error('webimg_search 需要 query');
       const url = `https://cn.bing.com/images/search?q=${encodeURIComponent(q)}&form=HDRSC2`;
-      const page = await safeFetch(url, 80000);
-      const urls = [...new Set((page.body.match(/https?:\/\/[^"'\s<>]+\.(?:jpg|jpeg|png|webp)/gi) || []))].slice(0, Number(args.n) || 5);
+      const page = await safeFetch(url, 300000);
+      const urls = extractBingImageUrls(page.body, Number(args.n) || 5);
       const downloaded = [];
       if (args.download === true && urls.length) {
         for (let i = 0; i < Math.min(2, urls.length); i += 1) {
@@ -107,7 +133,7 @@ export function createMediaTool({ paths }) {
     }
 
     if (act === 'douyin_read') {
-      const rawUrl = String(args.url || '').match(/https?:\/\/[^\s"'<>]+/)?.[0];
+      const rawUrl = String(args.url || args.text || '').match(/https?:\/\/[^\s"'<>]+/)?.[0];
       if (!rawUrl) throw new Error('未检测到抖音链接');
       const u = new URL(rawUrl);
       if (!/(?:^|\.)(douyin\.com|iesdouyin\.com)$/i.test(u.hostname)) {

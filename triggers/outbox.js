@@ -8,7 +8,12 @@ const MAX_RETRIES = 12;
 export class OutboxQueue {
   constructor(stateDir, logger = null) {
     this.file = path.join(stateDir, 'outbox.json');
+    this.deadFile = path.join(stateDir, 'outbox-dead.jsonl');
     this.logger = logger;
+    this.failedFlushCount = 0;
+    this.droppedCount = 0;
+    this.deadCount = 0;
+    this.lastFlushError = '';
   }
 
   load() {
@@ -22,7 +27,46 @@ export class OutboxQueue {
   }
 
   save(items) {
-    atomicWriteJson(this.file, { items: items.slice(0, 100) });
+    const list = Array.isArray(items) ? items : [];
+    let kept = list;
+    if (list.length > 100) {
+      const overflow = list.slice(0, list.length - 100);
+      kept = list.slice(-100);
+      this.droppedCount += overflow.length;
+      for (const drop of overflow) {
+        this.logger?.warn('triggers', 'outbox.dropped', {
+          id: drop?.id || '',
+          key: drop?.key || '',
+          text: String(drop?.text || '').slice(0, 80),
+        });
+      }
+    }
+    atomicWriteJson(this.file, { items: kept });
+  }
+
+  _writeDeadLetter(item, now) {
+    this.deadCount += 1;
+    const rec = { ...item, deadAt: now };
+    try {
+      fs.mkdirSync(path.dirname(this.deadFile), { recursive: true });
+      fs.appendFileSync(this.deadFile, JSON.stringify(rec) + '\n', 'utf8');
+    } catch {}
+    this.logger?.warn('triggers', 'outbox.dead_letter', {
+      id: item?.id || '',
+      key: item?.key || '',
+      attempts: item?.attempts || 0,
+      error: item?.lastError || '',
+    });
+  }
+
+  status() {
+    return {
+      pending: this.list().length,
+      failedFlushCount: this.failedFlushCount,
+      droppedCount: this.droppedCount,
+      deadCount: this.deadCount,
+      lastFlushError: this.lastFlushError,
+    };
   }
 
   push(entry = {}) {
@@ -75,14 +119,21 @@ export class OutboxQueue {
       } catch (err) {
         item.attempts = (item.attempts || 0) + 1;
         item.lastError = err?.message ?? String(err);
+        this.failedFlushCount += 1;
+        this.lastFlushError = item.lastError;
         if (item.attempts < MAX_RETRIES) {
           const backoffMs = Math.min(15 * 60_000, 30_000 * Math.pow(2, Math.min(5, item.attempts)));
           item.nextRetryAt = now + backoffMs;
           remain.push(item);
+        } else {
+          this._writeDeadLetter(item, now);
         }
       }
     }
 
+    if (attempted > 0 && sent === attempted) {
+      this.lastFlushError = '';
+    }
     this.save(remain);
     return { attempted, sent, remaining: remain.length };
   }

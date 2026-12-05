@@ -69,19 +69,21 @@ async function writeAtomic(file, data) {
 async function loadResvg() {
   try {
     const mod = await import('@resvg/resvg-js');
-    if (mod?.Resvg) return mod.Resvg;
+    const Resvg = mod?.Resvg || mod?.default?.Resvg;
+    if (Resvg) return Resvg;
   } catch {}
   const fallbacks = [
+    new URL('../../../../stellar/node_modules/@resvg/resvg-js/index.js', import.meta.url).href,
     new URL('../../../../stellar/node_modules/@resvg/resvg-js/index.mjs', import.meta.url).href,
-    ...(process.env.STELLAR_SOURCE_REPO
-      ? [pathToFileURL(path.join(process.env.STELLAR_SOURCE_REPO, 'node_modules', '@resvg', 'resvg-js', 'index.mjs')).href]
-      : []),
+    pathToFileURL(path.join(process.env.STELLAR_SOURCE_REPO || 'd:\\桌面\\Dsh\\Robot\\stellar', 'node_modules', '@resvg', 'resvg-js', 'index.js')).href,
+    pathToFileURL(path.join(process.env.STELLAR_SOURCE_REPO || 'd:\\桌面\\Dsh\\Robot\\stellar', 'node_modules', '@resvg', 'resvg-js', 'index.mjs')).href,
   ];
   let lastErr = null;
   for (const url of fallbacks) {
     try {
       const mod = await import(url);
-      if (mod?.Resvg) return mod.Resvg;
+      const Resvg = mod?.Resvg || mod?.default?.Resvg;
+      if (Resvg) return Resvg;
     } catch (err) {
       lastErr = err;
     }

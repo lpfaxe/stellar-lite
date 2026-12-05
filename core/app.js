@@ -130,19 +130,31 @@ export function createStellarLiteApp({ dataDir = '' } = {}) {
       return uin ? { uin, nickname: nick } : null;
     },
     isStopped: () => eventBus?.isStopped() || false,
+    outboxPush: (entry) => outbox.push(entry),
   });
 
-  const askDream = async (promptText) => {
+  const askDream = async (promptOrOpts) => {
     if (eventBus?.isStopped()) throw new Error('系统已急停');
     const bcheck = usageLedger.checkBudget('other');
     if (!bcheck.allowed) throw new Error(bcheck.reason);
+    const isObj = promptOrOpts && typeof promptOrOpts === 'object';
+    const defaultSystem = '你是记忆整理引擎，只按要求的 JSON 或摘要格式精简提炼过去对话，不输出多余解释。';
+    const systemText = isObj && promptOrOpts.system ? String(promptOrOpts.system) : defaultSystem;
+    const userText = isObj ? String(promptOrOpts.user || '') : String(promptOrOpts || '');
+    const reqMaxTokens = isObj && Number(promptOrOpts.maxTokens) > 0
+      ? Number(promptOrOpts.maxTokens)
+      : Math.max(1024, Number(cfg.model?.maxTokens) || 2048);
+    const reqEffort = isObj && promptOrOpts.reasoningEffort !== undefined
+      ? promptOrOpts.reasoningEffort
+      : undefined;
     const resp = await llmClient.chat({
       messages: [
-        { role: 'system', content: '你是记忆整理引擎，只按要求的 JSON 或摘要格式精简提炼过去对话，不输出多余解释。' },
-        { role: 'user', content: String(promptText || '') },
+        { role: 'system', content: systemText },
+        { role: 'user', content: userText },
       ],
       temperature: 0.3,
-      maxTokens: Math.max(1024, Number(cfg.model?.maxTokens) || 2048),
+      maxTokens: reqMaxTokens,
+      reasoningEffort: reqEffort,
     });
     usageLedger.record({
       sessionKey: 'memory:dream',
@@ -185,6 +197,24 @@ export function createStellarLiteApp({ dataDir = '' } = {}) {
       backgroundStarted = true;
       qqWs.start();
       scheduler.start();
+      // DEP-1 启动自检：若可选依赖未落盘则记清晰提示日志，避免运行时无声降级
+      const checkOptional = async () => {
+        const missing = [];
+        for (const [name, spec] of [
+          ['@resvg/resvg-js', '@resvg/resvg-js'],
+          ['pdfjs-dist', 'pdfjs-dist/legacy/build/pdf.mjs'],
+          ['js-yaml', 'js-yaml'],
+        ]) {
+          try { await import(spec); } catch { missing.push(name); }
+        }
+        if (missing.length) {
+          logger?.warn('system', 'deps.optional_missing', {
+            missing,
+            hint: '可在项目根目录运行 npm install 安装可选依赖（PDF 解析与绘图渲染依赖它们）',
+          });
+        }
+      };
+      checkOptional().catch(() => {});
     },
     stop() {
       backgroundStarted = false;

@@ -28,6 +28,15 @@ export function isLoopbackIp(ip) {
   return s === '127.0.0.1' || s === '::1' || s === 'localhost';
 }
 
+export function matchIpPrefix(ip, rule) {
+  const actual = String(ip || '').trim();
+  const pat = String(rule || '').trim();
+  if (!actual || !pat) return false;
+  if (actual === pat) return true;
+  if (pat.endsWith('.') || pat.endsWith(':')) return actual.startsWith(pat);
+  return actual.startsWith(`${pat}.`) || actual.startsWith(`${pat}:`);
+}
+
 export function clientIp(req) {
   const remote = String(req.socket?.remoteAddress || '');
   if (isLoopbackIp(remote)) {
@@ -246,7 +255,7 @@ export class ConsoleAuth {
     if (!fs.existsSync(this.remoteAllowFile)) return false;
     try {
       const list = JSON.parse(fs.readFileSync(this.remoteAllowFile, 'utf8'));
-      return Array.isArray(list) && list.some((prefix) => prefix && String(ip).startsWith(prefix));
+      return Array.isArray(list) && list.some((prefix) => matchIpPrefix(ip, prefix));
     } catch {
       return false;
     }

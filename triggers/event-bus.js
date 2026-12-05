@@ -3,13 +3,18 @@ import path from 'node:path';
 import { atomicWriteJson } from '../core/config.js';
 
 export class EventBus {
-  constructor({ stateDir, agentLoop, logger }) {
+  constructor({ stateDir, agentLoop, logger, maxPendingPerKey = 20 }) {
     this.stopFile = path.join(stateDir, 'emergency-stop.json');
+    this.failuresFile = path.join(stateDir, 'failures.jsonl');
     this.agentLoop = agentLoop;
     this.logger = logger;
+    this.maxPendingPerKey = Math.max(1, Number(maxPendingPerKey) || 20);
     this.queues = new Map();
     this.activeKeys = new Set();
     this.lastActivity = null;
+    this.failureCount = 0;
+    this.droppedCount = 0;
+    this.lastFailure = null;
   }
 
   getStopState() {
@@ -40,37 +45,101 @@ export class EventBus {
     return next;
   }
 
+  _recordFailure(entry) {
+    this.failureCount += 1;
+    this.lastFailure = entry;
+    try {
+      fs.mkdirSync(path.dirname(this.failuresFile), { recursive: true });
+      fs.appendFileSync(this.failuresFile, JSON.stringify(entry) + '\n', 'utf8');
+    } catch {}
+  }
+
   enqueue(task) {
     const key = String(task.sessionKey || 'default');
-    const prev = this.queues.get(key) || Promise.resolve();
-    const runTask = prev.then(async () => {
-      if (this.isStopped()) {
-        return { ok: false, blocked: true, reason: '系统已紧急停止' };
-      }
-      this.activeKeys.add(key);
-      this.lastActivity = {
-        at: Date.now(),
+    let q = this.queues.get(key);
+    if (!q) {
+      q = [];
+      this.queues.set(key, q);
+    }
+    if (q.length >= this.maxPendingPerKey) {
+      const dropped = q.shift();
+      this.droppedCount += 1;
+      this.logger?.warn('triggers', 'event.queue.dropped', {
         sessionKey: key,
-        eventType: task.eventType || 'event',
-        summary: String(task.eventSummary || task.queryText || '').slice(0, 80),
-      };
-      try {
-        return await this.agentLoop.run(task);
-      } catch (err) {
-        this.logger?.error('triggers', 'event.exec.error', { sessionKey: key, error: err?.message ?? String(err) });
-        return { ok: false, error: err?.message ?? String(err) };
-      } finally {
-        this.activeKeys.delete(key);
+        maxPendingPerKey: this.maxPendingPerKey,
+        droppedEventType: dropped?.task?.eventType || 'event',
+      });
+      dropped?.resolve?.({ ok: false, dropped: true, reason: 'queue_overflow' });
+    }
+    return new Promise((resolve) => {
+      q.push({ task, resolve });
+      if (!this.activeKeys.has(key)) {
+        this._drainKey(key);
       }
     });
-    this.queues.set(key, runTask.catch(() => {}));
-    return runTask;
+  }
+
+  async _drainKey(key) {
+    if (this.activeKeys.has(key)) return;
+    this.activeKeys.add(key);
+    try {
+      while (true) {
+        const q = this.queues.get(key);
+        if (!q || !q.length) break;
+        const { task, resolve } = q.shift();
+        let outcome;
+        if (this.isStopped()) {
+          outcome = { ok: false, blocked: true, reason: '系统已紧急停止' };
+        } else {
+          this.lastActivity = {
+            at: Date.now(),
+            sessionKey: key,
+            eventType: task.eventType || 'event',
+            summary: String(task.eventSummary || task.queryText || '').slice(0, 80),
+          };
+          try {
+            outcome = await this.agentLoop.run(task);
+            if (outcome && outcome.ok === false && !outcome.blocked && !outcome.dropped) {
+              this._recordFailure({
+                at: Date.now(),
+                sessionKey: key,
+                eventType: task.eventType || 'event',
+                code: outcome.code || 'turn.failed',
+                error: String(outcome.error || '执行失败'),
+              });
+            }
+          } catch (err) {
+            const msg = err?.message ?? String(err);
+            this.logger?.error('triggers', 'event.exec.error', { sessionKey: key, error: msg });
+            this._recordFailure({
+              at: Date.now(),
+              sessionKey: key,
+              eventType: task.eventType || 'event',
+              code: err?.code || 'event.exec_error',
+              error: msg,
+            });
+            outcome = { ok: false, error: msg };
+          }
+        }
+        resolve(outcome);
+      }
+    } finally {
+      const q = this.queues.get(key);
+      if (!q || !q.length) this.queues.delete(key);
+      this.activeKeys.delete(key);
+    }
   }
 
   status() {
+    let pendingCount = 0;
+    for (const q of this.queues.values()) pendingCount += q.length;
     return {
       stop: this.getStopState(),
       activeSessions: [...this.activeKeys],
+      pendingCount,
+      failureCount: this.failureCount,
+      droppedCount: this.droppedCount,
+      lastFailure: this.lastFailure,
       lastActivity: this.lastActivity,
     };
   }

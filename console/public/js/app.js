@@ -36,14 +36,19 @@ async function refreshStatusBar() {
       const qq = s.qq || {};
       if (!qq.snowlumaEnabled || !qq.enabled) return `<span class="pill"><i></i>QQ 未启用</span>`;
       const who = qq.nickname ? `${esc(qq.nickname)}(${esc(qq.selfId || '')})` : esc(qq.selfId || qq.targetUin || '');
+      if (qq.stale) return `<span class="pill err"><i></i>QQ 心跳超时</span>`;
       if (qq.loggedIn && qq.wsConnected) return `<span class="pill ok"><i></i>QQ 已登录 · ${who}</span>`;
-      if (qq.loggedIn) return `<span class="pill warn"><i></i>QQ 已登(HTTP) · WS待连</span>`;
+      if (qq.loggedIn && !qq.wsConnected) return `<span class="pill err"><i></i>QQ WS断线 · 重连${esc(qq.reconnects || 0)}</span>`;
       if (qq.wsConnected) return `<span class="pill warn"><i></i>QQ WS在连 · 待核验</span>`;
-      return `<span class="pill warn"><i></i>QQ 未登录/离线</span>`;
+      return `<span class="pill err"><i></i>QQ 未登录/离线</span>`;
     })();
 
+    const effortTag = s.model?.reasoningEffort ? ` · 思考 ${esc(s.model.reasoningEffort)}` : '';
+
     const list = [
-      `<span class="pill ${s.model?.apiKeySet ? 'ok' : 'warn'}"><i></i>模型 ${esc(s.model?.model || 'dsv4.1')}</span>`,
+      s.lastFailure
+        ? `<span class="pill err" title="${esc(s.lastFailure.error || '')}"><i></i>最近回合失败</span>`
+        : `<span class="pill ${s.model?.apiKeySet ? 'ok' : 'warn'}"><i></i>模型 ${esc(s.model?.model || 'dsv4.1')}${effortTag}</span>`,
       qqPill,
       `<span class="pill ${s.bili?.enabled ? 'ok' : ''}"><i></i>B站工具 ${s.bili?.enabled ? '就绪' : '关闭'}</span>`,
       `<span class="pill ${s.peak ? 'warn' : 'ok'}"><i></i>今日 ¥${Number(s.costTodayCny || 0).toFixed(3)} ${s.peak ? '峰时×2' : '谷期×1'}</span>`,

@@ -5,6 +5,7 @@ import { redactConfig } from '../../core/config.js';
 import { ensurePersonaCard, readPersonaCard, savePersonaCard } from '../../core/persona/index.js';
 import { readSafetyBoundary, saveSafetyBoundary } from '../../core/security/safety-policy.js';
 import { inspectContextBreakdown } from '../../core/brain/context-assembler.js';
+import { normalizeReasoningEffort } from '../../core/brain/llm-client.js';
 
 export async function handleBrainRoutes({ req, res, url, app, auth }) {
   const { paths, getConfig, updateConfig, registry, memoryService, socialStore, sessionStore, agentLoop } = app;
@@ -99,6 +100,9 @@ export async function handleBrainRoutes({ req, res, url, app, auth }) {
     if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
     const body = await readJsonBody(req);
     const patch = body.patch && typeof body.patch === 'object' ? body.patch : body;
+    if (patch?.model && typeof patch.model === 'object' && Object.prototype.hasOwnProperty.call(patch.model, 'reasoningEffort')) {
+      patch.model.reasoningEffort = normalizeReasoningEffort(patch.model.reasoningEffort);
+    }
     const next = updateConfig(patch);
     app.logger.audit('config.save', { keys: Object.keys(patch || {}) });
     return sendJson(res, 200, { ok: true, config: redactConfig(next) });

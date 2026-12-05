@@ -12,6 +12,7 @@ export async function renderBrain(host, { refreshStatusBar }) {
     api.get('/api/brain/sessions'),
   ]);
   const cfg = cfgRes.config || {};
+  const effort = String(cfg.model?.reasoningEffort || '');
   const enabledTools = cfg.tools?.enabled || {};
   const traces = tracesRes.traces || [];
   const characters = charsRes.characters || [];
@@ -105,6 +106,17 @@ export async function renderBrain(host, { refreshStatusBar }) {
           <div class="field-stack"><label>API Key（留空不改）</label><input id="mApiKey" type="password" placeholder="${cfg.model?.apiKeySet ? '已设置（' + esc(cfg.model?.apiKey) + '）' : '未设置，填入新 Key'}"></div>
           <div class="field-stack"><label>每日预算上限（元）</label><input id="mDailyCny" type="number" step="0.5" value="${esc(cfg.budget?.dailyCny ?? 15)}"></div>
           <div class="field-stack"><label>Temperature</label><input id="mTemp" type="number" step="0.05" min="0" max="2" value="${esc(cfg.model?.temperature ?? 0.7)}"></div>
+          <div class="field-stack">
+            <label>思考强度（Reasoning Effort）</label>
+            <select id="mReasoningEffort">
+              <option value="" ${!effort ? 'selected' : ''}>默认（不传参数，跟随模型默认）</option>
+              <option value="none" ${effort === 'none' ? 'selected' : ''}>关闭思考（none · 最快，temperature 生效）</option>
+              <option value="low" ${effort === 'low' ? 'selected' : ''}>低（low · DeepSeek 推荐降档）</option>
+              <option value="medium" ${effort === 'medium' ? 'selected' : ''}>中（medium · DeepSeek 会映射为 high）</option>
+              <option value="high" ${effort === 'high' ? 'selected' : ''}>高（high · DeepSeek 默认）</option>
+              <option value="max" ${effort === 'max' ? 'selected' : ''}>极高（max · 最深思考）</option>
+            </select>
+          </div>
           <div class="field-stack"><label>Max Tokens</label><input id="mMaxTok" type="number" step="128" value="${esc(cfg.model?.maxTokens ?? 2048)}"></div>
           <div class="field-stack"><label>Max Tool Rounds</label><input id="mMaxRounds" type="number" min="1" max="20" value="${esc(cfg.model?.maxToolRounds ?? 10)}"></div>
           <div class="field-stack"><label>请求超时（ms）</label><input id="mTimeout" type="number" step="1000" value="${esc(cfg.model?.timeoutMs ?? 90000)}"></div>
@@ -118,7 +130,10 @@ export async function renderBrain(host, { refreshStatusBar }) {
               <input type="checkbox" class="js-tool-toggle" data-tool="${esc(k)}" ${v !== false ? 'checked' : ''}>
             </label>`).join('')}
         </div>
-        <button id="saveBrainCfg" class="btn sm">保存全部大脑与工具配置</button>
+        <div class="row" style="justify-content:space-between;align-items:center">
+          <button id="saveBrainCfg" class="btn sm">保存全部大脑与工具配置</button>
+          <small class="muted">DeepSeek 原生档位为 none / low / high / max，保存后立即热生效，无需重启。</small>
+        </div>
       </div>
 
       <div class="card">
@@ -246,6 +261,7 @@ export async function renderBrain(host, { refreshStatusBar }) {
           model: document.getElementById('mModel').value.trim() || 'dsv4.1',
           baseUrl: document.getElementById('mBaseUrl').value.trim(),
           temperature: Number(document.getElementById('mTemp').value),
+          reasoningEffort: document.getElementById('mReasoningEffort').value,
           maxTokens: Number(document.getElementById('mMaxTok').value) || 2048,
           maxToolRounds: Number(document.getElementById('mMaxRounds').value) || 10,
           timeoutMs: Number(document.getElementById('mTimeout').value) || 90000,

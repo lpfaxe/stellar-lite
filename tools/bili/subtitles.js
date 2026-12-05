@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { atomicWriteJson } from '../../core/config.js';
-import { getWbiKeys, signWbiParams } from './api.js';
+import { ensureBiliCookie, getWbiKeys, signWbiParams } from './api.js';
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
@@ -90,16 +90,17 @@ export async function fetchAndCacheSubtitles({ bvid, aid, cid, cookieHeader = ''
     } catch {}
   }
 
+  const effectiveCookie = await ensureBiliCookie(cookieHeader);
   const headers = {
     'user-agent': UA,
     referer: `https://www.bilibili.com/video/${bvid}/`,
-    ...(cookieHeader ? { cookie: cookieHeader } : {}),
+    ...(effectiveCookie ? { cookie: effectiveCookie } : {}),
   };
 
   let subs = [];
   let src = 'x/player/wbi/v2';
   try {
-    const mixin = await getWbiKeys(cookieHeader);
+    const mixin = await getWbiKeys(effectiveCookie);
     const qs = signWbiParams({ bvid, cid }, mixin);
     const r1 = await fetch(`https://api.bilibili.com/x/player/wbi/v2?${qs}`, { headers, signal: AbortSignal.timeout(12000) });
     const j1 = await r1.json();

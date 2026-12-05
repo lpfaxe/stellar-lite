@@ -71,15 +71,34 @@ export function serveStaticFile(res, publicDir, reqPath) {
     res.writeHead(403);
     return res.end('Forbidden');
   }
-  if (!fs.existsSync(resolved) || fs.statSync(resolved).isDirectory()) {
+  try {
+    const st = fs.statSync(resolved);
+    if (st.isDirectory()) {
+      res.writeHead(404);
+      return res.end('Not Found');
+    }
+  } catch {
     res.writeHead(404);
     return res.end('Not Found');
   }
   const ext = path.extname(resolved).toLowerCase();
-  res.writeHead(200, {
-    'content-type': MIME[ext] || 'application/octet-stream',
-    'cache-control': 'no-store',
+  const stream = fs.createReadStream(resolved);
+  let headersWritten = false;
+  stream.on('open', () => {
+    headersWritten = true;
+    res.writeHead(200, {
+      'content-type': MIME[ext] || 'application/octet-stream',
+      'cache-control': 'no-store',
+    });
+    stream.pipe(res);
   });
-  fs.createReadStream(resolved).pipe(res);
+  stream.on('error', (err) => {
+    if (!headersWritten && !res.headersSent) {
+      res.writeHead(err?.code === 'ENOENT' ? 404 : 500, { 'content-type': 'text/plain; charset=utf-8' });
+      res.end(err?.code === 'ENOENT' ? 'Not Found' : 'Static File Read Error');
+    } else {
+      res.destroy(err);
+    }
+  });
   return undefined;
 }

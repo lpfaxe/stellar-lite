@@ -291,15 +291,22 @@ function odfToText(buf) {
 
 async function pdfToText(buf, { maxPages = 15 } = {}) {
   let pdfjs;
+  let lastErr = null;
   try {
     pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
-  } catch {
+  } catch (e1) {
+    lastErr = e1;
     try {
       pdfjs = await import('../../../stellar/node_modules/pdfjs-dist/legacy/build/pdf.mjs');
-    } catch (e) {
-      if (!process.env.STELLAR_SOURCE_REPO) throw e;
-      const fallbackUrl = pathToFileURL(path.join(process.env.STELLAR_SOURCE_REPO, 'node_modules', 'pdfjs-dist', 'legacy', 'build', 'pdf.mjs')).href;
-      pdfjs = await import(fallbackUrl);
+    } catch (e2) {
+      lastErr = e2;
+      const fallbackUrl = pathToFileURL(path.join(process.env.STELLAR_SOURCE_REPO || 'd:\\桌面\\Dsh\\Robot\\stellar', 'node_modules', 'pdfjs-dist', 'legacy', 'build', 'pdf.mjs')).href;
+      try {
+        pdfjs = await import(fallbackUrl);
+      } catch (e3) {
+        lastErr = e3;
+        throw new Error(`PDF 解析组件 pdfjs-dist 不可用：${lastErr?.message ?? String(lastErr)}。请在项目根目录运行 npm install 安装可选依赖，或确认 STELLAR_SOURCE_REPO/node_modules 存在。`);
+      }
     }
   }
   const doc = await pdfjs.getDocument({

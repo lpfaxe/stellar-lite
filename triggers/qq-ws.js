@@ -90,14 +90,53 @@ export class QqWsTrigger {
     this.running = false;
     this.connected = false;
     this.lastHeartbeatAt = 0;
+    this.lastOpenAt = 0;
     this.lastError = '';
+    this.lastCloseCode = 0;
+    this.lastCloseReason = '';
+    this.lastStaleAt = 0;
+    this.reconnects = 0;
     this.reconnectTimer = null;
+    this.heartbeatTimer = null;
     this.backoffMs = 2000;
     this.selfId = '';
     this.pendingDebounces = new Map();
     // 会话级聊天限制：私聊每条都唤醒，没有上限时两个 AI 会互呛到天亮（2026-12-05）。
     this.chatGuard = new ChatGuard(getConfig);
     this.lastChatGuardBlock = null;
+  }
+
+  _startHeartbeatWatchdog() {
+    clearInterval(this.heartbeatTimer);
+    this.heartbeatTimer = setInterval(() => {
+      this.checkHeartbeat();
+    }, 30_000);
+    if (typeof this.heartbeatTimer.unref === 'function') this.heartbeatTimer.unref();
+  }
+
+  isStale(now = Date.now(), staleMs = 90_000) {
+    if (!this.connected) return false;
+    const refAt = Math.max(this.lastHeartbeatAt || 0, this.lastOpenAt || 0);
+    return refAt > 0 && now - refAt > staleMs;
+  }
+
+  checkHeartbeat(now = Date.now(), { staleMs = 90_000 } = {}) {
+    if (!this.running || !this.connected) return false;
+    if (!this.isStale(now, staleMs)) return false;
+    this.lastStaleAt = now;
+    this.lastCloseReason = 'heartbeat_stale';
+    this.logger?.warn('triggers', 'qq.ws.stale', {
+      lastHeartbeatAt: this.lastHeartbeatAt,
+      lastOpenAt: this.lastOpenAt,
+      staleMs,
+    });
+    const staleWs = this.ws;
+    this.connected = false;
+    if (staleWs) {
+      try { staleWs.close(); } catch {}
+    }
+    this._scheduleReconnect();
+    return true;
   }
 
   _resolveWsEndpoint() {
@@ -128,12 +167,15 @@ export class QqWsTrigger {
     this.running = true;
     const cfg = this.getConfig();
     if (!cfg.snowluma?.enabled || cfg.qq?.enabled === false) return;
+    this._startHeartbeatWatchdog();
     this._connect();
   }
 
   restart() {
     clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
+    clearInterval(this.heartbeatTimer);
+    this.heartbeatTimer = null;
     if (this.ws) {
       const oldWs = this.ws;
       this.ws = null;
@@ -148,6 +190,7 @@ export class QqWsTrigger {
       return;
     }
     this.running = true;
+    this._startHeartbeatWatchdog();
     this._connect();
   }
 
@@ -155,6 +198,8 @@ export class QqWsTrigger {
     this.running = false;
     clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
+    clearInterval(this.heartbeatTimer);
+    this.heartbeatTimer = null;
     for (const entry of this.pendingDebounces.values()) {
       clearTimeout(entry.timer);
     }
@@ -196,7 +241,9 @@ export class QqWsTrigger {
   _scheduleReconnect() {
     if (!this.running) return;
     clearTimeout(this.reconnectTimer);
-    this.reconnectTimer = setTimeout(() => this._connect(), this.backoffMs);
+    this.reconnects += 1;
+    const jitter = Math.round(this.backoffMs * (0.8 + Math.random() * 0.4));
+    this.reconnectTimer = setTimeout(() => this._connect(), jitter);
     this.backoffMs = Math.min(30000, this.backoffMs * 2);
   }
 
@@ -212,6 +259,7 @@ export class QqWsTrigger {
       this.ws = ws;
       ws.addEventListener('open', () => {
         this.connected = true;
+        this.lastOpenAt = Date.now();
         this.lastError = '';
         this.backoffMs = 2000;
         this.logger?.info('triggers', 'qq.ws.open', { url: wsUrl });
@@ -221,9 +269,17 @@ export class QqWsTrigger {
           this.logger?.warn('triggers', 'qq.ws.frame_error', { error: err?.message ?? String(err) });
         });
       });
-      ws.addEventListener('close', () => {
+      ws.addEventListener('close', (ev) => {
         if (this.ws === ws) {
+          this.ws = null;
           this.connected = false;
+          const code = Number(ev?.code) || 0;
+          const reason = String(ev?.reason || '');
+          const onlineMs = this.lastOpenAt ? Math.max(0, Date.now() - this.lastOpenAt) : 0;
+          this.lastCloseCode = code;
+          if (reason || code) this.lastCloseReason = reason || `code=${code}`;
+          else if (!this.lastCloseReason) this.lastCloseReason = 'closed';
+          this.logger?.warn('triggers', 'qq.ws.close', { code, reason, onlineMs, url: wsUrl });
           this._scheduleReconnect();
         }
       });
@@ -231,10 +287,12 @@ export class QqWsTrigger {
         if (this.ws === ws) {
           this.lastError = err?.message || 'WS connection error';
           this.connected = false;
+          this.logger?.warn('triggers', 'qq.ws.error', { error: this.lastError, url: wsUrl });
         }
       });
     } catch (err) {
       this.lastError = err?.message ?? String(err);
+      this.logger?.warn('triggers', 'qq.ws.error', { error: this.lastError, url: wsUrl });
       this._scheduleReconnect();
     }
   }
@@ -271,7 +329,7 @@ export class QqWsTrigger {
     const key = isGroup ? `group:${ev.group_id}` : `private:${userId}`;
     const allowGroups = (cfg.qq?.allowGroups || []).map(String).filter(Boolean);
     const allowPrivs = (cfg.qq?.allowPrivates || []).map(String).filter(Boolean);
-    const allowAllWhenEmpty = cfg.qq?.allowAllWhenEmpty !== false;
+    const allowAllWhenEmpty = cfg.qq?.allowAllWhenEmpty === true;
     const isOwnerSender = Boolean(cfg.ownerQQ && userId === String(cfg.ownerQQ));
     if (isGroup) {
       if (allowGroups.length ? !allowGroups.includes(String(ev.group_id)) : !allowAllWhenEmpty) return;
@@ -388,7 +446,7 @@ export class QqWsTrigger {
       category: 'qq',
       audience: isPrivateOwner ? 'owner' : 'group',
       isOwner: isPrivateOwner,
-      trusted: isPrivateOwner || !msg.key.startsWith('group:'),
+      trusted: isPrivateOwner,
       peerId: msg.userId,
       eventType: `qq:${decision.reason}`,
     };
@@ -424,6 +482,10 @@ export class QqWsTrigger {
     return {
       enabled: Boolean(cfg.snowluma?.enabled && cfg.qq?.enabled !== false),
       connected: this.connected,
+      stale: this.isStale(),
+      reconnects: this.reconnects,
+      lastCloseCode: this.lastCloseCode,
+      lastCloseReason: this.lastCloseReason,
       lastHeartbeatAt: this.lastHeartbeatAt,
       lastError: this.lastError,
       lastChatGuardBlock: this.lastChatGuardBlock,

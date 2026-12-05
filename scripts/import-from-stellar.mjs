@@ -17,6 +17,7 @@ function defaultOldStellarRepo() {
   const candidates = [
     process.env.STELLAR_SOURCE_REPO,
     path.resolve(LITE_ROOT, '..', 'stellar'),
+    'd:\\桌面\\Dsh\\Robot\\stellar',
   ].filter(Boolean);
   return candidates.find((p) => fs.existsSync(p)) || candidates[0];
 }

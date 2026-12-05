@@ -80,6 +80,7 @@ export function createQqTool({ paths, getConfig, socialStore, waitQueue, sticker
     if (!act) throw new Error('qq 工具缺少 action 参数（可用 tool_help(topic="qq") 查看）');
 
     if (act === 'contacts') {
+      checkPermission(ctx, 'owner');
       const data = readJsonList(contactsFile, { contacts: [] });
       const list = Array.isArray(data) ? data : (data.contacts || []);
       return { total: list.length, contacts: list.slice(0, 50) };
@@ -106,6 +107,7 @@ export function createQqTool({ paths, getConfig, socialStore, waitQueue, sticker
         return { ok: true, added: next };
       }
       if (mode === 'done') {
+        checkPermission(ctx, 'trusted');
         const idx = items.findIndex((x) => x.id === args.id);
         if (idx < 0) throw new Error('未找到该待办 id');
         items[idx].status = 'done';

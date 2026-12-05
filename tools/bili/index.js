@@ -5,8 +5,8 @@ import { atomicWriteJson } from '../../core/config.js';
 import { assertOutboundSafe, checkPermission } from '../../core/security/guards.js';
 import { safeFetch, safeFetchBuffer } from '../../core/security/safe-fetch.js';
 import { localDayKey } from '../../core/brain/usage-ledger.js';
-import { FOCUS_TOPICS, scoreCandidate, selectFocusPicks } from './focus-core.mjs';
-import { biliGet, biliPostForm, extractBvid, getWbiKeys, readBiliCredentials, signWbiParams } from './api.js';
+import { FOCUS_TOPICS, parseSearchItem, selectFocusPicks } from './focus-core.mjs';
+import { biliGet, biliPostForm, extractBvid, fetchBiliView, getWbiKeys, readBiliCredentials, signWbiParams } from './api.js';
 import { buildSubtitleOutline, fetchAndCacheSubtitles, searchSubtitleBody } from './subtitles.js';
 
 function readJson(file, fallback) {
@@ -150,23 +150,13 @@ export function createBiliTool({ paths, getConfig, qqToolExec, memoryService, so
             const qs = signWbiParams({ search_type: 'video', keyword: kw, order: topic.order, page: 1 }, mixin);
             const res = await biliGet(`https://api.bilibili.com/x/web-interface/wbi/search/type?${qs}`, { cookieHeader: cookie });
             for (const raw of (res.result || []).slice(0, 8)) {
-              const scored = scoreCandidate({
-                bvid: raw.bvid,
-                title: String(raw.title || '').replace(/<[^>]+>/g, ''),
-                desc: String(raw.description || ''),
-                author: raw.author,
-                mid: raw.mid,
-                duration: raw.duration,
-                pubdate: raw.pubdate,
-                play: raw.play,
-                danmaku: raw.danmaku,
-              }, topic);
-              if (scored.ok) candidates.push(scored.item);
+              const parsed = parseSearchItem(raw, topic);
+              if (parsed) candidates.push(parsed);
             }
           } catch {}
         }
       }
-      const picks = selectFocusPicks(candidates, { perDay: Number(args.n) || 3, needPerTopic: 1 });
+      const picks = selectFocusPicks(candidates, { n: Number(args.n) || 3, perTopic: 1 });
       const saved = { day, at: Date.now(), picks };
       atomicWriteJson(stateFiles.focus, saved);
       return saved;
@@ -179,7 +169,7 @@ export function createBiliTool({ paths, getConfig, qqToolExec, memoryService, so
         bvid = extractBvid(hopped.url || hopped.body);
       }
       if (!bvid) throw new Error('未找到有效的 BV 号');
-      const view = await biliGet(`https://api.bilibili.com/x/web-interface/view?bvid=${encodeURIComponent(bvid)}`, { cookieHeader: cookie });
+      const view = await fetchBiliView(bvid, { cookieHeader: cookie });
       const aid = view.aid;
       const cid = view.cid;
       const replyData = await biliGet(`https://api.bilibili.com/x/v2/reply/main?type=1&oid=${aid}&mode=3&ps=15`, { cookieHeader: cookie }).catch(() => null);
@@ -246,7 +236,7 @@ export function createBiliTool({ paths, getConfig, qqToolExec, memoryService, so
     if (act === 'subtitles' || act === 'find') {
       const bvid = extractBvid(args.bvid || args.url || '');
       if (!bvid) throw new Error(`${act} 需要有效 bvid`);
-      const view = await biliGet(`https://api.bilibili.com/x/web-interface/view?bvid=${encodeURIComponent(bvid)}`, { cookieHeader: cookie });
+      const view = await fetchBiliView(bvid, { cookieHeader: cookie });
       const subRes = await fetchAndCacheSubtitles({ bvid, aid: view.aid, cid: view.cid, cookieHeader: cookie, biliDir: paths.biliDir });
       if (!subRes.body?.length) {
         return { bvid, found: false, note: '该视频没有官方/AI字幕（或需要登录 B站凭据后获取）' };
@@ -278,7 +268,7 @@ export function createBiliTool({ paths, getConfig, qqToolExec, memoryService, so
       const bvid = extractBvid(args.bvid || '');
       let oid = Number(args.oid) || 0;
       if (!oid && bvid) {
-        const view = await biliGet(`https://api.bilibili.com/x/web-interface/view?bvid=${encodeURIComponent(bvid)}`, { cookieHeader: cookie });
+        const view = await fetchBiliView(bvid, { cookieHeader: cookie });
         oid = view.aid;
       }
       if (!oid) throw new Error('comments 需要 bvid 或 oid');
@@ -335,7 +325,7 @@ export function createBiliTool({ paths, getConfig, qqToolExec, memoryService, so
       const bvid = extractBvid(args.bvid || '');
       let oid = Number(args.oid) || 0;
       if (!oid && bvid) {
-        const view = await biliGet(`https://api.bilibili.com/x/web-interface/view?bvid=${encodeURIComponent(bvid)}`, { cookieHeader: cookie });
+        const view = await fetchBiliView(bvid, { cookieHeader: cookie });
         oid = view.aid;
       }
       if (!oid) throw new Error('缺少 bvid 或 oid');
@@ -405,7 +395,7 @@ export function createBiliTool({ paths, getConfig, qqToolExec, memoryService, so
     }
 
     if (act === 'share_to_qq') {
-      checkPermission(ctx, 'trusted');
+      checkPermission(ctx, 'owner');
       if (cfg.capabilities?.shareToFriends === false) throw new Error('分享到 QQ 已被控制台关闭');
       const bvid = extractBvid(args.bvid || '');
       if (!bvid) throw new Error('share_to_qq 需要有效的 bvid');
@@ -450,7 +440,7 @@ export function createBiliTool({ paths, getConfig, qqToolExec, memoryService, so
       const dry = requireDryOrGo(args, { bvid, reason: args.reason || '' });
       if (dry) return dry;
       if (!cookie || !creds?.bili_jct || !creds?.mid) throw new Error('收藏视频需要先登录 B站凭据');
-      const view = await biliGet(`https://api.bilibili.com/x/web-interface/view?bvid=${encodeURIComponent(bvid)}`, { cookieHeader: cookie });
+      const view = await fetchBiliView(bvid, { cookieHeader: cookie });
       const folders = await biliGet(`https://api.bilibili.com/x/v3/fav/folder/created/list-all?up_mid=${creds.mid}`, { cookieHeader: cookie });
       const folder = (folders?.list || [])[0];
       if (!folder?.id) throw new Error('未找到可用收藏夹');
@@ -463,7 +453,7 @@ export function createBiliTool({ paths, getConfig, qqToolExec, memoryService, so
     }
 
     if (act === 'dm') {
-      checkPermission(ctx, 'trusted');
+      checkPermission(ctx, 'owner');
       const receiverMid = String(args.receiverMid || args.mid || '').replace(/\D/g, '');
       const text = String(args.text || args.message || '').trim();
       if (!receiverMid || !text) throw new Error('dm 需要 receiverMid 和 text');

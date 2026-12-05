@@ -9,6 +9,7 @@
 - **SQLite Schema v7 记忆模块**：支持话题切分、摘要页、长期事实（含隐私分级过滤）、情景日志与做梦回调（`node:sqlite` 内置驱动，无须外部数据库）。
 - **QQ 二代仿真与互呛止损**：支持 OneBot v11 HTTP/WS（含 `targetUin` 多号隔离与主人白名单）、媒体/连发防抖、通讯录一键同步与 `ChatGuard` 会话级限速。
 - **零构建统一控制台（默认 `127.0.0.1:3400`）**：深浅双色管理界面，集成总览、大脑/工具直调与人物切换、QQ/B站/QZone/媒体操作、记忆工作台、原始配置与快照灾备、安全会话吊销。
+- **可调思考强度**：控制台可在 `none` / `low` / `medium` / `high` / `max` 间热切换（DeepSeek 下 `medium` 会映射为 `high`）。
 - **Windows 原生进程托管**：提供 `service-ctl.mjs` 与 `keepalive-watchdog.mjs`，支持优雅重启（exit code 75）、崩溃退避及 Windows 开机自启。
 
 ## 环境要求

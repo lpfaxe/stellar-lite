@@ -28,8 +28,31 @@ export async function renderOverview(host, { refreshStatusBar }) {
   const pctBudget = Math.min(100, Math.round((cost.ratio || 0) * 100));
   const slots = planData.plan?.slots || [];
   const autostartOn = Boolean(svc.autostart?.installed);
+  const currentEffort = String(status.model?.reasoningEffort || '');
+  const effortOptions = [
+    ['', '默认'],
+    ['none', '关闭(none)'],
+    ['low', '低(low)'],
+    ['medium', '中(medium)'],
+    ['high', '高(high)'],
+    ['max', '极高(max)'],
+  ];
+  const alerts = [];
+  if (status.lastFailure) {
+    alerts.push(`最近回合失败 [${esc(status.lastFailure.code || 'error')}]（${fmtTime(status.lastFailure.at)}）：${esc(status.lastFailure.error || '')} · 建议：${esc(status.lastFailure.hint || '检查接口后重试')}`);
+  }
+  if (status.qq?.enabled && status.qq?.snowlumaEnabled && (status.qq?.stale || !status.qq?.wsConnected)) {
+    alerts.push(`QQ WebSocket 异常：${status.qq?.stale ? '心跳超时' : '已断线'}（重连 ${esc(status.qq?.reconnects || 0)} 次${status.qq?.lastCloseReason ? `，原因：${esc(status.qq.lastCloseReason)}` : ''}）`);
+  }
+  if (status.health?.outbox?.lastFlushError) {
+    alerts.push(`Outbox 补发异常：${esc(status.health.outbox.lastFlushError)}`);
+  }
+  const alertHtml = alerts.length
+    ? `<section class="banner-danger" style="margin-bottom:14px">${alerts.map((a) => `<div>● ${a}</div>`).join('')}</section>`
+    : '';
 
   host.innerHTML = `
+    ${alertHtml}
     <section class="grid-4">
       <div class="stat-tile"><small>今日累计花费</small><b>¥${Number(cost.totalCostCny || 0).toFixed(3)}</b><span class="muted">上限 ¥${esc(cost.dailyLimitCny)}（${pctBudget}%）</span></div>
       <div class="stat-tile"><small>缓存命中率</small><b>${Math.round((cost.cacheHitRate || 0) * 100)}%</b><span class="muted">今日共 ${esc(cost.turns || 0)} 次模型往返</span></div>
@@ -68,6 +91,16 @@ export async function renderOverview(host, { refreshStatusBar }) {
           <button class="btn ${status.runMode === 'normal' ? '' : 'ghost'} sm js-mode" data-mode="normal">正常模式</button>
           <button class="btn ${status.runMode === 'idle' ? '' : 'ghost'} sm js-mode" data-mode="idle">摸鱼模式</button>
           <button class="btn ${status.runMode === 'minimal' ? '' : 'ghost'} sm js-mode" data-mode="minimal">最低限度（仅回消息）</button>
+        </div>
+        <div style="margin-top:8px">
+          <div class="row" style="justify-content:space-between;margin-bottom:6px">
+            <small class="muted">思考强度（Reasoning Effort）</small>
+            <span class="tag">${esc(currentEffort || '默认')}</span>
+          </div>
+          <div class="row" style="gap:6px;flex-wrap:wrap">
+            ${effortOptions.map(([val, label]) => `<button class="btn ${currentEffort === val ? '' : 'ghost'} sm js-effort" data-effort="${esc(val)}">${esc(label)}</button>`).join('')}
+          </div>
+          <small class="muted" style="display:block;margin-top:6px">DeepSeek 原生档位为 none / low / high / max（medium 会映射为 high），降档建议选 low；切换后立即生效。</small>
         </div>
         <p class="muted" style="margin-top:12px">最近活动：${status.lastActivity ? `${esc(status.lastActivity.sessionKey)} · ${esc(status.lastActivity.summary)}（${fmtTime(status.lastActivity.at)}）` : '暂无唤醒记录'}</p>
       </div>
@@ -149,6 +182,18 @@ export async function renderOverview(host, { refreshStatusBar }) {
       try {
         await api.post('/api/run-mode', { mode: btn.dataset.mode });
         toast('运行模式已切换');
+        await refreshStatusBar();
+        await renderOverview(host, { refreshStatusBar });
+      } catch (err) { toast(err.message, true); }
+    });
+  });
+
+  host.querySelectorAll('.js-effort').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      try {
+        const effort = btn.dataset.effort || '';
+        await api.post('/api/brain/config', { patch: { model: { reasoningEffort: effort } } });
+        toast(`思考强度已切换为：${effort || '默认'}`);
         await refreshStatusBar();
         await renderOverview(host, { refreshStatusBar });
       } catch (err) { toast(err.message, true); }

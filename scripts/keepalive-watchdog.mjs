@@ -14,7 +14,7 @@ const RESTART_EXIT_CODE = 75;
 export function isStellarLiteProcessCmd(cmd = '') {
   const s = String(cmd || '').replace(/\\/g, '/').toLowerCase();
   if (!s || !s.includes('stellar-lite')) return false;
-  if (s.includes('/dsh/stellar') || s.includes('stellar-publish') || s.includes('stellar-manager') || s.includes('snowluma')) {
+  if (s.includes('dsh/robot/stellar') || s.includes('stellar-publish') || s.includes('stellar-manager') || s.includes('snowluma')) {
     return false;
   }
   return s.includes('index.js') || s.includes('keepalive-watchdog.mjs');
