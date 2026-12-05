@@ -1,0 +1,153 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { priceUsage, peakNote, ratesAt, DEFAULT_PRICE_TABLE, totalTokensOf } from './model-prices.js';
+
+export function localDayKey(at = Date.now()) {
+  const d = new Date(at);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
+export function openaiUsageToBuckets(raw = {}) {
+  const hit = Number(
+    raw.prompt_cache_hit_tokens
+    ?? raw.prompt_tokens_details?.cached_tokens
+    ?? raw.cacheReadTokens
+    ?? raw.cacheHit
+    ?? 0,
+  ) || 0;
+  let miss = Number(raw.prompt_cache_miss_tokens ?? raw.uncachedInputTokens ?? raw.cacheMiss ?? -1);
+  if (miss < 0) {
+    const promptTotal = Number(raw.prompt_tokens ?? raw.inputTokens ?? 0) || 0;
+    miss = Math.max(0, promptTotal - hit);
+  }
+  const output = Number(raw.completion_tokens ?? raw.outputTokens ?? raw.output ?? 0) || 0;
+  const cacheWrite = Number(raw.cacheWriteTokens ?? raw.cacheWrite ?? 0) || 0;
+  return {
+    cacheMiss: Math.max(0, Math.round(miss)),
+    cacheHit: Math.max(0, Math.round(hit)),
+    cacheWrite: Math.max(0, Math.round(cacheWrite)),
+    output: Math.max(0, Math.round(output)),
+    reasoning: Math.max(0, Math.round(Number(raw.completion_tokens_details?.reasoning_tokens ?? raw.reasoningTokens ?? 0) || 0)),
+  };
+}
+
+export class UsageLedger {
+  constructor(stateDir, cfg = {}) {
+    this.file = path.join(stateDir, 'token-usage.jsonl');
+    this.cfg = cfg;
+  }
+
+  record({ sessionKey = 'unknown', category = 'other', peerId = '', model = 'dsv4.1', usage = {}, at = Date.now() } = {}) {
+    const buckets = openaiUsageToBuckets(usage);
+    const { rates, cost } = priceUsage(buckets, { model, at });
+    const entry = {
+      at,
+      day: localDayKey(at),
+      hour: new Date(at).getHours(),
+      sessionKey,
+      category,
+      peerId: String(peerId || ''),
+      model,
+      peak: Boolean(rates.peak),
+      buckets,
+      tokens: totalTokensOf(buckets),
+      costCny: Number(cost.total.toFixed(6)),
+      costDetail: {
+        cacheHit: Number(cost.cacheHit.toFixed(6)),
+        cacheMiss: Number(cost.cacheMiss.toFixed(6)),
+        output: Number(cost.output.toFixed(6)),
+      },
+    };
+    try {
+      fs.mkdirSync(path.dirname(this.file), { recursive: true });
+      fs.appendFileSync(this.file, JSON.stringify(entry) + '\n', 'utf8');
+    } catch {}
+    return entry;
+  }
+
+  readAll() {
+    if (!fs.existsSync(this.file)) return [];
+    const lines = fs.readFileSync(this.file, 'utf8').trim().split(/\r?\n/).filter(Boolean);
+    const out = [];
+    for (const line of lines) {
+      try { out.push(JSON.parse(line)); } catch {}
+    }
+    return out;
+  }
+
+  todaySummary(now = Date.now()) {
+    const today = localDayKey(now);
+    const rows = this.readAll().filter((r) => r.day === today);
+    const byCategory = { qq: 0, bili: 0, other: 0 };
+    const bySession = {};
+    const byPeer = {};
+    const buckets = { cacheMiss: 0, cacheHit: 0, cacheWrite: 0, output: 0 };
+    let totalCost = 0;
+    let totalTokens = 0;
+
+    for (const r of rows) {
+      const c = Number(r.costCny) || 0;
+      totalCost += c;
+      totalTokens += Number(r.tokens) || 0;
+      const cat = byCategory[r.category] !== undefined ? r.category : 'other';
+      byCategory[cat] += c;
+      bySession[r.sessionKey] = (bySession[r.sessionKey] || 0) + c;
+      if (r.peerId) byPeer[r.peerId] = (byPeer[r.peerId] || 0) + c;
+      if (r.buckets) {
+        buckets.cacheMiss += Number(r.buckets.cacheMiss) || 0;
+        buckets.cacheHit += Number(r.buckets.cacheHit) || 0;
+        buckets.cacheWrite += Number(r.buckets.cacheWrite) || 0;
+        buckets.output += Number(r.buckets.output) || 0;
+      }
+    }
+
+    const hourly = Array.from({ length: 24 }, (_, h) => ({ hour: h, costCny: 0, tokens: 0 }));
+    const cutoff = now - 24 * 3600 * 1000;
+    for (const r of this.readAll()) {
+      if (r.at >= cutoff && Number.isInteger(r.hour) && hourly[r.hour]) {
+        hourly[r.hour].costCny += Number(r.costCny) || 0;
+        hourly[r.hour].tokens += Number(r.tokens) || 0;
+      }
+    }
+
+    const totalInput = buckets.cacheHit + buckets.cacheMiss;
+    const cacheHitRate = totalInput > 0 ? buckets.cacheHit / totalInput : 0;
+    const nowRates = ratesAt(this.cfg.model?.model || 'dsv4.1', now, DEFAULT_PRICE_TABLE);
+    const dailyLimit = Number(this.cfg.budget?.dailyCny) || 15;
+
+    return {
+      day: today,
+      totalCostCny: Number(totalCost.toFixed(4)),
+      dailyLimitCny: dailyLimit,
+      ratio: dailyLimit > 0 ? totalCost / dailyLimit : 0,
+      totalTokens,
+      cacheHitRate: Number(cacheHitRate.toFixed(4)),
+      buckets,
+      byCategory,
+      bySession,
+      byPeer,
+      hourly,
+      peak: Boolean(nowRates.peak),
+      peakNote: peakNote(DEFAULT_PRICE_TABLE),
+      turns: rows.length,
+    };
+  }
+
+  checkBudget(category = 'other', peerId = '') {
+    const sum = this.todaySummary();
+    const budget = this.cfg.budget || {};
+    if (budget.dailyCny > 0 && sum.totalCostCny >= budget.dailyCny) {
+      return { allowed: false, reason: `今日总预算（¥${budget.dailyCny}）已用尽（¥${sum.totalCostCny.toFixed(2)}）` };
+    }
+    const catLimit = category === 'qq' ? budget.qqDailyCny : (category === 'bili' ? budget.biliDailyCny : budget.otherDailyCny);
+    if (catLimit > 0 && (sum.byCategory[category] || 0) >= catLimit) {
+      return { allowed: false, reason: `今日 ${category} 通道预算（¥${catLimit}）已达上限` };
+    }
+    const nonAdminCap = Number(this.cfg.qq?.tokenGuard?.nonAdminDailyCostCNY) || 0;
+    if (peerId && String(peerId) !== String(this.cfg.ownerQQ || '') && nonAdminCap > 0 && (sum.byPeer[peerId] || 0) >= nonAdminCap) {
+      return { allowed: false, reason: `非主人单人每日聊天预算（¥${nonAdminCap}）已用尽`, silent: true };
+    }
+    return { allowed: true, summary: sum };
+  }
+}

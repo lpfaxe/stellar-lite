@@ -1,0 +1,140 @@
+{
+  "characterId": "deepseek",
+  "ownerQQ": "",
+  "ownerName": "主人",
+  "selfName": "DeepSeek娘",
+  "model": {
+    "provider": "openai-compatible",
+    "baseUrl": "https://api.deepseek.com/v1",
+    "model": "dsv4.1",
+    "apiKey": "",
+    "temperature": 0.7,
+    "maxTokens": 2048,
+    "timeoutMs": 90000,
+    "maxToolRounds": 10
+  },
+  "console": {
+    "host": "127.0.0.1",
+    "port": 3400,
+    "passphrase": "",
+    "trustProxy": false
+  },
+  "snowluma": {
+    "enabled": false,
+    "homeDir": "",
+    "targetUin": "",
+    "httpUrl": "http://127.0.0.1:3000",
+    "wsUrl": "ws://127.0.0.1:3001",
+    "httpToken": "",
+    "wsToken": "",
+    "webuiUrl": "http://127.0.0.1:5099",
+    "qqExePath": ""
+  },
+  "qq": {
+    "enabled": true,
+    "debounceMs": 2500,
+    "allowAllWhenEmpty": true,
+    "allowGroups": [],
+    "allowPrivates": [],
+    "denyUsers": [],
+    "wake": {
+      "preSleepWaitMs": 300000,
+      "replyQuietMs": 10000,
+      "probability": 0
+    },
+    "tokenGuard": {
+      "maxOutboundPerTurn": 8,
+      "nonAdminDailyCostCNY": 1.0
+    }
+  },
+  "proactive": {
+    "enabled": false
+  },
+  "bili": {
+    "enabled": true,
+    "night": {
+      "enabled": false,
+      "windows": [],
+      "videoTargetPerDay": 0,
+      "weeklyMax": 0
+    },
+    "interact": {
+      "enabled": true
+    },
+    "triple": {
+      "enabled": false,
+      "time": "",
+      "coin": 1
+    },
+    "commentWatch": {
+      "enabled": false,
+      "intervalMs": 300000
+    }
+  },
+  "qzone": {
+    "enabled": true,
+    "watch": false,
+    "weeklyMin": 0,
+    "dailyLimit": 0
+  },
+  "town": {
+    "enabled": false
+  },
+  "tools": {
+    "enabled": {
+      "tool_help": true,
+      "qq": true,
+      "bili": true,
+      "qzone": true,
+      "memory": true,
+      "notepad": true,
+      "media": true,
+      "web": true,
+      "town": false,
+      "rss": true
+    }
+  },
+  "rss": {
+    "enabled": true,
+    "pollIntervalMs": 1800000,
+    "autoPoll": false,
+    "autoNotify": false
+  },
+  "budget": {
+    "dailyCny": 15,
+    "qqDailyCny": 8,
+    "biliDailyCny": 6,
+    "otherDailyCny": 4
+  },
+  "runMode": "normal",
+  "capabilities": {
+    "todo": true,
+    "askOwner": true,
+    "shareToFriends": true,
+    "qzoneReact": true,
+    "dynamics": true,
+    "report": true,
+    "share": true,
+    "fishGuard": true,
+    "listenComment": false
+  },
+  "context": {
+    "memoryIndexMaxChars": 600,
+    "compactThresholdTokens": 40000,
+    "highWaterMsgs": 40,
+    "lowWaterMsgs": 14
+  },
+  "memory": {
+    "worker": true,
+    "model": true,
+    "window": {
+      "hour": 6,
+      "minute": 35,
+      "days": 3
+    },
+    "profile": {
+      "hour": 7,
+      "minute": 0
+    }
+  }
+}

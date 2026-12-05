@@ -1,0 +1,302 @@
+import { buildStaticSystemPrompt, buildEventUserTurn } from './context-assembler.js';
+import { prepareHistoryForModel } from './session-store.js';
+
+export class AgentLoop {
+  constructor({ paths, getConfig, memoryService, socialStore, sessionStore, usageLedger, turnTraceStore, registry, llmClient, logger, getBiliSelf, getQqSelf, isStopped }) {
+    this.paths = paths;
+    this.getConfig = getConfig;
+    this.memoryService = memoryService;
+    this.socialStore = socialStore;
+    this.sessionStore = sessionStore;
+    this.usageLedger = usageLedger;
+    this.turnTraceStore = turnTraceStore || null;
+    this.registry = registry;
+    this.llmClient = llmClient;
+    this.logger = logger;
+    this.getBiliSelf = getBiliSelf || (() => null);
+    this.getQqSelf = getQqSelf || (() => null);
+    this.isStopped = isStopped || (() => false);
+    this.seenToolDocs = new Map();
+  }
+
+  async run({
+    sessionKey = 'console:chat',
+    conversationKey = '',
+    category = 'other',
+    audience = 'owner',
+    isOwner = true,
+    trusted = true,
+    peerId = '',
+    eventType = 'chat',
+    eventSummary = '',
+    queryText = '',
+    extraImages = [],
+    maxRounds,
+  } = {}) {
+    const cfg = this.getConfig();
+    if (this.isStopped()) {
+      return { ok: false, blocked: true, reason: '系统处于紧急停止状态，已拒绝唤醒大模型' };
+    }
+    if (cfg.runMode === 'minimal' && category !== 'qq' && sessionKey !== 'console:chat') {
+      return { ok: false, blocked: true, reason: '当前处于最低限度模式，跳过非 QQ 主动唤醒' };
+    }
+
+    const budgetCheck = this.usageLedger.checkBudget(category, peerId);
+    if (!budgetCheck.allowed) {
+      return { ok: false, blocked: true, reason: budgetCheck.reason, silent: Boolean(budgetCheck.silent) };
+    }
+
+    const biliSelf = this.getBiliSelf();
+    const qqSelf = this.getQqSelf();
+    const { systemText, breakdown } = buildStaticSystemPrompt({
+      paths: this.paths,
+      cfg,
+      toolOverviewText: this.registry.overviewText(),
+      biliSelf,
+      qqSelf,
+    });
+    const tools = this.registry.openAiTools();
+    const sess = this.sessionStore.load(sessionKey);
+
+    const { userText, persistedUserText } = buildEventUserTurn({
+      cfg,
+      memoryService: this.memoryService,
+      socialStore: this.socialStore,
+      sessionKey,
+      conversationKey,
+      audience,
+      eventType,
+      eventSummary,
+      queryText,
+      sessionSummary: sess.summary,
+      selfId: qqSelf?.uin || '',
+    });
+
+    const userContent = Array.isArray(extraImages) && extraImages.length
+      ? [
+          { type: 'text', text: userText },
+          ...extraImages.slice(0, 4).map((url) => ({ type: 'image_url', image_url: { url } })),
+        ]
+      : userText;
+
+    // 历史中超过 2 轮的长工具输出自动折叠，极大降低重复 Token 消耗
+    const preparedHistory = prepareHistoryForModel(sess.messages || [], { keepRecentToolTurns: 2, collapseThreshold: 400 });
+    const messages = [
+      { role: 'system', content: systemText },
+      ...preparedHistory,
+      { role: 'user', content: userContent },
+    ];
+
+    // 磁盘持久化仅存干净的事件原文，不把每次动态生成的记忆索引与状态块写进历史
+    const persistedUserMsg = {
+      role: 'user',
+      content: Array.isArray(extraImages) && extraImages.length
+        ? `${persistedUserText}\n[附带 ${extraImages.length} 张图片]`
+        : persistedUserText,
+    };
+
+    const roundsCap = Math.max(1, Math.min(20, Number(maxRounds || cfg.model?.maxToolRounds || 10)));
+    const newPersisted = [persistedUserMsg];
+    const toolTrace = [];
+    const roundRecords = [];
+    const totalUsage = { cacheMiss: 0, cacheHit: 0, cacheWrite: 0, output: 0 };
+    let totalCostCny = 0;
+    let finalAssistant = null;
+    let usedModel = cfg.model?.model || 'dsv4.1';
+    let qqReplied = false;
+
+    if (!this.seenToolDocs.has(sessionKey)) {
+      this.seenToolDocs.set(sessionKey, new Set());
+    }
+    const sessionSeenTools = this.seenToolDocs.get(sessionKey);
+
+    for (let round = 0; round < roundsCap; round += 1) {
+      let resp;
+      try {
+        resp = await this.llmClient.chat({ messages, tools });
+      } catch (err) {
+        const lastMsg = messages[messages.length - 1];
+        const hasVision = Array.isArray(lastMsg?.content) && lastMsg.content.some((p) => p?.type === 'image_url');
+        if (hasVision) {
+          this.logger?.warn('brain', 'vision.fallback', { sessionKey, error: err?.message ?? String(err) });
+          messages[messages.length - 1] = {
+            role: 'user',
+            content: '[系统提示] 当前模型接口暂不支持直接查看图片，请用真人口吻自然说明自己看不了图（不要说接口/模型报错等技术术语）。',
+          };
+          resp = await this.llmClient.chat({ messages, tools });
+        } else {
+          throw err;
+        }
+      }
+      usedModel = resp.model || usedModel;
+      const rec = this.usageLedger.record({
+        sessionKey,
+        category,
+        peerId,
+        model: usedModel,
+        usage: resp.usage,
+      });
+      totalCostCny += rec.costCny;
+      totalUsage.cacheMiss += rec.buckets.cacheMiss;
+      totalUsage.cacheHit += rec.buckets.cacheHit;
+      totalUsage.cacheWrite += rec.buckets.cacheWrite;
+      totalUsage.output += rec.buckets.output;
+      roundRecords.push({
+        round: round + 1,
+        cacheHit: rec.buckets.cacheHit,
+        cacheMiss: rec.buckets.cacheMiss,
+        output: rec.buckets.output,
+        costCny: rec.costCny,
+      });
+
+      const assistantMsg = resp.message;
+      messages.push(assistantMsg);
+      newPersisted.push(assistantMsg);
+      finalAssistant = assistantMsg;
+
+      const toolCalls = Array.isArray(assistantMsg.tool_calls) ? assistantMsg.tool_calls : [];
+      if (!toolCalls.length) break;
+
+      const pendingVisionImages = [];
+
+      for (const tc of toolCalls) {
+        const toolName = String(tc.function?.name || '');
+        let args = {};
+        try {
+          args = tc.function?.arguments ? JSON.parse(tc.function.arguments) : {};
+        } catch {
+          args = { __parseError: tc.function?.arguments || '' };
+        }
+
+        const startedAt = Date.now();
+        let outputText = '';
+        let toolOk = true;
+        try {
+          const ctx = {
+            sessionKey,
+            conversationKey,
+            category,
+            audience,
+            isOwner: Boolean(isOwner),
+            trusted: Boolean(trusted),
+            peerId,
+          };
+          const rawRes = await this.registry.execute(toolName, args, ctx);
+          if (toolName === 'qq' && ['send', 'reply_and_finish', 'send_image', 'sticker_send'].includes(String(args?.action || '').toLowerCase())) {
+            qqReplied = true;
+          }
+          let res = rawRes;
+          if (rawRes && typeof rawRes === 'object' && Array.isArray(rawRes.__visionImages) && rawRes.__visionImages.length) {
+            for (const vi of rawRes.__visionImages.slice(0, 3)) {
+              if (vi?.base64 && vi?.mime) pendingVisionImages.push(vi);
+            }
+            const { __visionImages: _stripped, ...rest } = rawRes;
+            res = rest;
+          }
+
+          let rulePrefix = '';
+          if (toolName !== 'tool_help' && !sessionSeenTools.has(toolName)) {
+            sessionSeenTools.add(toolName);
+            const tip = this.registry.firstUseNotice(toolName);
+            if (tip) rulePrefix = `${tip}\n---\n`;
+          }
+          outputText = rulePrefix + (typeof res === 'string' ? res : JSON.stringify(res, null, 2));
+        } catch (err) {
+          toolOk = false;
+          outputText = `工具执行失败（${toolName}）：${err?.message ?? String(err)}`;
+        }
+
+        const durationMs = Date.now() - startedAt;
+        let truncatedOutput = outputText.length > 24000 ? outputText.slice(0, 24000) + '\n…[truncated]' : outputText;
+        if (category === 'qq' && round === roundsCap - 2 && !qqReplied) {
+          truncatedOutput += '\n[系统提示：即将到达本轮步数上限，请立即基于已有信息调用 qq(action="reply_and_finish") 回复对方，不要继续调用检索工具]';
+        }
+        toolTrace.push({
+          round: round + 1,
+          tool: toolName,
+          action: String(args?.action || ''),
+          args,
+          ok: toolOk,
+          durationMs,
+          resultChars: truncatedOutput.length,
+          preview: truncatedOutput.slice(0, 240),
+        });
+        this.logger?.info('tools', 'tool.exec', { sessionKey, tool: toolName, action: args?.action || '', ok: toolOk, durationMs });
+
+        const toolMsg = {
+          role: 'tool',
+          tool_call_id: tc.id,
+          content: truncatedOutput,
+        };
+        messages.push(toolMsg);
+        newPersisted.push(toolMsg);
+      }
+
+      // 真多模态看图：当前回合临时喂给模型 image_url，历史持久化只记紧凑文本，防止 base64 反复重发烧钱
+      if (pendingVisionImages.length) {
+        messages.push({
+          role: 'user',
+          content: [
+            { type: 'text', text: `[多模态看图] 工具返回了 ${pendingVisionImages.length} 张图片，请直接查看画面内容后继续回复或执行动作：` },
+            ...pendingVisionImages.map((vi) => ({
+              type: 'image_url',
+              image_url: { url: `data:${vi.mime};base64,${vi.base64}` },
+            })),
+          ],
+        });
+        newPersisted.push({
+          role: 'user',
+          content: `[已查看 ${pendingVisionImages.length} 张图片：${pendingVisionImages.map((v) => v.label || 'image').join('、')}]`,
+        });
+      }
+    }
+
+    this.sessionStore.appendMessages(sessionKey, newPersisted, {
+      highWater: Number(cfg.context?.highWaterMsgs) || 40,
+      lowWater: Number(cfg.context?.lowWaterMsgs) || 14,
+    });
+
+    const inputTotal = totalUsage.cacheHit + totalUsage.cacheMiss;
+    const cacheHitRate = inputTotal > 0 ? Number((totalUsage.cacheHit / inputTotal).toFixed(4)) : 0;
+    const heaviest = toolTrace.slice().sort((a, b) => (b.resultChars || 0) - (a.resultChars || 0))[0];
+    this.turnTraceStore?.record({
+      sessionKey,
+      category,
+      eventType,
+      model: usedModel,
+      rounds: roundRecords,
+      tools: toolTrace.map((t) => ({
+        round: t.round,
+        tool: t.tool,
+        action: t.action,
+        resultChars: t.resultChars,
+        durationMs: t.durationMs,
+        ok: t.ok,
+      })),
+      totalUsage,
+      totalCostCny: Number(totalCostCny.toFixed(6)),
+      cacheHitRate,
+      heaviestTool: heaviest ? { tool: `${heaviest.tool}.${heaviest.action}`, chars: heaviest.resultChars } : null,
+    });
+
+    this.logger?.info('brain', 'turn.complete', {
+      sessionKey,
+      category,
+      eventType,
+      toolCalls: toolTrace.length,
+      costCny: Number(totalCostCny.toFixed(6)),
+      usage: totalUsage,
+    });
+
+    return {
+      ok: true,
+      sessionKey,
+      replyText: String(finalAssistant?.content || ''),
+      toolTrace,
+      usage: totalUsage,
+      costCny: Number(totalCostCny.toFixed(6)),
+      cacheHitRate,
+      systemBreakdown: breakdown,
+    };
+  }
+}

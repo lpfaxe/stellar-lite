@@ -1,0 +1,130 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { assertPathInside } from '../../core/security/guards.js';
+import { safeFetch, safeFetchBuffer } from '../../core/security/safe-fetch.js';
+import { listCabinetNames, saveToCabinet, CABINET_INDEX } from './file-cabinet.js';
+import { extractDocument } from './doc-extract.js';
+import { plotFunction } from './diagram/function-plot.js';
+import { plotCurve } from './diagram/curve-plot.js';
+import { drawMindmap } from './diagram/mindmap.js';
+import { renderSvgToPng } from './diagram/render.js';
+
+export function createMediaTool({ paths }) {
+  const webimgDir = path.join(paths.mediaDir, 'webimg');
+  fs.mkdirSync(webimgDir, { recursive: true });
+  fs.mkdirSync(paths.filesDir, { recursive: true });
+
+  return async function executeMedia(args = {}) {
+    const act = String(args.action || '').trim().toLowerCase();
+
+    if (act === 'files_list') {
+      return { dir: paths.filesDir, files: listCabinetNames(paths.filesDir) };
+    }
+
+    if (act === 'files_read') {
+      const name = path.basename(String(args.name || '').trim());
+      if (!name || name === CABINET_INDEX) throw new Error('禁止读取文件柜索引或非法文件名');
+      const target = assertPathInside(path.join(paths.filesDir, name), [paths.filesDir]);
+      const buf = fs.readFileSync(target);
+      return {
+        name,
+        bytes: buf.length,
+        text: buf.subarray(0, 64 * 1024).toString('utf8'),
+        truncated: buf.length > 64 * 1024,
+      };
+    }
+
+    if (act === 'files_save') {
+      const name = String(args.name || '').trim();
+      const content = String(args.text ?? args.content ?? '');
+      if (!name || !content) throw new Error('files_save 需要 name 与 text');
+      return saveToCabinet(paths.filesDir, name, Buffer.from(content, 'utf8'), { by: 'stellar', note: args.note || '' });
+    }
+
+    if (act === 'diagram_function') {
+      const r = plotFunction(args);
+      const out = await renderSvgToPng(r.svg, { width: r.width, prefix: 'function' });
+      return { ok: true, file: out.file, width: out.width, height: out.height, bytes: out.bytes, meta: r.meta };
+    }
+
+    if (act === 'diagram_curve') {
+      const r = plotCurve(args);
+      const out = await renderSvgToPng(r.svg, { width: r.width, prefix: 'curve' });
+      return { ok: true, file: out.file, width: out.width, height: out.height, bytes: out.bytes, meta: r.meta };
+    }
+
+    if (act === 'diagram_mindmap') {
+      const r = drawMindmap(args.tree, { width: args.width, height: args.height });
+      const out = await renderSvgToPng(r.svg, { width: r.width, prefix: 'mindmap' });
+      return { ok: true, file: out.file, width: out.width, height: out.height, bytes: out.bytes, meta: r.meta };
+    }
+
+    if (act === 'webimg_list') {
+      const names = fs.readdirSync(webimgDir).filter((n) => /\.(png|jpe?g|webp|gif)$/i.test(n));
+      return { dir: webimgDir, count: names.length, files: names.slice(0, 30) };
+    }
+
+    if (act === 'webimg_search') {
+      const q = String(args.query || '').trim();
+      if (!q) throw new Error('webimg_search 需要 query');
+      const url = `https://cn.bing.com/images/search?q=${encodeURIComponent(q)}&form=HDRSC2`;
+      const page = await safeFetch(url, 80000);
+      const urls = [...new Set((page.body.match(/https?:\/\/[^"'\s<>]+\.(?:jpg|jpeg|png|webp)/gi) || []))].slice(0, Number(args.n) || 5);
+      const downloaded = [];
+      if (args.download === true && urls.length) {
+        for (let i = 0; i < Math.min(2, urls.length); i += 1) {
+          try {
+            const img = await safeFetchBuffer(urls[i], 4 * 1024 * 1024);
+            const fname = `img-${Date.now()}-${i + 1}.jpg`;
+            fs.writeFileSync(path.join(webimgDir, fname), img.buffer);
+            downloaded.push(path.join(webimgDir, fname));
+          } catch {}
+        }
+      }
+      return { query: q, candidates: urls, downloaded };
+    }
+
+    if (act === 'doc_read' || act === 'pdf_read') {
+      const rawPath = String(args.path || (args.name ? path.join(paths.filesDir, path.basename(String(args.name))) : '')).trim();
+      if (!rawPath) throw new Error(`${act} 需要提供 path 或文件柜文件名 name`);
+      const file = assertPathInside(rawPath, [paths.filesDir, paths.mediaDir]);
+      const res = await extractDocument({
+        filePath: file,
+        maxChars: Number(args.maxChars) || 12000,
+        maxPages: Number(args.maxPages) || 15,
+        maxRows: Number(args.maxRows) || 250,
+      });
+      if (!res.ok) throw new Error(res.error || '文档解析失败');
+      return {
+        file,
+        kind: res.kind,
+        kindLabel: res.kindLabel,
+        chars: res.chars,
+        clipped: res.clipped,
+        meta: res.meta,
+        text: res.text,
+      };
+    }
+
+    if (act === 'douyin_read') {
+      const rawUrl = String(args.url || '').match(/https?:\/\/[^\s"'<>]+/)?.[0];
+      if (!rawUrl) throw new Error('未检测到抖音链接');
+      const u = new URL(rawUrl);
+      if (!/(?:^|\.)(douyin\.com|iesdouyin\.com)$/i.test(u.hostname)) {
+        throw new Error('douyin_read 仅允许 douyin.com / iesdouyin.com 域名');
+      }
+      const page = await safeFetch(rawUrl, 60000);
+      const title = page.body.match(/<title[^>]*>([^<]+)<\/title>/i)?.[1] || '';
+      const desc = page.body.match(/<meta[^>]+name=["']description["'][^>]+content=["']([^"']+)["']/i)?.[1] || '';
+      return { url: page.url, title, desc };
+    }
+
+    if (act === 'vlog_status') {
+      const vlogFile = path.join(paths.stateDir, 'vlog-queue.json');
+      if (!fs.existsSync(vlogFile)) return { items: [] };
+      return JSON.parse(fs.readFileSync(vlogFile, 'utf8'));
+    }
+
+    throw new Error(`未知 media 动作：${act}`);
+  };
+}

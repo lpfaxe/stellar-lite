@@ -1,0 +1,153 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { atomicWriteJson } from '../config.js';
+
+function safeFileKey(sessionKey) {
+  return String(sessionKey || 'default').replace(/[^a-zA-Z0-9_.-]/g, '_');
+}
+
+/**
+ * 折叠距离现在超过 keepRecentToolTurns 轮的较长工具结果，保留磁盘原件、大幅降低后续重放 Token。
+ */
+export function prepareHistoryForModel(messages = [], { keepRecentToolTurns = 2, collapseThreshold = 400 } = {}) {
+  const list = Array.isArray(messages) ? messages : [];
+  if (!list.length) return [];
+
+  // 从后往前数 user 轮次，定位保留完整工具输出的分界点
+  let userTurnsSeen = 0;
+  let recentCutoffIdx = 0;
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    if (list[i]?.role === 'user') {
+      userTurnsSeen += 1;
+      if (userTurnsSeen >= keepRecentToolTurns) {
+        recentCutoffIdx = i;
+        break;
+      }
+    }
+  }
+
+  // 建立 tool_call_id -> toolName 映射
+  const idToTool = new Map();
+  for (const m of list) {
+    if (m?.role === 'assistant' && Array.isArray(m.tool_calls)) {
+      for (const tc of m.tool_calls) {
+        if (tc?.id) idToTool.set(tc.id, String(tc.function?.name || 'tool'));
+      }
+    }
+  }
+
+  return list.map((m, idx) => {
+    if (idx < recentCutoffIdx && m?.role === 'tool' && typeof m.content === 'string' && m.content.length > collapseThreshold) {
+      const toolName = idToTool.get(m.tool_call_id) || 'tool';
+      return {
+        ...m,
+        content: `[已折叠历史工具结果(${toolName})，原长 ${m.content.length} 字，如需细节请重新调用]`,
+      };
+    }
+    return m;
+  });
+}
+
+export class SessionStore {
+  constructor(sessionsDir) {
+    this.dir = sessionsDir;
+    fs.mkdirSync(this.dir, { recursive: true });
+  }
+
+  _file(sessionKey) {
+    return path.join(this.dir, `${safeFileKey(sessionKey)}.json`);
+  }
+
+  load(sessionKey) {
+    const file = this._file(sessionKey);
+    if (!fs.existsSync(file)) {
+      return {
+        sessionKey,
+        summary: '',
+        messages: [],
+        updatedAt: 0,
+        compactedCount: 0,
+      };
+    }
+    try {
+      const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+      return {
+        sessionKey,
+        summary: String(data.summary || ''),
+        messages: Array.isArray(data.messages) ? data.messages : [],
+        updatedAt: Number(data.updatedAt) || 0,
+        compactedCount: Number(data.compactedCount) || 0,
+      };
+    } catch {
+      return { sessionKey, summary: '', messages: [], updatedAt: 0, compactedCount: 0 };
+    }
+  }
+
+  save(sessionKey, state) {
+    const next = {
+      sessionKey,
+      summary: String(state.summary || ''),
+      messages: Array.isArray(state.messages) ? state.messages : [],
+      updatedAt: Date.now(),
+      compactedCount: Number(state.compactedCount) || 0,
+    };
+    atomicWriteJson(this._file(sessionKey), next);
+    return next;
+  }
+
+  /**
+   * 水桶式批量压缩：达到 highWater（默认 40 条）才一次性截断回 lowWater（默认 14 条），
+   * 期间保持前缀连续不变，避免滑窗每轮变化击穿 KV-Cache。
+   */
+  appendMessages(sessionKey, newMsgs = [], { highWater = 40, lowWater = 14 } = {}) {
+    const st = this.load(sessionKey);
+    for (const m of newMsgs) {
+      if (m && m.role) st.messages.push(m);
+    }
+    const hi = Math.max(12, Number(highWater) || 40);
+    const lo = Math.max(4, Math.min(hi - 4, Number(lowWater) || 14));
+    if (st.messages.length >= hi) {
+      const dropCount = st.messages.length - lo;
+      const dropped = st.messages.slice(0, dropCount);
+      const keep = st.messages.slice(dropCount);
+      while (keep.length && keep[0].role === 'tool') {
+        dropped.push(keep.shift());
+      }
+      const snippets = dropped
+        .filter((m) => (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string' && m.content.trim())
+        .slice(-8)
+        .map((m) => `${m.role === 'user' ? '收' : '答'}:${m.content.replace(/\s+/g, ' ').slice(0, 60)}`);
+      if (snippets.length) {
+        const merged = [st.summary, ...snippets].filter(Boolean).join('；');
+        st.summary = merged.length > 600 ? merged.slice(-600) : merged;
+      }
+      st.messages = keep;
+      st.compactedCount += dropped.length;
+    }
+    return this.save(sessionKey, st);
+  }
+
+  reset(sessionKey) {
+    const file = this._file(sessionKey);
+    if (fs.existsSync(file)) fs.unlinkSync(file);
+    return { ok: true };
+  }
+
+  listSessions() {
+    if (!fs.existsSync(this.dir)) return [];
+    const out = [];
+    for (const name of fs.readdirSync(this.dir)) {
+      if (!name.endsWith('.json')) continue;
+      try {
+        const data = JSON.parse(fs.readFileSync(path.join(this.dir, name), 'utf8'));
+        out.push({
+          sessionKey: data.sessionKey || name.slice(0, -5),
+          messageCount: Array.isArray(data.messages) ? data.messages.length : 0,
+          compactedCount: Number(data.compactedCount) || 0,
+          updatedAt: Number(data.updatedAt) || 0,
+        });
+      } catch {}
+    }
+    return out.sort((a, b) => b.updatedAt - a.updatedAt);
+  }
+}

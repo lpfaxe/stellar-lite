@@ -1,0 +1,182 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { sendJson, readJsonBody } from '../http-util.js';
+import { redactConfig } from '../../core/config.js';
+import { ensurePersonaCard, readPersonaCard, savePersonaCard } from '../../core/persona/index.js';
+import { readSafetyBoundary, saveSafetyBoundary } from '../../core/security/safety-policy.js';
+import { inspectContextBreakdown } from '../../core/brain/context-assembler.js';
+
+export async function handleBrainRoutes({ req, res, url, app, auth }) {
+  const { paths, getConfig, updateConfig, registry, memoryService, socialStore, sessionStore, agentLoop } = app;
+
+  if (url.pathname === '/api/brain/context' && req.method === 'GET') {
+    const sessionKey = url.searchParams.get('sessionKey') || 'owner:private';
+    const breakdown = inspectContextBreakdown({
+      paths,
+      cfg: getConfig(),
+      registry,
+      memoryService,
+      socialStore,
+      sessionStore,
+      sessionKey,
+    });
+    return sendJson(res, 200, { ok: true, ...breakdown });
+  }
+
+  if (url.pathname === '/api/brain/characters' && req.method === 'GET') {
+    const cfg = getConfig();
+    fs.mkdirSync(paths.charactersDir, { recursive: true });
+    const entries = fs.readdirSync(paths.charactersDir, { withFileTypes: true })
+      .filter((d) => d.isDirectory())
+      .map((d) => {
+        const card = readPersonaCard(paths, d.name);
+        const dbPath = path.join(paths.charactersDir, d.name, 'memory', 'memory.db');
+        let dbBytes = 0;
+        try { dbBytes = fs.statSync(dbPath).size; } catch {}
+        return {
+          id: card.characterId,
+          name: card.name,
+          chars: (card.core || '').length,
+          dbBytes,
+          active: card.characterId === (cfg.characterId || 'deepseek'),
+        };
+      });
+    return sendJson(res, 200, { ok: true, current: cfg.characterId || 'deepseek', characters: entries });
+  }
+
+  if (url.pathname === '/api/brain/characters/switch' && req.method === 'POST') {
+    if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
+    const body = await readJsonBody(req);
+    const rawId = String(body.characterId || '').trim();
+    const safeId = rawId.replace(/[^a-zA-Z0-9_-]/g, '_');
+    if (!safeId) return sendJson(res, 400, { ok: false, message: '角色 ID 不能为空' });
+    ensurePersonaCard(paths, safeId);
+    if (body.persona && String(body.persona).trim()) {
+      savePersonaCard(paths, safeId, String(body.persona));
+    }
+    const patch = { characterId: safeId };
+    if (body.selfName !== undefined && String(body.selfName).trim()) {
+      patch.selfName = String(body.selfName).trim();
+    }
+    const next = updateConfig(patch);
+    app.logger.audit('character.switch', { characterId: safeId, selfName: next.selfName });
+    return sendJson(res, 200, { ok: true, characterId: next.characterId, selfName: next.selfName });
+  }
+
+  if (url.pathname === '/api/brain/persona' && req.method === 'GET') {
+    const cfg = getConfig();
+    return sendJson(res, 200, { ok: true, ...readPersonaCard(paths, cfg.characterId || 'deepseek') });
+  }
+
+  if (url.pathname === '/api/brain/persona' && req.method === 'POST') {
+    if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
+    const body = await readJsonBody(req);
+    const cfg = getConfig();
+    const saved = savePersonaCard(paths, cfg.characterId || 'deepseek', body.content || '');
+    if (!saved.ok) return sendJson(res, 400, saved);
+    app.logger.audit('persona.save', { chars: saved.chars });
+    return sendJson(res, 200, saved);
+  }
+
+  if (url.pathname === '/api/brain/safety' && req.method === 'GET') {
+    return sendJson(res, 200, { ok: true, content: readSafetyBoundary(paths) });
+  }
+
+  if (url.pathname === '/api/brain/safety' && req.method === 'POST') {
+    if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
+    const body = await readJsonBody(req);
+    const saved = saveSafetyBoundary(paths, body.content || '');
+    if (!saved.ok) return sendJson(res, 400, { ok: false, message: (saved.blockers || []).join('；'), blockers: saved.blockers });
+    app.logger.audit('safety.save', { chars: saved.content.length });
+    return sendJson(res, 200, { ok: true, content: saved.content });
+  }
+
+  if (url.pathname === '/api/brain/config' && req.method === 'GET') {
+    return sendJson(res, 200, { ok: true, config: redactConfig(getConfig()) });
+  }
+
+  if (url.pathname === '/api/brain/config' && req.method === 'POST') {
+    if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
+    const body = await readJsonBody(req);
+    const patch = body.patch && typeof body.patch === 'object' ? body.patch : body;
+    const next = updateConfig(patch);
+    app.logger.audit('config.save', { keys: Object.keys(patch || {}) });
+    return sendJson(res, 200, { ok: true, config: redactConfig(next) });
+  }
+
+  if (url.pathname === '/api/brain/sessions' && req.method === 'GET') {
+    return sendJson(res, 200, { ok: true, sessions: sessionStore.listSessions() });
+  }
+
+  if (url.pathname === '/api/brain/session' && req.method === 'GET') {
+    const key = String(url.searchParams.get('key') || 'console:chat');
+    const sess = sessionStore.load(key);
+    const previewMsgs = (sess.messages || []).map((m) => ({
+      role: m.role,
+      content: typeof m.content === 'string'
+        ? (m.content.length > 1500 ? m.content.slice(0, 1500) + '…' : m.content)
+        : m.content,
+      tool_calls: m.tool_calls ? m.tool_calls.map((t) => t.function?.name || t.id) : undefined,
+    }));
+    return sendJson(res, 200, { ok: true, session: { ...sess, messages: previewMsgs } });
+  }
+
+  if (url.pathname === '/api/brain/traces' && req.method === 'GET') {
+    const limit = Math.max(1, Math.min(100, Number(url.searchParams.get('limit')) || 30));
+    const traces = app.turnTraceStore ? app.turnTraceStore.list(limit) : [];
+    return sendJson(res, 200, { ok: true, traces });
+  }
+
+  if (url.pathname === '/api/brain/sessions/reset' && req.method === 'POST') {
+    if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
+    const body = await readJsonBody(req);
+    const key = String(body.sessionKey || 'console:chat');
+    sessionStore.reset(key);
+    return sendJson(res, 200, { ok: true, reset: key });
+  }
+
+  if (url.pathname === '/api/brain/tool-exec' && req.method === 'POST') {
+    if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
+    const body = await readJsonBody(req);
+    const tool = String(body.tool || '').trim();
+    const args = body.args && typeof body.args === 'object' ? body.args : {};
+    if (!tool) return sendJson(res, 400, { ok: false, message: 'tool 不能为空' });
+    const cfg = getConfig();
+    const started = Date.now();
+    try {
+      const result = await registry.execute(tool, args, {
+        isOwner: true,
+        trusted: true,
+        sessionKey: 'console:tool',
+        conversationKey: cfg.ownerQQ ? `private:${cfg.ownerQQ}` : '',
+      });
+      app.logger.audit('brain.tool_exec', { tool, action: args.action || '', ok: true });
+      return sendJson(res, 200, { ok: true, tool, durationMs: Date.now() - started, result });
+    } catch (err) {
+      app.logger.audit('brain.tool_exec', { tool, action: args.action || '', ok: false, error: err?.message ?? String(err) });
+      return sendJson(res, 400, { ok: false, tool, durationMs: Date.now() - started, message: err?.message ?? String(err) });
+    }
+  }
+
+  if (url.pathname === '/api/brain/chat' && req.method === 'POST') {
+    if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
+    const body = await readJsonBody(req);
+    const message = String(body.message || '').trim();
+    if (!message) return sendJson(res, 400, { ok: false, message: '消息不能为空' });
+    const sessionKey = String(body.sessionKey || 'console:chat');
+    const result = await agentLoop.run({
+      sessionKey,
+      conversationKey: sessionKey === 'owner:private' && getConfig().ownerQQ ? `private:${getConfig().ownerQQ}` : '',
+      category: 'other',
+      audience: 'owner',
+      isOwner: true,
+      trusted: true,
+      eventType: 'console:chat',
+      eventSummary: message,
+      queryText: message,
+    });
+    return sendJson(res, result.ok ? 200 : 400, result);
+  }
+
+  return false;
+}

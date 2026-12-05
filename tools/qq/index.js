@@ -1,0 +1,628 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { assertOutboundSafe, checkPermission, assertPathInside } from '../../core/security/guards.js';
+import { validateFetchUrl, safeFetchBuffer, looksLikeImageBuffer } from '../../core/security/safe-fetch.js';
+import { extractDocument } from '../media/doc-extract.js';
+
+function detectImageMime(buf) {
+  if (!buf || buf.length < 12) return 'image/jpeg';
+  if (buf[0] === 0x89 && buf[1] === 0x50) return 'image/png';
+  if (buf[0] === 0x47 && buf[1] === 0x49) return 'image/gif';
+  if (buf[0] === 0x52 && buf[1] === 0x49) return 'image/webp';
+  return 'image/jpeg';
+}
+import { atomicWriteJson } from '../../core/config.js';
+import { closeGate, assessConversationClosure, makeClosureRecord } from '../../core/social-v2/index.js';
+
+function readJsonList(file, fallback = []) {
+  if (!fs.existsSync(file)) return fallback;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return parsed;
+  } catch {
+    return fallback;
+  }
+}
+
+export function createQqTool({ paths, getConfig, socialStore, waitQueue, stickers, slang, memoryService, onebot, outboxPush }) {
+  const contactsFile = path.join(paths.stateDir, 'contacts.json');
+  const todosFile = path.join(paths.stateDir, 'todos.json');
+  const askOwnerFile = path.join(paths.stateDir, 'owner-questions.json');
+
+  function requireToken(st, token) {
+    if (!token || String(token) !== String(st.agentToken)) {
+      throw new Error('会话令牌无效或缺失：请传唤醒提示里【会话令牌】的值');
+    }
+  }
+
+  function protectedIdsOf(cfg) {
+    const ids = [];
+    if (cfg.ownerQQ) ids.push(String(cfg.ownerQQ));
+    return ids;
+  }
+
+  async function dispatchTextOrSegments(key, text, { replyToMessageId = '', atUserId = '' } = {}) {
+    const cfg = getConfig();
+    assertOutboundSafe(text, {
+      protectedIds: protectedIdsOf(cfg),
+      surface: 'QQ 消息',
+      allowKnownIds: key === `private:${cfg.ownerQQ}`,
+    });
+
+    const segs = [];
+    if (replyToMessageId) segs.push({ type: 'reply', data: { id: String(replyToMessageId) } });
+    if (atUserId) segs.push({ type: 'at', data: { qq: String(atUserId) } });
+    segs.push({ type: 'text', data: { text: String(text) } });
+
+    const isGroup = key.startsWith('group:');
+    const targetId = key.replace(/^(group|private):/, '');
+    if (!cfg.snowluma?.enabled) {
+      return { simulated: true, key, text };
+    }
+    try {
+      const res = isGroup
+        ? await onebot.sendGroupMsg(targetId, segs)
+        : await onebot.sendPrivateMsg(targetId, segs);
+      return { sent: true, key, messageId: res?.message_id || '' };
+    } catch (err) {
+      if (outboxPush) {
+        outboxPush({ key, text, replyToMessageId, atUserId, error: err?.message ?? String(err) });
+      }
+      throw err;
+    }
+  }
+
+  return async function executeQq(args = {}, ctx = {}) {
+    const cfg = getConfig();
+    const act = String(args.action || '').trim().toLowerCase();
+    const key = String(args.key || ctx.conversationKey || '').trim();
+    if (!act) throw new Error('qq 工具缺少 action 参数（可用 tool_help(topic="qq") 查看）');
+
+    if (act === 'contacts') {
+      const data = readJsonList(contactsFile, { contacts: [] });
+      const list = Array.isArray(data) ? data : (data.contacts || []);
+      return { total: list.length, contacts: list.slice(0, 50) };
+    }
+
+    if (act === 'todo') {
+      const data = readJsonList(todosFile, { items: [] });
+      const items = Array.isArray(data.items) ? data.items : (Array.isArray(data) ? data : []);
+      const mode = String(args.actionMode || 'list').toLowerCase();
+      if (mode === 'list') return { items: items.slice(0, 30) };
+      if (mode === 'add') {
+        checkPermission(ctx, 'trusted');
+        const next = {
+          id: 'td-' + Date.now().toString(36),
+          text: String(args.text || '').slice(0, 200),
+          dueAt: args.dueAt || '',
+          by: ctx.peerId || key,
+          status: 'pending',
+          createdAt: Date.now(),
+        };
+        if (!next.text) throw new Error('待办内容不能为空');
+        items.unshift(next);
+        atomicWriteJson(todosFile, { items });
+        return { ok: true, added: next };
+      }
+      if (mode === 'done') {
+        const idx = items.findIndex((x) => x.id === args.id);
+        if (idx < 0) throw new Error('未找到该待办 id');
+        items[idx].status = 'done';
+        items[idx].doneAt = Date.now();
+        atomicWriteJson(todosFile, { items });
+        return { ok: true, item: items[idx] };
+      }
+      throw new Error('未知 todo actionMode');
+    }
+
+    if (act === 'ask_owner') {
+      if (cfg.capabilities?.askOwner === false) throw new Error('「替人问主人」能力已被控制台关闭');
+      const question = String(args.question || args.text || '').trim();
+      if (!question) throw new Error('提问内容不能为空');
+      const data = readJsonList(askOwnerFile, { items: [] });
+      const items = Array.isArray(data.items) ? data.items : [];
+      const rec = {
+        id: 'q-' + Math.random().toString(36).slice(2, 7),
+        fromKey: key,
+        fromPeer: ctx.peerId || '',
+        question: question.slice(0, 300),
+        status: 'pending',
+        createdAt: Date.now(),
+      };
+      items.unshift(rec);
+      atomicWriteJson(askOwnerFile, { items: items.slice(0, 50) });
+      if (cfg.ownerQQ && cfg.snowluma?.enabled) {
+        await dispatchTextOrSegments(`private:${cfg.ownerQQ}`, `[替人问主人 #${rec.id}]（来自 ${key}）：${rec.question}`);
+      }
+      return { ok: true, questionId: rec.id, notifiedOwner: Boolean(cfg.ownerQQ) };
+    }
+
+    if (act === 'stickers_list') {
+      const list = stickers.search({ q: args.query || args.q || '', emotion: args.emotion || '', limit: Number(args.limit) || 20 });
+      return { count: list.length, stickers: list.map((s) => ({ id: s.id, emotion: s.emotion, remark: s.remark, content: s.content })) };
+    }
+
+    if (act === 'slang_query') {
+      return { items: slang.query(args.query || args.term || '') };
+    }
+
+    if (act === 'slang_submit') {
+      return slang.submit({ term: args.term, context: args.context, by: key });
+    }
+
+    if (act === 'status') {
+      if (!cfg.snowluma?.enabled) return { ok: true, simulated: true, selfName: cfg.selfName || 'Cetus' };
+      return await onebot.checkLoginStatus({ fresh: true });
+    }
+
+    if (act === 'list_groups') {
+      checkPermission(ctx, 'owner');
+      if (!cfg.snowluma?.enabled) return { simulated: true, groups: [] };
+      const data = await onebot.call('get_group_list', {});
+      const list = Array.isArray(data) ? data : (data?.data || []);
+      return {
+        count: list.length,
+        groups: list.map((g) => ({ group_id: g.group_id, group_name: g.group_name, member_count: g.member_count })),
+      };
+    }
+
+    if (!key) throw new Error('该 QQ 操作需要传入会话 key');
+    const st = socialStore.get(key);
+    requireToken(st, args.token);
+
+    if (act === 'snapshot' || act === 'unread') {
+      const afterSeq = Number(args.afterSeq) || 0;
+      const compactMsg = (m) => ({
+        seq: m.seq,
+        messageId: m.messageId || '',
+        at: m.at,
+        sender: m.sender || m.userId || '',
+        userId: m.userId || '',
+        plain: String(m.plain || m.text || '').slice(0, 260),
+        isSelf: Boolean(m.isSelf),
+        hasMedia: Boolean(m.hasMedia || m.images?.length || m.files?.length),
+        imageCount: Array.isArray(m.images) ? m.images.length : 0,
+        fileCount: Array.isArray(m.files) ? m.files.length : 0,
+        ...(Array.isArray(m.files) && m.files.length ? { files: m.files.map((f) => ({ name: f.name, size: f.size })) } : {}),
+        ...(m.replyToMessageId ? { replyToMessageId: m.replyToMessageId } : {}),
+      });
+      const unread = (st.unread || []).filter((m) => m.seq > afterSeq).map(compactMsg);
+      return {
+        key,
+        readThroughSeq: st.readThroughSeq,
+        wakeConfig: st.wakeConfig,
+        unread,
+        recent: act === 'snapshot' ? (st.recentMessages || []).slice(-12).map(compactMsg) : undefined,
+        activeMembers: act === 'snapshot' ? (st.activeMembers || []).slice(0, 15) : undefined,
+      };
+    }
+
+    if (act === 'active_members') {
+      return { key, activeMembers: st.activeMembers || [] };
+    }
+
+    if (act === 'detail') {
+      const mid = String(args.messageId || '');
+      const local = (st.recentMessages || []).find((m) => String(m.messageId) === mid);
+      if (local) return { source: 'local', message: local };
+      if (cfg.snowluma?.enabled && mid) {
+        return { source: 'onebot', message: await onebot.getMsg(mid) };
+      }
+      throw new Error('未找到该 messageId');
+    }
+
+    if (act === 'images') {
+      const extractCands = (msgObj) => {
+        const list = [];
+        if (Array.isArray(msgObj?.images)) {
+          for (const img of msgObj.images) {
+            const c = typeof img === 'string' ? img : (img?.url || img?.file || '');
+            if (c) list.push(c);
+          }
+        }
+        if (Array.isArray(msgObj?.message)) {
+          for (const seg of msgObj.message) {
+            if (seg && (seg.type === 'image' || seg.type === 'mface') && (seg.data?.url || seg.data?.file)) {
+              list.push(String(seg.data.url || seg.data.file));
+            }
+          }
+        }
+        return [...new Set(list)];
+      };
+
+      let mid = String(args.messageId || '').trim();
+      let target = mid ? (st.recentMessages || []).find((m) => String(m.messageId) === mid) : null;
+      if (!target && !mid) {
+        target = [...(st.recentMessages || [])].slice(-5).reverse().find((m) => !m.isSelf && Array.isArray(m.images) && m.images.length > 0) || null;
+        if (target?.messageId) mid = String(target.messageId);
+      }
+      if (!target && cfg.snowluma?.enabled && mid) {
+        target = await onebot.getMsg(mid).catch(() => null);
+      }
+      if (!target) throw new Error('未找到包含图片的消息');
+
+      const safeImages = [];
+      const visionImages = [];
+      const errors = [];
+      const fetchMedia = args.inspect !== false;
+
+      const processCandidates = async (cands) => {
+        for (const cand of cands.slice(0, 3)) {
+          if (/^https?:\/\//i.test(cand)) {
+            try {
+              await validateFetchUrl(cand);
+              safeImages.push({ type: 'url', url: cand });
+              if (fetchMedia) {
+                const dl = await safeFetchBuffer(cand, 4 * 1024 * 1024, { timeoutMs: 12000 });
+                visionImages.push({
+                  mime: detectImageMime(dl.buffer),
+                  base64: dl.buffer.toString('base64'),
+                  label: `QQ图(${mid || target.seq || 'img'})`,
+                });
+              }
+            } catch (err) {
+              errors.push(err?.message ?? String(err));
+            }
+          } else {
+            try {
+              const safePath = assertPathInside(cand, [paths.mediaDir, paths.filesDir]);
+              safeImages.push({ type: 'file', path: safePath });
+              if (fetchMedia) {
+                const buf = fs.readFileSync(safePath);
+                if (buf.length <= 4 * 1024 * 1024 && looksLikeImageBuffer(buf)) {
+                  visionImages.push({
+                    mime: detectImageMime(buf),
+                    base64: buf.toString('base64'),
+                    label: path.basename(safePath),
+                  });
+                }
+              }
+            } catch (err) {
+              errors.push(err?.message ?? String(err));
+            }
+          }
+        }
+      };
+
+      await processCandidates(extractCands(target));
+      if (visionImages.length === 0 && cfg.snowluma?.enabled && mid) {
+        const freshTarget = await onebot.getMsg(mid).catch(() => null);
+        if (freshTarget) {
+          const freshCands = extractCands(freshTarget);
+          if (freshCands.length) await processCandidates(freshCands);
+        }
+      }
+
+      return {
+        messageId: mid,
+        count: safeImages.length,
+        images: safeImages,
+        visionAttached: visionImages.length,
+        ...(errors.length && visionImages.length === 0 ? { errors } : {}),
+        ...(visionImages.length ? { __visionImages: visionImages } : {}),
+      };
+    }
+
+    if (act === 'forward') {
+      if (!args.forwardId) throw new Error('缺少 forwardId');
+      if (!cfg.snowluma?.enabled) return { simulated: true, messages: [] };
+      return await onebot.getForwardMsg(args.forwardId);
+    }
+
+    if (act === 'poke') {
+      const targetUserId = args.targetUserId || (key.startsWith('private:') ? key.replace('private:', '') : '');
+      if (!targetUserId) throw new Error('群聊拍一拍需要 targetUserId');
+      if (!cfg.snowluma?.enabled) return { simulated: true, poked: targetUserId };
+      const groupId = key.startsWith('group:') ? key.replace('group:', '') : '';
+      return await onebot.sendPoke(targetUserId, groupId);
+    }
+
+    if (act === 'sticker_send') {
+      const sid = String(args.stickerId || '').trim();
+      const found = stickers.list().find((s) => s.id === sid);
+      if (!found) throw new Error('未找到编号为 ' + sid + ' 的收藏表情');
+      if (!cfg.snowluma?.enabled) return { simulated: true, sticker: found.id };
+      const seg = { type: 'image', data: { file: found.file } };
+      const targetId = key.replace(/^(group|private):/, '');
+      return key.startsWith('group:') ? await onebot.sendGroupMsg(targetId, [seg]) : await onebot.sendPrivateMsg(targetId, [seg]);
+    }
+
+    if (act === 'sticker_image') {
+      const sid = String(args.stickerId || '').trim();
+      const found = stickers.list().find((s) => s.id === sid);
+      if (!found) throw new Error('未找到编号为 ' + sid + ' 的收藏表情');
+      const safePath = assertPathInside(found.file, [paths.stateDir, paths.mediaDir]);
+      const buf = fs.readFileSync(safePath);
+      if (!looksLikeImageBuffer(buf)) throw new Error('表情文件不是有效图片');
+      return {
+        ok: true,
+        sticker: { id: found.id, emotion: found.emotion, remark: found.remark, content: found.content },
+        __visionImages: [{ mime: detectImageMime(buf), base64: buf.toString('base64'), label: `表情${found.id}` }],
+      };
+    }
+
+    if (act === 'sticker_collect') {
+      let safePath = '';
+      if (args.filePath) {
+        safePath = assertPathInside(args.filePath, [paths.mediaDir, paths.filesDir]);
+      } else {
+        let mid = String(args.messageId || '').trim();
+        let target = mid ? (st.recentMessages || []).find((m) => String(m.messageId) === mid) : null;
+        if (!target && !mid) {
+          target = [...(st.recentMessages || [])].slice(-5).reverse().find((m) => !m.isSelf && Array.isArray(m.images) && m.images.length > 0) || null;
+          if (target?.messageId) mid = String(target.messageId);
+        }
+        if (!target && cfg.snowluma?.enabled && mid) {
+          target = await onebot.getMsg(mid).catch(() => null);
+        }
+        if (!target) throw new Error('sticker_collect 需要 filePath 或包含图片的 messageId');
+
+        const extractUrls = (m) => {
+          const list = [];
+          if (Array.isArray(m?.images)) {
+            for (const x of m.images) list.push(typeof x === 'string' ? x : (x?.url || x?.file || ''));
+          }
+          if (Array.isArray(m?.message)) {
+            for (const seg of m.message) {
+              if (seg && (seg.type === 'image' || seg.type === 'mface') && (seg.data?.url || seg.data?.file)) {
+                list.push(String(seg.data.url || seg.data.file));
+              }
+            }
+          }
+          return [...new Set(list.filter(Boolean))];
+        };
+
+        let cands = extractUrls(target);
+        let dlBuf = null;
+        for (const c of cands) {
+          if (/^https?:\/\//i.test(c)) {
+            try { dlBuf = (await safeFetchBuffer(c, 4 * 1024 * 1024, { timeoutMs: 12000 })).buffer; break; } catch {}
+          }
+        }
+        if (!dlBuf && cfg.snowluma?.enabled && mid) {
+          const fresh = await onebot.getMsg(mid).catch(() => null);
+          for (const c of extractUrls(fresh)) {
+            if (/^https?:\/\//i.test(c)) {
+              try { dlBuf = (await safeFetchBuffer(c, 4 * 1024 * 1024, { timeoutMs: 12000 })).buffer; break; } catch {}
+            }
+          }
+        }
+        if (!dlBuf) throw new Error('无法下载该消息里的图片（可能已过期或格式不支持）');
+        const mime = detectImageMime(dlBuf);
+        const ext = mime === 'image/png' ? 'png' : mime === 'image/gif' ? 'gif' : mime === 'image/webp' ? 'webp' : 'jpg';
+        const stickersDir = path.join(paths.mediaDir, 'stickers');
+        fs.mkdirSync(stickersDir, { recursive: true });
+        safePath = path.join(stickersDir, `stk-${Date.now().toString(36)}.${ext}`);
+        fs.writeFileSync(safePath, dlBuf);
+      }
+
+      const added = stickers.add({
+        filePath: safePath,
+        remark: args.remark || '',
+        emotion: args.emotion || '',
+        content: args.content || '',
+      });
+      return { ok: true, sticker: added };
+    }
+
+    if (act === 'send_image') {
+      if (!args.filePath) throw new Error('send_image 需要 filePath（必须在允许媒体/文件柜目录内）');
+      const safePath = assertPathInside(args.filePath, [paths.mediaDir, paths.filesDir]);
+      const buf = fs.readFileSync(safePath);
+      if (!looksLikeImageBuffer(buf)) throw new Error('目标文件不是有效图片');
+      if (!cfg.snowluma?.enabled) return { ok: true, simulated: true, filePath: safePath };
+      const seg = { type: 'image', data: { file: pathToFileURL(safePath).href } };
+      const targetId = key.replace(/^(group|private):/, '');
+      const res = key.startsWith('group:') ? await onebot.sendGroupMsg(targetId, [seg]) : await onebot.sendPrivateMsg(targetId, [seg]);
+      socialStore.appendInbound(key, {
+        isSelf: true,
+        sender: cfg.selfName || 'Cetus',
+        text: '[图片]',
+        plain: '[图片]',
+        messageId: res?.message_id || '',
+      });
+      return { ok: true, sent: 1, messageId: res?.message_id || '' };
+    }
+
+    if (act === 'read_file') {
+      let mid = String(args.messageId || '').trim();
+      let target = mid ? (st.recentMessages || []).find((m) => String(m.messageId) === mid) : null;
+      if (!target && !mid) {
+        target = [...(st.recentMessages || [])].slice(-5).reverse().find((m) => !m.isSelf && Array.isArray(m.files) && m.files.length > 0) || null;
+        if (target?.messageId) mid = String(target.messageId);
+      }
+      if (!target && cfg.snowluma?.enabled && mid) {
+        target = await onebot.getMsg(mid).catch(() => null);
+      }
+      const extractFiles = (m) => {
+        const out = [];
+        if (Array.isArray(m?.files)) out.push(...m.files);
+        if (Array.isArray(m?.message)) {
+          for (const seg of m.message) {
+            if (seg?.type === 'file' && seg.data) {
+              out.push({
+                name: String(seg.data.name || seg.data.file || '未命名文件'),
+                size: Number(seg.data.file_size || seg.data.size || 0) || 0,
+                fileId: String(seg.data.file_id || seg.data.id || ''),
+                url: String(seg.data.url || ''),
+              });
+            }
+          }
+        }
+        return out;
+      };
+      let files = extractFiles(target);
+      if ((!files.length || !files[0]?.url) && cfg.snowluma?.enabled && mid) {
+        const fresh = await onebot.getMsg(mid).catch(() => null);
+        const freshFiles = extractFiles(fresh);
+        if (freshFiles.length) files = freshFiles;
+      }
+      if (!files.length) throw new Error('未找到包含文件附件的消息');
+      const f = files[0];
+      let fileUrl = String(f.url || '').trim();
+      if (!fileUrl && f.fileId && cfg.snowluma?.enabled) {
+        const isGroup = key.startsWith('group:');
+        const actionName = isGroup ? 'get_group_file_url' : 'get_private_file_url';
+        const params = isGroup
+          ? { group_id: Number(key.replace('group:', '')), file_id: f.fileId }
+          : { user_id: Number(key.replace('private:', '')), file_id: f.fileId };
+        const urlRes = await onebot.call(actionName, params).catch(() => null);
+        if (urlRes?.url) fileUrl = String(urlRes.url);
+      }
+      let docBuf;
+      if (/^https?:\/\//i.test(fileUrl)) {
+        const dl = await safeFetchBuffer(fileUrl, 32 * 1024 * 1024, { allowNonImage: true, timeoutMs: 25000 });
+        docBuf = dl.buffer;
+      } else if (fileUrl) {
+        const safePath = assertPathInside(fileUrl, [paths.mediaDir, paths.filesDir]);
+        docBuf = fs.readFileSync(safePath);
+      } else {
+        throw new Error(`找不到文件「${f.name}」的下载地址`);
+      }
+      const parsed = await extractDocument({
+        buffer: docBuf,
+        fileName: f.name,
+        maxChars: Number(args.maxChars) || 12000,
+        maxPages: Number(args.maxPages) || 15,
+        maxRows: Number(args.maxRows) || 250,
+      });
+      if (!parsed.ok) throw new Error(parsed.error || `无法解析文件 ${f.name}`);
+      return {
+        ok: true,
+        messageId: mid,
+        fileName: f.name,
+        kind: parsed.kind,
+        kindLabel: parsed.kindLabel,
+        chars: parsed.chars,
+        clipped: parsed.clipped,
+        meta: parsed.meta,
+        text: parsed.text,
+      };
+    }
+
+    if (act === 'wait') {
+      return await waitQueue.wait(key, st, {
+        purpose: args.purpose || 'messages',
+        timeoutMs: args.timeoutMs,
+        quietMs: args.quietMs,
+        preSleepWaitMs: Number(cfg.qq?.wake?.preSleepWaitMs) || 300000,
+      });
+    }
+
+    if (act === 'mark_read') {
+      return { ok: true, ...socialStore.markRead(key, args.throughSeq) };
+    }
+
+    if (act === 'wake_config') {
+      const next = socialStore.setWakeConfig(key, args.config || {}, args.throughSeq);
+      return { ok: true, wakeConfig: next, readThroughSeq: st.readThroughSeq };
+    }
+
+    if (act === 'close') {
+      if (args.throughSeq !== undefined) {
+        socialStore.markRead(key, args.throughSeq);
+      }
+      const assess = assessConversationClosure({
+        key,
+        kind: key.startsWith('private:') ? 'private' : 'group',
+        messages: st.recentMessages || [],
+        unread: st.unread || [],
+        lastAiReplyAt: st.lastAiReplyAt || 0,
+      });
+      const gate = closeGate(assess);
+      if (gate.blocked && !args.force) {
+        return { ok: false, blocked: true, reason: gate.error || gate.reason || '对方可能在提问/等待回复，请先回应再结束' };
+      }
+      const rec = makeClosureRecord({
+        reason: args.reason || 'natural',
+        summary: args.summary || '',
+        nextOpening: args.nextOpening || '',
+      });
+      socialStore.setClosure(key, rec, args.throughSeq);
+      return { ok: true, closed: true, closure: rec };
+    }
+
+    if (act === 'send' || act === 'reply_and_finish') {
+      const rawMsgs = args.messages !== undefined ? (Array.isArray(args.messages) ? args.messages : [args.messages]) : (args.text ? [args.text] : []);
+      const list = rawMsgs.map((x) => String(x ?? '').trim()).filter(Boolean);
+      const stickerId = String(args.stickerId || '').trim();
+      if (!list.length && !stickerId) throw new Error('send 需要提供 messages/text 或 stickerId');
+      const maxOutbound = Number(cfg.qq?.tokenGuard?.maxOutboundPerTurn) || 8;
+      if (list.length > maxOutbound) {
+        throw new Error(`单轮最多发送 ${maxOutbound} 条，当前 ${list.length} 条已拦截`);
+      }
+
+      // 私聊回最新 1-2 条消息时自动去掉引用，避免每句话都带「回复」气泡显得很怪
+      let effectiveReplyTo = String(args.replyToMessageId || '').trim();
+      if (effectiveReplyTo && key.startsWith('private:')) {
+        const latestInboundIds = (st.recentMessages || [])
+          .filter((m) => !m.isSelf && m.messageId)
+          .slice(-2)
+          .map((m) => String(m.messageId));
+        if (latestInboundIds.includes(effectiveReplyTo)) {
+          effectiveReplyTo = '';
+        }
+      }
+
+      const results = [];
+      for (let i = 0; i < list.length; i += 1) {
+        const text = list[i].slice(0, 500);
+        const r = await dispatchTextOrSegments(key, text, {
+          replyToMessageId: i === 0 ? effectiveReplyTo : '',
+          atUserId: i === 0 ? (args.atUserId || '') : '',
+        });
+        socialStore.appendInbound(key, {
+          isSelf: true,
+          sender: cfg.selfName || 'Cetus',
+          text,
+          plain: text,
+          messageId: r.messageId || '',
+        });
+        memoryService?.appendSelf({
+          conversationKey: key,
+          speakerName: cfg.selfName || 'Cetus',
+          text,
+        });
+        results.push(r);
+      }
+
+      // 一步复合动作：可选顺手发送一张表情包
+      let stickerSent = null;
+      if (stickerId) {
+        const found = stickers.list().find((s) => s.id === stickerId);
+        if (!found) throw new Error('未找到编号为 ' + stickerId + ' 的收藏表情');
+        if (!cfg.snowluma?.enabled) {
+          stickerSent = { simulated: true, sticker: found.id };
+        } else {
+          const seg = { type: 'image', data: { file: found.file } };
+          const targetId = key.replace(/^(group|private):/, '');
+          stickerSent = key.startsWith('group:') ? await onebot.sendGroupMsg(targetId, [seg]) : await onebot.sendPrivateMsg(targetId, [seg]);
+        }
+      }
+
+      const autoSeq = args.throughSeq ?? (st.unread?.[st.unread.length - 1]?.seq ?? st.readThroughSeq);
+      const shouldClose = act === 'reply_and_finish' || args.close === true;
+      if (shouldClose) {
+        const rec = makeClosureRecord({
+          reason: args.reason || 'natural',
+          summary: args.summary || '',
+          nextOpening: args.nextOpening || '',
+        });
+        socialStore.setClosure(key, rec, autoSeq);
+        return { ok: true, sent: results.length, results, ...(stickerSent ? { stickerSent } : {}), closed: true };
+      }
+
+      socialStore.markRead(key, autoSeq);
+      return {
+        ok: true,
+        sent: results.length,
+        results,
+        ...(stickerSent ? { stickerSent } : {}),
+        readThroughSeq: st.readThroughSeq,
+      };
+    }
+
+    throw new Error(`未知 qq 动作：${act}（请调 tool_help(topic="qq") 查看可用动作）`);
+  };
+}

@@ -1,0 +1,33 @@
+{
+  "name": "stellar-lite",
+  "version": "0.1.0",
+  "private": false,
+  "license": "MIT",
+  "description": "Stellar Lite — Model + Memory + Persona + Security Boundary + Unified Tools (QQ / Bilibili / QZone / Media / Web / Town) with standalone console.",
+  "homepage": "https://github.com/lpfaxe/stellar-lite#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/lpfaxe/stellar-lite.git"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "start": "node index.js",
+    "console": "node index.js --console-only",
+    "import:stellar": "node scripts/import-from-stellar.mjs",
+    "test": "node scripts/test-all.mjs",
+    "service:status": "node scripts/service-ctl.mjs status",
+    "service:start": "node scripts/service-ctl.mjs start",
+    "service:stop": "node scripts/service-ctl.mjs stop",
+    "service:restart": "node scripts/service-ctl.mjs restart",
+    "service:install": "node scripts/service-ctl.mjs install-autostart",
+    "service:uninstall": "node scripts/service-ctl.mjs uninstall-autostart"
+  },
+  "optionalDependencies": {
+    "@resvg/resvg-js": "^2.6.2",
+    "js-yaml": "^4.3.2",
+    "pdfjs-dist": "^4.10.38"
+  }
+}

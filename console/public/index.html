@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Stellar Lite 控制台</title>
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div class="shell">
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-logo">✦</div>
+      <div>
+        <h1>Stellar Lite</h1>
+        <p>大模型 · 记忆 · 角色卡 · 安全边界</p>
+      </div>
+    </div>
+
+    <nav class="nav" id="mainNav" aria-label="工作区导航">
+      <button class="nav-btn is-active" data-page="overview">
+        <span class="nav-dot"></span><span>总览与运行</span>
+      </button>
+      <button class="nav-btn" data-page="brain">
+        <span class="nav-dot"></span><span>大脑与四件套</span>
+      </button>
+      <button class="nav-btn" data-page="channels">
+        <span class="nav-dot"></span><span>通道与工具能力</span>
+      </button>
+      <button class="nav-btn" data-page="memory">
+        <span class="nav-dot"></span><span>记忆与记事本</span>
+      </button>
+      <button class="nav-btn" data-page="ops">
+        <span class="nav-dot"></span><span>日志、备份与导入</span>
+      </button>
+      <button class="nav-btn" data-page="access">
+        <span class="nav-dot"></span><span>安全与访问控制</span>
+      </button>
+    </nav>
+
+    <div class="sidebar-foot">
+      <div class="theme-row">
+        <span class="muted">界面主题</span>
+        <button id="themeToggle" class="btn ghost sm" type="button">切换浅色</button>
+      </div>
+      <div class="sidebar-actions">
+        <button id="btnStop" class="btn danger sm" type="button">紧急停止</button>
+        <button id="btnResume" class="btn ghost sm" type="button" hidden>恢复运行</button>
+        <button id="btnLogout" class="btn ghost sm" type="button">退出</button>
+      </div>
+    </div>
+  </aside>
+
+  <div class="workspace">
+    <header class="topbar">
+      <div class="topbar-title">
+        <h2 id="pageTitle">总览与运行</h2>
+        <span id="pageSub" class="muted">实时运行态、花费与今日计划</span>
+      </div>
+      <div class="status-pills" id="statusPills">
+        <span class="pill">加载中…</span>
+      </div>
+    </header>
+
+    <div id="stopAlert" class="banner-danger" hidden>
+      <b>系统已处于紧急停止状态</b>：所有主动唤醒与消息回复均已暂停。确认排查无误后可在右上或侧栏恢复。
+    </div>
+
+    <main id="pageHost" class="page-host">
+      <div class="card"><p class="muted">正在加载工作区…</p></div>
+    </main>
+  </div>
+</div>
+
+<div id="toast" class="toast" hidden></div>
+<script src="/js/app.js" type="module"></script>
+</body>
+</html>

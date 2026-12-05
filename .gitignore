@@ -1,0 +1,21 @@
+# 依赖
+node_modules/
+.npm-cache/
+
+# 运行时数据、密钥与记忆库（永不提交）
+data/
+*.log
+*.bak
+*.bak-*
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.*
+
+# 系统与临时文件
+Thumbs.db
+desktop.ini
+.DS_Store
+__pycache__/
+*.pyc

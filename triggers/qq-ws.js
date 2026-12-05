@@ -1,0 +1,435 @@
+import { readOneBotTokens, snowLumaHomeCandidates } from '../tools/qq/snowluma-conn.js';
+import { shouldWakeConversation } from '../core/social-v2/index.js';
+import { ChatGuard } from '../core/social-v2/chat-guard.js';
+
+function decodeCqAttr(v) {
+  return String(v || '')
+    .replace(/&amp;/g, '&')
+    .replace(/&#91;/g, '[')
+    .replace(/&#93;/g, ']')
+    .replace(/&#44;/g, ',');
+}
+
+function parseOneBotMessage(rawMsg) {
+  if (typeof rawMsg === 'string') {
+    const files = [];
+    const cleaned = rawMsg.replace(/\[CQ:file,([^\]]+)\]/gi, (_, attrs) => {
+      const rec = {};
+      for (const part of String(attrs).split(',')) {
+        const eq = part.indexOf('=');
+        if (eq > 0) rec[part.slice(0, eq).trim()] = decodeCqAttr(part.slice(eq + 1).trim());
+      }
+      const name = rec.name || rec.file || '未命名文件';
+      files.push({
+        name,
+        size: Number(rec.size || rec.file_size || 0) || 0,
+        fileId: String(rec.id || rec.file_id || ''),
+        url: String(rec.url || ''),
+      });
+      return `[文件: ${name}]`;
+    });
+    return { plain: cleaned, images: [], files, forwardIds: [], replyToMessageId: '', atTargets: [] };
+  }
+  const segs = Array.isArray(rawMsg) ? rawMsg : [];
+  const textParts = [];
+  const images = [];
+  const files = [];
+  const forwardIds = [];
+  const atTargets = [];
+  let replyToMessageId = '';
+
+  for (const s of segs) {
+    if (!s || typeof s !== 'object') continue;
+    const t = String(s.type || '');
+    const d = s.data || {};
+    if (t === 'text') textParts.push(String(d.text || ''));
+    else if (t === 'at') {
+      const qq = String(d.qq || '');
+      atTargets.push(qq);
+      textParts.push(qq === 'all' ? '@全体成员 ' : `@${qq} `);
+    } else if (t === 'reply' && d.id) {
+      replyToMessageId = String(d.id);
+    } else if (t === 'image') {
+      textParts.push('[图片]');
+      if (d.url || d.file) images.push(String(d.url || d.file));
+    } else if (t === 'file') {
+      const name = String(d.name || d.file || '未命名文件');
+      textParts.push(`[文件: ${name}]`);
+      files.push({
+        name,
+        size: Number(d.file_size || d.size || 0) || 0,
+        fileId: String(d.file_id || d.id || ''),
+        url: String(d.url || ''),
+      });
+    } else if (t === 'mface' || t === 'face') {
+      textParts.push('[表情]');
+    } else if (t === 'forward' && d.id) {
+      forwardIds.push(String(d.id));
+      textParts.push(`[转发消息 id=${d.id}]`);
+    }
+  }
+  return {
+    plain: textParts.join('').trim(),
+    images,
+    files,
+    forwardIds,
+    replyToMessageId,
+    atTargets,
+  };
+}
+
+export class QqWsTrigger {
+  constructor({ getConfig, socialStore, waitQueue, memoryService, eventBus, logger }) {
+    this.getConfig = getConfig;
+    this.socialStore = socialStore;
+    this.waitQueue = waitQueue;
+    this.memoryService = memoryService;
+    this.eventBus = eventBus;
+    this.logger = logger;
+    this.ws = null;
+    this.running = false;
+    this.connected = false;
+    this.lastHeartbeatAt = 0;
+    this.lastError = '';
+    this.reconnectTimer = null;
+    this.backoffMs = 2000;
+    this.selfId = '';
+    this.pendingDebounces = new Map();
+    // 会话级聊天限制：私聊每条都唤醒，没有上限时两个 AI 会互呛到天亮（2026-12-05）。
+    this.chatGuard = new ChatGuard(getConfig);
+    this.lastChatGuardBlock = null;
+  }
+
+  _resolveWsEndpoint() {
+    const cfg = this.getConfig();
+    const sl = cfg.snowluma || {};
+    const targetUin = String(sl.targetUin || '').trim();
+    if (targetUin && !this.selfId) this.selfId = targetUin;
+    let wsUrl = String(sl.wsUrl || 'ws://127.0.0.1:3001').trim();
+    let token = String(sl.wsToken || '').trim();
+    if (!token) {
+      for (const dir of snowLumaHomeCandidates({ cfg })) {
+        const accounts = readOneBotTokens(dir);
+        const hit = targetUin
+          ? accounts.find((a) => String(a.uin) === targetUin && a.ws?.token)
+          : accounts.find((a) => a.ws?.token);
+        if (hit) {
+          token = hit.ws.token;
+          wsUrl = `ws://${hit.ws.host}:${hit.ws.port}`;
+          this.selfId = hit.uin;
+          break;
+        }
+      }
+    }
+    return { wsUrl, token };
+  }
+
+  start() {
+    this.running = true;
+    const cfg = this.getConfig();
+    if (!cfg.snowluma?.enabled || cfg.qq?.enabled === false) return;
+    this._connect();
+  }
+
+  restart() {
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+    if (this.ws) {
+      const oldWs = this.ws;
+      this.ws = null;
+      try { oldWs.close(); } catch {}
+    }
+    this.connected = false;
+    this.backoffMs = 2000;
+    const cfg = this.getConfig();
+    this.selfId = String(cfg.snowluma?.targetUin || '');
+    if (!cfg.snowluma?.enabled || cfg.qq?.enabled === false) {
+      this.running = false;
+      return;
+    }
+    this.running = true;
+    this._connect();
+  }
+
+  stop() {
+    this.running = false;
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+    for (const entry of this.pendingDebounces.values()) {
+      clearTimeout(entry.timer);
+    }
+    this.pendingDebounces.clear();
+    if (this.ws) {
+      try { this.ws.close(); } catch {}
+      this.ws = null;
+    }
+    this.connected = false;
+  }
+
+  /** 真正入队才计一次唤醒：防抖合并的碎句只算一轮，别把条数当轮数。 */
+  _enqueueGuarded(key, task) {
+    this.chatGuard.note(key);
+    return this.eventBus.enqueue(task);
+  }
+
+  async flushPending(key = '') {
+    const keys = key ? [key] : [...this.pendingDebounces.keys()];
+    const results = [];
+    for (const k of keys) {
+      const entry = this.pendingDebounces.get(k);
+      if (!entry) continue;
+      clearTimeout(entry.timer);
+      this.pendingDebounces.delete(k);
+      const summary = entry.lines.join('\n');
+      const r = await this._enqueueGuarded(k, {
+        ...entry.taskBase,
+        eventSummary: summary,
+        queryText: entry.lastQuery,
+      });
+      const packed = { woken: true, debounced: entry.lines.length, result: r };
+      for (const resolve of entry.resolvers) resolve(packed);
+      results.push(packed);
+    }
+    return results;
+  }
+
+  _scheduleReconnect() {
+    if (!this.running) return;
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = setTimeout(() => this._connect(), this.backoffMs);
+    this.backoffMs = Math.min(30000, this.backoffMs * 2);
+  }
+
+  _connect() {
+    if (!this.running) return;
+    const { wsUrl, token } = this._resolveWsEndpoint();
+    try {
+      const urlObj = new URL(wsUrl);
+      if (token && !urlObj.searchParams.has('access_token')) {
+        urlObj.searchParams.set('access_token', token);
+      }
+      const ws = new WebSocket(urlObj.toString());
+      this.ws = ws;
+      ws.addEventListener('open', () => {
+        this.connected = true;
+        this.lastError = '';
+        this.backoffMs = 2000;
+        this.logger?.info('triggers', 'qq.ws.open', { url: wsUrl });
+      });
+      ws.addEventListener('message', (ev) => {
+        this._handleFrame(ev.data).catch((err) => {
+          this.logger?.warn('triggers', 'qq.ws.frame_error', { error: err?.message ?? String(err) });
+        });
+      });
+      ws.addEventListener('close', () => {
+        if (this.ws === ws) {
+          this.connected = false;
+          this._scheduleReconnect();
+        }
+      });
+      ws.addEventListener('error', (err) => {
+        if (this.ws === ws) {
+          this.lastError = err?.message || 'WS connection error';
+          this.connected = false;
+        }
+      });
+    } catch (err) {
+      this.lastError = err?.message ?? String(err);
+      this._scheduleReconnect();
+    }
+  }
+
+  async _handleFrame(raw) {
+    let ev;
+    try { ev = JSON.parse(String(raw || '')); } catch { return; }
+    if (ev.self_id) this.selfId = String(ev.self_id);
+    if (ev.post_type === 'meta_event' && ev.meta_event_type === 'heartbeat') {
+      this.lastHeartbeatAt = Date.now();
+      return;
+    }
+    if (ev.post_type === 'notice' && ev.notice_type === 'notify' && ev.sub_type === 'poke') {
+      if (String(ev.target_id) !== String(this.selfId)) return;
+      const key = ev.group_id ? `group:${ev.group_id}` : `private:${ev.user_id}`;
+      await this.ingestEvent({
+        key,
+        userId: String(ev.user_id || ''),
+        sender: String(ev.user_id || ''),
+        plain: '[拍一拍]',
+        isPoke: true,
+        isAtSelf: true,
+      });
+      return;
+    }
+    if (ev.post_type !== 'message') return;
+
+    const cfg = this.getConfig();
+    const userId = String(ev.user_id || '');
+    if (userId && userId === String(this.selfId)) return;
+    if ((cfg.qq?.denyUsers || []).map(String).includes(userId)) return;
+
+    const isGroup = ev.message_type === 'group' && ev.group_id;
+    const key = isGroup ? `group:${ev.group_id}` : `private:${userId}`;
+    const allowGroups = (cfg.qq?.allowGroups || []).map(String).filter(Boolean);
+    const allowPrivs = (cfg.qq?.allowPrivates || []).map(String).filter(Boolean);
+    const allowAllWhenEmpty = cfg.qq?.allowAllWhenEmpty !== false;
+    const isOwnerSender = Boolean(cfg.ownerQQ && userId === String(cfg.ownerQQ));
+    if (isGroup) {
+      if (allowGroups.length ? !allowGroups.includes(String(ev.group_id)) : !allowAllWhenEmpty) return;
+    } else {
+      if (allowPrivs.length ? (!allowPrivs.includes(userId) && !isOwnerSender) : (!allowAllWhenEmpty && !isOwnerSender)) return;
+    }
+
+    const parsed = parseOneBotMessage(ev.message);
+    const isOwnerUser = Boolean(cfg.ownerQQ && userId === String(cfg.ownerQQ));
+    const sender = ev.sender?.card || ev.sender?.nickname || (isOwnerUser ? (cfg.ownerName || '主人') : userId);
+    const isAtSelf = Boolean(this.selfId && parsed.atTargets.includes(String(this.selfId)));
+    await this.ingestEvent({
+      key,
+      userId,
+      sender,
+      messageId: String(ev.message_id || ''),
+      plain: parsed.plain || String(ev.raw_message || ''),
+      images: parsed.images,
+      files: parsed.files,
+      forwardIds: parsed.forwardIds,
+      replyToMessageId: parsed.replyToMessageId,
+      isAtSelf,
+      isPoke: false,
+    });
+  }
+
+  async ingestEvent(msg) {
+    const cfg = this.getConfig();
+    const isOwner = Boolean(cfg.ownerQQ && String(msg.userId) === String(cfg.ownerQQ));
+    const { st, item } = this.socialStore.appendInbound(msg.key, {
+      ...msg,
+      isOwner,
+      hasMedia: Boolean(msg.images?.length || msg.files?.length),
+    });
+    this.waitQueue.notifyInbound(msg.key, item);
+    this.memoryService?.appendMessage({
+      conversationKey: msg.key,
+      speakerId: msg.userId,
+      speakerName: msg.sender,
+      role: 'user',
+      text: msg.plain,
+      at: item.at,
+    });
+
+    const isMediaOnly = Boolean(
+      (msg.images?.length && (!msg.plain || msg.plain === '[图片]' || msg.plain === '[表情]'))
+      || (msg.files?.length && String(msg.plain || '').startsWith('[文件:')),
+    );
+    const senderLabel = (isOwner || msg.sender === msg.userId)
+      ? String(msg.sender || msg.userId || '对方')
+      : `${msg.sender}（${msg.userId}）`;
+    const line = `${senderLabel}发来消息：${msg.plain}`;
+    const baseDebounceMs = Math.max(0, Math.min(10000, Number(cfg.qq?.debounceMs ?? 2500) || 0));
+    const effectiveDebounceMs = baseDebounceMs > 0 && isMediaOnly ? Math.max(baseDebounceMs, 5500) : baseDebounceMs;
+
+    // 若该会话正处于防抖合并窗口内，即使下一条碎句未单独 @ 机器人，也自动归并进同一轮唤醒
+    if (this.pendingDebounces.has(msg.key) && baseDebounceMs > 0) {
+      const bucket = this.pendingDebounces.get(msg.key);
+      clearTimeout(bucket.timer);
+      bucket.lines.push(line);
+      bucket.lastQuery = msg.plain;
+      bucket.timer = setTimeout(async () => {
+        const current = this.pendingDebounces.get(msg.key);
+        if (!current) return;
+        this.pendingDebounces.delete(msg.key);
+        const res = await this._enqueueGuarded(msg.key, {
+          ...current.taskBase,
+          eventSummary: current.lines.join('\n'),
+          queryText: current.lastQuery,
+        });
+        for (const resolve of current.resolvers) resolve({ woken: true, debounced: current.lines.length, result: res });
+      }, baseDebounceMs);
+      return bucket.promise;
+    }
+
+    const decision = shouldWakeConversation({
+      key: msg.key,
+      st,
+      item,
+      cfg,
+      selfName: cfg.selfName || '',
+    });
+    if (!decision.wake) return { woken: false, reason: decision.reason };
+
+    // 会话级聊天限制（在入队/防抖之前）：被拦时消息已经 appendInbound，留在未读不会丢。
+    // 主人豁免；AI 账号每小时最多 3 次、最小间隔 120 秒，用来掐断两个 bot 的秒回循环。
+    const guardVerdict = this.chatGuard.allow({ key: msg.key, userId: msg.userId, isOwner });
+    if (!guardVerdict.allowed) {
+      this.lastChatGuardBlock = {
+        at: Date.now(),
+        key: msg.key,
+        code: guardVerdict.code,
+        error: guardVerdict.error,
+        hint: guardVerdict.hint,
+      };
+      this.logger?.warn('triggers', 'qq.chat_guard.blocked', {
+        key: msg.key,
+        user: msg.userId,
+        code: guardVerdict.code,
+        hourCount: guardVerdict.hourCount,
+        dayCount: guardVerdict.dayCount,
+        error: guardVerdict.error,
+      });
+      return { woken: false, reason: guardVerdict.code, error: guardVerdict.error, hint: guardVerdict.hint };
+    }
+
+    const isPrivateOwner = msg.key === `private:${cfg.ownerQQ}`;
+    const sessionKey = isPrivateOwner ? 'owner:private' : `qq:${msg.key}`;
+    this.waitQueue.resetTurn(msg.key);
+
+    const taskBase = {
+      sessionKey,
+      conversationKey: msg.key,
+      category: 'qq',
+      audience: isPrivateOwner ? 'owner' : 'group',
+      isOwner: isPrivateOwner,
+      trusted: isPrivateOwner || !msg.key.startsWith('group:'),
+      peerId: msg.userId,
+      eventType: `qq:${decision.reason}`,
+    };
+
+    if (effectiveDebounceMs <= 0) {
+      return await this._enqueueGuarded(msg.key, {
+        ...taskBase,
+        eventSummary: line,
+        queryText: msg.plain,
+      });
+    }
+
+    const bucket = { lines: [line], lastQuery: msg.plain, taskBase, timer: null, promise: null, resolvers: [] };
+    bucket.promise = new Promise((resolve) => bucket.resolvers.push(resolve));
+    this.pendingDebounces.set(msg.key, bucket);
+    bucket.timer = setTimeout(async () => {
+      const current = this.pendingDebounces.get(msg.key);
+      if (!current) return;
+      this.pendingDebounces.delete(msg.key);
+      const res = await this._enqueueGuarded(msg.key, {
+        ...current.taskBase,
+        eventSummary: current.lines.join('\n'),
+        queryText: current.lastQuery,
+      });
+      for (const resolve of current.resolvers) resolve({ woken: true, debounced: current.lines.length, result: res });
+    }, effectiveDebounceMs);
+
+    return bucket.promise;
+  }
+
+  status() {
+    const cfg = this.getConfig();
+    return {
+      enabled: Boolean(cfg.snowluma?.enabled && cfg.qq?.enabled !== false),
+      connected: this.connected,
+      lastHeartbeatAt: this.lastHeartbeatAt,
+      lastError: this.lastError,
+      lastChatGuardBlock: this.lastChatGuardBlock,
+      selfId: this.selfId,
+      targetUin: String(cfg.snowluma?.targetUin || ''),
+      wsUrl: String(cfg.snowluma?.wsUrl || ''),
+    };
+  }
+}

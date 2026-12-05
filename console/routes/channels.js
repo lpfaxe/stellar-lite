@@ -1,0 +1,573 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { sendJson, readJsonBody } from '../http-util.js';
+import { atomicWriteJson } from '../../core/config.js';
+import { mergeContacts, normalizeFriends, toggleAllowPrivate } from '../../tools/qq/contacts.js';
+import { listCabinetNames, saveToCabinet, CABINET_INDEX } from '../../tools/media/file-cabinet.js';
+import { assertPathInside } from '../../core/security/guards.js';
+import { cancelBiliQrLogin, pollBiliQrLogin, startBiliQrLogin, verifyBiliAccount } from '../../tools/bili/qr-login.js';
+import {
+  findQqExecutable,
+  getSnowLumaSnapshot,
+  launchQqLoginWindow,
+  loadQqProcess,
+  refreshQqProcesses,
+  saveWebuiPassword,
+  unloadQqProcess,
+  updateAccountOneBotPorts,
+} from '../../tools/qq/snowluma-webui.js';
+
+function readJson(file, fallback) {
+  if (!fs.existsSync(file)) return fallback;
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return fallback; }
+}
+
+function readContacts(file) {
+  const cur = readJson(file, { contacts: [] });
+  const list = Array.isArray(cur) ? cur : (cur.contacts || []);
+  return Array.isArray(list) ? list.filter((c) => c && String(c.uin || '').trim()) : [];
+}
+
+function whitelistOf(cfg) {
+  const qq = cfg?.qq || {};
+  return {
+    allowAllWhenEmpty: Boolean(qq.allowAllWhenEmpty),
+    allowPrivates: Array.isArray(qq.allowPrivates) ? qq.allowPrivates.map((v) => String(v)) : [],
+    ownerQQ: String(cfg?.ownerQQ || ''),
+  };
+}
+
+export async function handleChannelsRoutes({ req, res, url, app, auth }) {
+  const { paths, getConfig, updateConfig, registry, stickers, slang, onebot } = app;
+
+  if (url.pathname === '/api/capabilities' && req.method === 'GET') {
+    const cfg = getConfig();
+    return sendJson(res, 200, {
+      ok: true,
+      capabilities: cfg.capabilities || {},
+      toolsEnabled: cfg.tools?.enabled || {},
+      qqEnabled: cfg.qq?.enabled !== false,
+      biliEnabled: cfg.bili?.enabled !== false,
+      qzoneEnabled: cfg.qzone?.enabled !== false,
+      townEnabled: Boolean(cfg.town?.enabled),
+      proactive: cfg.proactive || { enabled: false },
+      qzone: cfg.qzone || { enabled: true, watch: false, weeklyMin: 0, dailyLimit: 0 },
+      biliNight: cfg.bili?.night || { enabled: false, windows: [], videoTargetPerDay: 0, weeklyMax: 0 },
+      biliTriple: cfg.bili?.triple || { enabled: false, time: '', coin: 1 },
+      biliCommentWatch: cfg.bili?.commentWatch || { enabled: false, intervalMs: 300000 },
+      rss: cfg.rss || { enabled: true, pollIntervalMs: 1800000, autoPoll: false, autoNotify: false },
+      qqWake: cfg.qq?.wake || { preSleepWaitMs: 300000, replyQuietMs: 10000, probability: 0 },
+      memory: cfg.memory || { worker: true, model: true, window: { hour: 6, minute: 35, days: 3 }, profile: { hour: 7, minute: 0 } },
+    });
+  }
+
+  if (url.pathname === '/api/capabilities' && req.method === 'POST') {
+    if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
+    const body = await readJsonBody(req);
+    const patch = {};
+    if (body.capabilities) patch.capabilities = body.capabilities;
+    if (body.toolsEnabled) patch.tools = { enabled: body.toolsEnabled };
+    if (body.bili) patch.bili = body.bili;
+    if (body.qzone) patch.qzone = body.qzone;
+    if (body.qq) patch.qq = body.qq;
+    if (body.town) patch.town = body.town;
+    if (body.proactive) patch.proactive = body.proactive;
+    if (body.rss) patch.rss = body.rss;
+    if (body.memory) patch.memory = body.memory;
+    const next = updateConfig(patch);
+    app.logger.audit('capabilities.save', { keys: Object.keys(patch) });
+    return sendJson(res, 200, { ok: true, capabilities: next.capabilities, toolsEnabled: next.tools?.enabled, proactive: next.proactive, qzone: next.qzone });
+  }
+
+  if (url.pathname === '/api/qq/summary' && req.method === 'GET') {
+    const contacts = readContacts(path.join(paths.stateDir, 'contacts.json'));
+    const todos = readJson(path.join(paths.stateDir, 'todos.json'), { items: [] });
+    return sendJson(res, 200, {
+      ok: true,
+      conversations: app.socialStore.all().map((c) => ({
+        key: c.key,
+        unread: (c.unread || []).length,
+        readThroughSeq: c.readThroughSeq,
+        mode: c.wakeConfig?.mode || 'sleep',
+        lastAiReplyAt: c.lastAiReplyAt,
+      })),
+      stickersCount: stickers.list().length,
+      slangCount: slang.query('').length,
+      contacts,
+      whitelist: whitelistOf(getConfig()),
+      todos: todos.items || [],
+    });
+  }
+
+  if (url.pathname === '/api/qq/todo-add' && req.method === 'POST') {
+    if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
+    const body = await readJsonBody(req);
+    const r = await registry.execute('qq', { action: 'todo', actionMode: 'add', text: body.text, dueAt: body.dueAt }, { isOwner: true, trusted: true });
+    return sendJson(res, 200, r);
+  }
+
+  if (url.pathname === '/api/qq/todo-done' && req.method === 'POST') {
+    if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
+    const body = await readJsonBody(req);
+    const r = await registry.execute('qq', { action: 'todo', actionMode: 'done', id: body.id }, { isOwner: true, trusted: true });
+    return sendJson(res, 200, r);
+  }
+
+  if (url.pathname === '/api/qq/contacts' && req.method === 'POST') {
+    if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
+    const body = await readJsonBody(req);
+    const file = path.join(paths.stateDir, 'contacts.json');
+    const cur = readJson(file, { contacts: [] });
+    const list = Array.isArray(cur) ? cur : (cur.contacts || []);
+    const uin = String(body.uin || '').trim();
+    if (!/^\d{4,15}$/.test(uin)) return sendJson(res, 400, { ok: false, message: '请输入合法 QQ 号' });
+    const next = list.filter((c) => String(c.uin) !== uin);
+    next.unshift({ uin, name: String(body.name || uin).slice(0, 40), relation: String(body.relation || '好友').slice(0, 20), allowPrivate: Boolean(body.allowPrivate) });
+    atomicWriteJson(file, { contacts: next }, { backupsDir: paths.editBackupsDir });
+    return sendJson(res, 200, { ok: true, contacts: next });
+  }
+
+  if (url.pathname === '/api/qq/contacts/delete' && req.method === 'POST') {
+    if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
+    const body = await readJsonBody(req);
+    const uin = String(body.uin || '').trim();
+    const file = path.join(paths.stateDir, 'contacts.json');
+    const cur = readJson(file, { contacts: [] });
+    const list = Array.isArray(cur) ? cur : (cur.contacts || []);
+    const next = list.filter((c) => String(c.uin) !== uin);
+    atomicWriteJson(file, { contacts: next }, { backupsDir: paths.editBackupsDir });
+    return sendJson(res, 200, { ok: true, contacts: next });
+  }
+
+  if (url.pathname === '/api/qq/contacts/sync' && req.method === 'POST') {
+    if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
+    const file = path.join(paths.stateDir, 'contacts.json');
+    let raw;
+    try {
+      raw = await onebot.getFriendList();
+    } catch (err) {
+      app.logger.audit('qq.contacts_sync_failed', { error: String(err?.message || err).slice(0, 200) });
+      return sendJson(res, 502, {
+        ok: false,
+        code: 'onebot.friend_list_failed',
+        message: `拉取 QQ 好友列表失败：${err?.message || err}`,
+        hint: '确认 SnowLuma 已登录、3002 端口可访问，再点一次「一键同步通讯录」；这一步只读，不会给任何人发消息。',
+      });
+    }
+    const normalized = normalizeFriends(raw);
+    const merged = mergeContacts(readContacts(file), normalized.friends, { allowPrivates: whitelistOf(getConfig()).allowPrivates });
+    const syncedAt = Date.now();
+    atomicWriteJson(file, { contacts: merged.contacts, syncedAt }, { backupsDir: paths.editBackupsDir });
+    app.logger.audit('qq.contacts_sync', { added: merged.added, updated: merged.updated, skipped: normalized.skipped, total: merged.contacts.length });
+    return sendJson(res, 200, {
+      ok: true,
+      added: merged.added,
+      updated: merged.updated,
+      unchanged: merged.unchanged,
+      skipped: normalized.skipped,
+      total: merged.contacts.length,
+      syncedAt,
+      contacts: merged.contacts,
+      whitelist: whitelistOf(getConfig()),
+    });
+  }
+
+  if (url.pathname === '/api/qq/contacts/whitelist' && req.method === 'POST') {
+    if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
+    const body = await readJsonBody(req);
+    const uin = String(body.uin || '').trim();
+    const enabled = Boolean(body.enabled);
+    if (!/^\d{4,15}$/.test(uin)) {
+      return sendJson(res, 400, { ok: false, code: 'whitelist.invalid_uin', message: 'QQ 号格式不对', hint: '用 4~15 位数字的 QQ 号重试。' });
+    }
+    const wl = whitelistOf(getConfig());
+    if (wl.ownerQQ && uin === wl.ownerQQ) {
+      return sendJson(res, 400, { ok: false, code: 'whitelist.owner_locked', message: '主人始终放行，不需要加入或移出白名单', hint: '主人身份由 config.ownerQQ 决定；这里只控制其他人的私聊白名单。' });
+    }
+    const nextAllow = toggleAllowPrivate(wl.allowPrivates, uin, enabled);
+    const nextCfg = updateConfig({ qq: { allowPrivates: nextAllow } });
+    const file = path.join(paths.stateDir, 'contacts.json');
+    const list = readContacts(file);
+    const nextList = list.map((c) => (String(c.uin) === uin ? { ...c, allowPrivate: enabled } : c));
+    if (nextList.length) atomicWriteJson(file, { contacts: nextList }, { backupsDir: paths.editBackupsDir });
+    const nextWl = whitelistOf(nextCfg);
+    app.logger.audit('qq.contacts_whitelist', { uin, enabled, count: nextWl.allowPrivates.length });
+    return sendJson(res, 200, { ok: true, uin, enabled, contacts: nextList, whitelist: nextWl });
+  }
+
+  if (url.pathname === '/api/qq/send-manual' && req.method === 'POST') {
+    if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
+    const body = await readJsonBody(req);
+    const key = String(body.key || '').trim();
+    const text = String(body.text || '').trim();
+    if (!key || !text) return sendJson(res, 400, { ok: false, message: '需要会话 key（如 private:123 或 group:456）和消息正文' });
+    const st = app.socialStore.get(key);
+    try {
+      const r = await registry.execute('qq', {
+        action: 'send',
+        key,
+        token: st.agentToken,
+        messages: [text],
+      }, { isOwner: true, trusted: true, conversationKey: key });
+      app.logger.audit('qq.send_manual', { key, chars: text.length });
+      return sendJson(res, 200, { ok: true, result: r });
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, message: err?.message ?? String(err) });
+    }
+  }
+
+  if (url.pathname === '/api/qq/session-mode' && req.method === 'POST') {
+    if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
+    const body = await readJsonBody(req);
+    const key = String(body.key || '').trim();
+    if (!key) return sendJson(res, 400, { ok: false, message: '缺少会话 key' });
+    const patch = {};
+    if (body.mode === 'active' || body.mode === 'sleep') patch.mode = body.mode;
+    const wc = Object.keys(patch).length ? app.socialStore.setWakeConfig(key, patch) : app.socialStore.get(key).wakeConfig;
+    if (body.clearUnread === true) app.socialStore.markRead(key);
+    return sendJson(res, 200, { ok: true, key, wakeConfig: wc, unread: (app.socialStore.get(key).unread || []).length });
+  }
+
+  if (url.pathname === '/api/qq/stickers' && req.method === 'GET') {
+    return sendJson(res, 200, { ok: true, stickers: stickers.list() });
+  }
+
+  if (url.pathname === '/api/qq/stickers/delete' && req.method === 'POST') {
+    if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
+    const body = await readJsonBody(req);
+    const id = String(body.id || '').trim();
+    const next = stickers.list().filter((s) => String(s.id) !== id);
+    atomicWriteJson(stickers.file, { version: 1, entries: next });
+    return sendJson(res, 200, { ok: true, deleted: id, count: next.length });
+  }
+
+  if (url.pathname === '/api/bili/summary' && req.method === 'GET') {
+    const status = await registry.execute('bili', { action: 'status' }, { isOwner: true, trusted: true }).catch((e) => ({ error: e.message }));
+    const history = readJson(path.join(paths.biliDir, 'watch-history.json'), { items: [] });
+    const reports = readJson(path.join(paths.biliDir, 'reports.json'), { items: [] });
+    const focus = readJson(path.join(paths.biliDir, 'focus-picks.json'), {});
+    return sendJson(res, 200, {
+      ok: true,
+      status,
+      watchHistory: (history.items || []).slice(0, 15),
+      reports: (reports.items || []).slice(0, 10),
+      focus,
+    });
+  }
+
+  if (url.pathname === '/api/bili/login/verify' && req.method === 'POST') {
+    const resVerify = await verifyBiliAccount(paths);
+    return sendJson(res, 200, resVerify);
+  }
+
+  if (url.pathname === '/api/bili/login/start' && req.method === 'POST') {
+    if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
+    const qr = await startBiliQrLogin();
+    return sendJson(res, 200, { ok: true, sessionId: qr.sessionId, svg: qr.svg, expiresAt: qr.expiresAt });
+  }
+
+  if (url.pathname === '/api/bili/login/poll' && req.method === 'GET') {
+    const sid = url.searchParams.get('sessionId') || '';
+    const r = await pollBiliQrLogin(sid, paths);
+    return sendJson(res, 200, r);
+  }
+
+  if (url.pathname === '/api/bili/login/cancel' && req.method === 'POST') {
+    if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
+    const body = await readJsonBody(req);
+    return sendJson(res, 200, cancelBiliQrLogin(body.sessionId));
+  }
+
+  if (url.pathname === '/api/rss/summary' && req.method === 'GET') {
+    const st = app.rssStore ? app.rssStore.load() : { feeds: [], itemsCache: [] };
+    return sendJson(res, 200, { ok: true, feeds: st.feeds, items: st.itemsCache.slice(0, 25) });
+  }
+
+  if (url.pathname === '/api/rss/add' && req.method === 'POST') {
+    if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
+    const body = await readJsonBody(req);
+    const feed = app.rssStore.addFeed({ url: body.url, name: body.name, category: body.category });
+    return sendJson(res, 200, { ok: true, feed });
+  }
+
+  if (url.pathname === '/api/rss/remove' && req.method === 'POST') {
+    if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
+    const body = await readJsonBody(req);
+    return sendJson(res, 200, app.rssStore.removeFeed(body.id || body.url));
+  }
+
+  if (url.pathname === '/api/rss/fetch' && req.method === 'POST') {
+    if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
+    const r = await app.rssStore.pollAll({ limitPerFeed: 6 });
+    return sendJson(res, 200, { ok: true, ...r });
+  }
+
+  if (url.pathname === '/api/qzone/summary' && req.method === 'GET') {
+    const posts = readJson(path.join(paths.stateDir, 'qzone-posts.json'), { items: [] });
+    return sendJson(res, 200, { ok: true, posts: (posts.items || []).slice(0, 20) });
+  }
+
+  if (url.pathname === '/api/qzone/post' && req.method === 'POST') {
+    if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
+    const body = await readJsonBody(req);
+    try {
+      const r = await registry.execute('qzone', {
+        action: 'post',
+        text: body.text,
+        right: Number(body.right) || 4,
+        go: Boolean(body.go),
+      }, { isOwner: true, trusted: true });
+      return sendJson(res, 200, r);
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, message: err?.message ?? String(err) });
+    }
+  }
+
+  if (url.pathname === '/api/qzone/live' && req.method === 'GET') {
+    const scope = String(url.searchParams.get('scope') || 'mine');
+    const num = Math.max(1, Math.min(20, Number(url.searchParams.get('num')) || 10));
+    try {
+      const r = await registry.execute('qzone', { action: 'list', scope, num }, { isOwner: true, trusted: true });
+      return sendJson(res, 200, { ok: true, ...r });
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, message: err?.message ?? String(err) });
+    }
+  }
+
+  if (url.pathname === '/api/qzone/delete' && req.method === 'POST') {
+    if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
+    const body = await readJsonBody(req);
+    try {
+      const r = await registry.execute('qzone', { action: 'delete', tid: body.tid, go: true }, { isOwner: true, trusted: true });
+      return sendJson(res, 200, r);
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, message: err?.message ?? String(err) });
+    }
+  }
+
+  if (url.pathname === '/api/qzone/react' && req.method === 'POST') {
+    if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
+    const body = await readJsonBody(req);
+    try {
+      const r = await registry.execute('qzone', {
+        action: 'react',
+        tid: body.tid,
+        type: body.type || 'like',
+        text: body.text || '',
+        uin: body.uin || '',
+        go: true,
+      }, { isOwner: true, trusted: true });
+      return sendJson(res, 200, r);
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, message: err?.message ?? String(err) });
+    }
+  }
+
+  if (url.pathname === '/api/media/files' && req.method === 'GET') {
+    return sendJson(res, 200, { ok: true, files: listCabinetNames(paths.filesDir) });
+  }
+
+  if (url.pathname === '/api/media/files/read' && req.method === 'GET') {
+    const name = path.basename(String(url.searchParams.get('name') || ''));
+    if (!name || name === CABINET_INDEX) return sendJson(res, 403, { ok: false, message: '禁止读取索引或空文件名' });
+    try {
+      const target = assertPathInside(path.join(paths.filesDir, name), [paths.filesDir]);
+      if (!fs.existsSync(target)) return sendJson(res, 404, { ok: false, message: '文件不存在' });
+      const buf = fs.readFileSync(target);
+      const preview = buf.subarray(0, 65536).toString('utf8');
+      return sendJson(res, 200, { ok: true, name, bytes: buf.length, text: preview, truncated: buf.length > 65536 });
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, message: err?.message ?? String(err) });
+    }
+  }
+
+  if (url.pathname === '/api/media/files' && req.method === 'POST') {
+    if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
+    const body = await readJsonBody(req);
+    const rawName = path.basename(String(body.name || '').trim());
+    if (body.overwrite === true && rawName && rawName !== CABINET_INDEX) {
+      const target = assertPathInside(path.join(paths.filesDir, rawName), [paths.filesDir]);
+      const buf = Buffer.from(String(body.text || ''), 'utf8');
+      fs.writeFileSync(target, buf);
+      return sendJson(res, 200, { ok: true, name: rawName, bytes: buf.length, overwritten: true });
+    }
+    const saved = saveToCabinet(paths.filesDir, body.name, Buffer.from(String(body.text || ''), 'utf8'), { by: 'owner' });
+    return sendJson(res, saved.ok ? 200 : 400, saved);
+  }
+
+  if (url.pathname === '/api/media/files/delete' && req.method === 'POST') {
+    if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
+    const body = await readJsonBody(req);
+    const name = path.basename(String(body.name || ''));
+    if (!name || name === CABINET_INDEX) return sendJson(res, 403, { ok: false, message: '禁止删除索引文件' });
+    try {
+      const target = assertPathInside(path.join(paths.filesDir, name), [paths.filesDir]);
+      if (fs.existsSync(target)) fs.unlinkSync(target);
+      return sendJson(res, 200, { ok: true, deleted: name });
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, message: err?.message ?? String(err) });
+    }
+  }
+
+  if (url.pathname === '/api/onebot/probe' && req.method === 'POST') {
+    if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
+    onebot.cachedAt = 0;
+    onebot.lastStatusAt = 0;
+    const ep = await onebot.resolveEndpoint({ fresh: true });
+    return sendJson(res, 200, { ok: true, endpoint: { httpUrl: ep.httpUrl, uin: ep.uin, nickname: ep.nickname, tokenSet: Boolean(ep.token) } });
+  }
+
+  async function buildQqLoginPayload({ fresh = false } = {}) {
+    const cfg = getConfig();
+    const [login, webui] = await Promise.all([
+      onebot.checkLoginStatus({ fresh }),
+      getSnowLumaSnapshot(cfg, paths).catch((err) => ({ ok: false, error: err?.message ?? String(err), processes: [], accounts: [] })),
+    ]);
+    const qqExePath = findQqExecutable(cfg);
+    return {
+      ok: true,
+      login,
+      ws: app.qqWs.status(),
+      webui,
+      config: {
+        enabled: cfg.qq?.enabled !== false,
+        snowlumaEnabled: Boolean(cfg.snowluma?.enabled),
+        selfName: String(cfg.selfName || ''),
+        ownerQQ: String(cfg.ownerQQ || ''),
+        targetUin: String(cfg.snowluma?.targetUin || ''),
+        httpUrl: String(cfg.snowluma?.httpUrl || ''),
+        wsUrl: String(cfg.snowluma?.wsUrl || ''),
+        homeDir: String(cfg.snowluma?.homeDir || ''),
+        webuiUrl: String(webui?.webuiUrl || cfg.snowluma?.webuiUrl || 'http://127.0.0.1:5099'),
+        qqExeFound: Boolean(qqExePath),
+        qqExePath,
+        allowAllWhenEmpty: cfg.qq?.allowAllWhenEmpty !== false,
+        allowPrivates: Array.isArray(cfg.qq?.allowPrivates) ? cfg.qq.allowPrivates.map(String) : [],
+        allowGroups: Array.isArray(cfg.qq?.allowGroups) ? cfg.qq.allowGroups.map(String) : [],
+      },
+    };
+  }
+
+  if (url.pathname === '/api/qq/login/status' && req.method === 'GET') {
+    const fresh = url.searchParams.get('fresh') === '1';
+    return sendJson(res, 200, await buildQqLoginPayload({ fresh }));
+  }
+
+  if (url.pathname === '/api/qq/login/launch-qq' && req.method === 'POST') {
+    if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
+    try {
+      const r = launchQqLoginWindow(getConfig());
+      app.logger.audit('qq.launch_window', { pid: r.pid });
+      return sendJson(res, 200, { ok: true, message: '已拉起 PC QQ 登录窗口，请用手机 QQ 扫码登录', pid: r.pid });
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, message: err?.message ?? String(err) });
+    }
+  }
+
+  if (url.pathname === '/api/qq/login/webui-auth' && req.method === 'POST') {
+    if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
+    const body = await readJsonBody(req);
+    const password = String(body.password || '').trim();
+    if (!password) return sendJson(res, 400, { ok: false, message: '请输入 SnowLuma 控制台密码' });
+    const cfg = getConfig();
+    const snap = await getSnowLumaSnapshot(cfg, paths, { password });
+    if (!snap.ok) {
+      return sendJson(res, 400, { ok: false, message: snap.error || 'SnowLuma 验证失败', webui: snap });
+    }
+    saveWebuiPassword(paths, password);
+    app.logger.audit('qq.snowluma_webui_auth', { ok: true });
+    return sendJson(res, 200, await buildQqLoginPayload({ fresh: true }));
+  }
+
+  if (url.pathname === '/api/qq/login/refresh' && req.method === 'POST') {
+    if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
+    const cfg = getConfig();
+    await refreshQqProcesses(cfg, paths).catch(() => null);
+    return sendJson(res, 200, await buildQqLoginPayload({ fresh: true }));
+  }
+
+  if (url.pathname === '/api/qq/login/load' && req.method === 'POST') {
+    if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
+    const body = await readJsonBody(req);
+    try {
+      const r = await loadQqProcess(getConfig(), paths, body.pid);
+      app.logger.audit('qq.snowluma_load', { pid: body.pid });
+      return sendJson(res, 200, { ...(await buildQqLoginPayload({ fresh: true })), loaded: r.process });
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, message: err?.message ?? String(err) });
+    }
+  }
+
+  if (url.pathname === '/api/qq/login/unload' && req.method === 'POST') {
+    if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
+    const body = await readJsonBody(req);
+    try {
+      const r = await unloadQqProcess(getConfig(), paths, body.pid);
+      app.logger.audit('qq.snowluma_unload', { pid: body.pid });
+      return sendJson(res, 200, { ...(await buildQqLoginPayload({ fresh: true })), unloaded: r.process });
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, message: err?.message ?? String(err) });
+    }
+  }
+
+  if (url.pathname === '/api/qq/login/sync-ports' && req.method === 'POST') {
+    if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
+    const cfg = getConfig();
+    const targetUin = String(cfg.snowluma?.targetUin || '').trim();
+    if (!targetUin) return sendJson(res, 400, { ok: false, message: '请先绑定目标 QQ 号（targetUin）' });
+    let httpPort = 3002;
+    let wsPort = 3003;
+    try { httpPort = Number(new URL(cfg.snowluma?.httpUrl || 'http://127.0.0.1:3002').port) || 3002; } catch {}
+    try { wsPort = Number(new URL(cfg.snowluma?.wsUrl || 'ws://127.0.0.1:3003').port) || 3003; } catch {}
+    try {
+      await updateAccountOneBotPorts(cfg, paths, targetUin, { httpPort, wsPort });
+      onebot.cachedAt = 0;
+      onebot.lastStatusAt = 0;
+      app.qqWs.restart();
+      app.logger.audit('qq.snowluma_sync_ports', { targetUin, httpPort, wsPort });
+      return sendJson(res, 200, await buildQqLoginPayload({ fresh: true }));
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, message: err?.message ?? String(err) });
+    }
+  }
+
+  if (url.pathname === '/api/qq/login/reconnect' && req.method === 'POST') {
+    if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
+    onebot.cachedAt = 0;
+    onebot.lastStatusAt = 0;
+    app.qqWs.restart();
+    app.logger.audit('qq.ws_reconnect', {});
+    return sendJson(res, 200, await buildQqLoginPayload({ fresh: true }));
+  }
+
+  if (url.pathname === '/api/qq/login/config' && req.method === 'POST') {
+    if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
+    const body = await readJsonBody(req);
+    const parseList = (v) => (Array.isArray(v) ? v : String(v || '').split(/[,\s]+/))
+      .map((x) => String(x || '').replace(/\D/g, '').trim())
+      .filter(Boolean);
+    const patch = {};
+    if (body.selfName !== undefined) patch.selfName = String(body.selfName).trim() || 'Cetus';
+    if (body.ownerQQ !== undefined) patch.ownerQQ = String(body.ownerQQ).replace(/\D/g, '').trim();
+    const slPatch = {};
+    if (body.snowlumaEnabled !== undefined) slPatch.enabled = Boolean(body.snowlumaEnabled);
+    if (body.targetUin !== undefined) slPatch.targetUin = String(body.targetUin).replace(/\D/g, '').trim();
+    if (body.httpUrl !== undefined) slPatch.httpUrl = String(body.httpUrl).trim();
+    if (body.wsUrl !== undefined) slPatch.wsUrl = String(body.wsUrl).trim();
+    if (body.homeDir !== undefined) slPatch.homeDir = String(body.homeDir).trim();
+    if (body.webuiUrl !== undefined) slPatch.webuiUrl = String(body.webuiUrl).trim();
+    if (body.qqExePath !== undefined) slPatch.qqExePath = String(body.qqExePath).trim();
+    if (Object.keys(slPatch).length) patch.snowluma = slPatch;
+    const qqPatch = {};
+    if (body.qqEnabled !== undefined) qqPatch.enabled = Boolean(body.qqEnabled);
+    if (body.allowAllWhenEmpty !== undefined) qqPatch.allowAllWhenEmpty = Boolean(body.allowAllWhenEmpty);
+    if (body.allowPrivates !== undefined) qqPatch.allowPrivates = parseList(body.allowPrivates);
+    if (body.allowGroups !== undefined) qqPatch.allowGroups = parseList(body.allowGroups);
+    if (Object.keys(qqPatch).length) patch.qq = qqPatch;
+    updateConfig(patch);
+    app.logger.audit('qq.login_config_save', { keys: Object.keys(patch) });
+    return sendJson(res, 200, await buildQqLoginPayload({ fresh: true }));
+  }
+
+  return false;
+}
