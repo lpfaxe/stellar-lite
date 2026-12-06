@@ -3,15 +3,23 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { pathToFileURL } from 'node:url';
+import { extractLegacyOffice, isOle2Buffer } from './legacy-office.js';
 
 export const MAX_INPUT_BYTES = 60 * 1024 * 1024;
+export const MAX_LARGE_INPUT_BYTES = 100 * 1024 * 1024;
 const MAX_ZIP_ENTRY_BYTES = 32 * 1024 * 1024;
 
 const KIND_LABEL = {
   pdf: 'PDF',
   docx: 'Word 文档（docx）',
+  doc: '老式 Word 文档（doc）',
+  wps: 'WPS 文字（wps）',
   xlsx: 'Excel 表格（xlsx）',
+  xls: '老式 Excel 表格（xls）',
+  et: 'WPS 表格（et）',
   pptx: 'PPT 演示（pptx）',
+  ppt: '老式 PPT 演示（ppt）',
+  dps: 'WPS 演示（dps）',
   odt: 'OpenDocument 文档',
   ods: 'OpenDocument 表格',
   odp: 'OpenDocument 演示',
@@ -24,7 +32,9 @@ const KIND_LABEL = {
 };
 
 const EXT_KIND = {
-  '.pdf': 'pdf', '.docx': 'docx', '.xlsx': 'xlsx', '.pptx': 'pptx',
+  '.pdf': 'pdf', '.docx': 'docx', '.doc': 'doc', '.wps': 'wps',
+  '.xlsx': 'xlsx', '.xls': 'xls', '.et': 'et',
+  '.pptx': 'pptx', '.ppt': 'ppt', '.dps': 'dps',
   '.odt': 'odt', '.ods': 'ods', '.odp': 'odp',
   '.csv': 'csv', '.tsv': 'csv', '.rtf': 'rtf',
   '.txt': 'text', '.md': 'text', '.json': 'text', '.log': 'text',
@@ -100,6 +110,10 @@ export function detectKind(buffer, fileName = '') {
     } catch {
       return EXT_KIND[ext] ?? 'zip';
     }
+  }
+  if (isOle2Buffer(buffer)) {
+    if (EXT_KIND[ext] && ['doc', 'wps', 'xls', 'et', 'ppt', 'dps'].includes(EXT_KIND[ext])) return EXT_KIND[ext];
+    return 'doc';
   }
   if (buffer && buffer.length >= 5 && buffer.subarray(0, 5).toString('latin1') === '{\\rtf') return 'rtf';
   const head = buffer ? buffer.subarray(0, 400).toString('utf8').trimStart().toLowerCase() : '';
@@ -289,7 +303,7 @@ function odfToText(buf) {
   return { text, meta: {} };
 }
 
-async function loadPdfJs() {
+export async function loadPdfJs() {
   let lastErr = null;
   try {
     return await import('pdfjs-dist/legacy/build/pdf.mjs');
@@ -460,13 +474,17 @@ function htmlToText(raw) {
   return tidy(decodeXmlEntities(s).replace(/[ \t]{2,}/g, ' '));
 }
 
+const LEGACY_OLE_KINDS = new Set(['doc', 'wps', 'xls', 'et', 'ppt', 'dps']);
+
 export async function extractDocument(opts = {}) {
   const fileName = String(opts.fileName || (opts.filePath ? path.basename(opts.filePath) : ''));
+  const ext = path.extname(fileName).toLowerCase();
+  const maxAllowedBytes = ['.pdf', '.ppt', '.pptx', '.dps'].includes(ext) ? MAX_LARGE_INPUT_BYTES : MAX_INPUT_BYTES;
   let buffer = opts.buffer;
   if (!buffer && opts.filePath) {
     const stat = await fsp.stat(opts.filePath);
-    if (stat.size > MAX_INPUT_BYTES) {
-      return { ok: false, kind: 'unknown', error: `文件过大（${(stat.size / 1048576).toFixed(1)} MB），超出 60 MB 上限` };
+    if (stat.size > maxAllowedBytes) {
+      return { ok: false, kind: 'unknown', error: `文件过大（${(stat.size / 1048576).toFixed(1)} MB），超出 ${Math.round(maxAllowedBytes / 1048576)} MB 上限` };
     }
     buffer = await fsp.readFile(opts.filePath);
   }
@@ -476,29 +494,56 @@ export async function extractDocument(opts = {}) {
   let text = '';
   let meta = {};
   try {
-    switch (kind) {
-      case 'pdf':
-        ({ text, meta } = await pdfToText(buffer, { maxPages: opts.maxPages, startPage: opts.startPage, endPage: opts.endPage }));
-        text = String(text).normalize('NFKC');
-        break;
-      case 'docx': ({ text, meta } = docxToText(buffer)); break;
-      case 'xlsx': ({ text, meta } = xlsxToText(buffer, { maxRows: opts.maxRows })); break;
-      case 'pptx': ({ text, meta } = pptxToText(buffer)); break;
-      case 'odt': case 'ods': case 'odp': ({ text, meta } = odfToText(buffer)); break;
-      case 'rtf': text = rtfToText(decodeTextBuffer(buffer)); break;
-      case 'html': text = htmlToText(decodeTextBuffer(buffer)); break;
-      case 'csv': {
-        const raw = decodeTextBuffer(buffer);
-        const rows = raw.split(/\r?\n/).slice(0, Math.min(Number(opts.maxRows) || 300, 2000));
-        text = rows.map((r) => r.split(/\t|,/).map((c) => c.replace(/^"|"$/g, '').trim()).join(' | ')).join('\n');
-        meta = { rows: raw.split(/\r?\n/).length };
-        break;
+    if (LEGACY_OLE_KINDS.has(kind)) {
+      const leg = await extractLegacyOffice({
+        buffer,
+        filePath: opts.filePath || '',
+        fileName,
+        kind,
+        maxRows: opts.maxRows,
+      });
+      if (leg?.convertedBuffer && leg.convertedKind) {
+        if (leg.convertedKind === 'xlsx') ({ text, meta } = xlsxToText(leg.convertedBuffer, { maxRows: opts.maxRows }));
+        else if (leg.convertedKind === 'pptx') ({ text, meta } = pptxToText(leg.convertedBuffer));
+        else ({ text, meta } = docxToText(leg.convertedBuffer));
+        meta = { ...meta, convertedVia: leg.via || 'soffice' };
+      } else if (leg?.ok) {
+        text = leg.text;
+        meta = leg.meta || {};
+      } else {
+        return {
+          ok: false,
+          kind,
+          kindLabel: kindLabel(kind),
+          code: leg?.code || 'legacy_unreadable',
+          error: leg?.error || `未能从 .${kind} 提取正文`,
+        };
       }
-      case 'zip':
-        return { ok: false, kind, error: '这是一个普通压缩包，目前无法直接读取压缩包里的文件' };
-      default:
-        text = decodeTextBuffer(buffer);
-        break;
+    } else {
+      switch (kind) {
+        case 'pdf':
+          ({ text, meta } = await pdfToText(buffer, { maxPages: opts.maxPages, startPage: opts.startPage, endPage: opts.endPage }));
+          text = String(text).normalize('NFKC');
+          break;
+        case 'docx': ({ text, meta } = docxToText(buffer)); break;
+        case 'xlsx': ({ text, meta } = xlsxToText(buffer, { maxRows: opts.maxRows })); break;
+        case 'pptx': ({ text, meta } = pptxToText(buffer)); break;
+        case 'odt': case 'ods': case 'odp': ({ text, meta } = odfToText(buffer)); break;
+        case 'rtf': text = rtfToText(decodeTextBuffer(buffer)); break;
+        case 'html': text = htmlToText(decodeTextBuffer(buffer)); break;
+        case 'csv': {
+          const raw = decodeTextBuffer(buffer);
+          const rows = raw.split(/\r?\n/).slice(0, Math.min(Number(opts.maxRows) || 300, 2000));
+          text = rows.map((r) => r.split(/\t|,/).map((c) => c.replace(/^"|"$/g, '').trim()).join(' | ')).join('\n');
+          meta = { rows: raw.split(/\r?\n/).length };
+          break;
+        }
+        case 'zip':
+          return { ok: false, kind, error: '这是一个普通压缩包，目前无法直接读取压缩包里的文件' };
+        default:
+          text = decodeTextBuffer(buffer);
+          break;
+      }
     }
   } catch (err) {
     return { ok: false, kind, error: String(err?.message ?? err) };
@@ -524,6 +569,7 @@ export async function extractDocument(opts = {}) {
     ok: true,
     kind,
     kindLabel: kindLabel(kind),
+    fullText: text,
     text: clipped ? text.slice(0, maxChars) : text,
     chars: text.length,
     clipped,

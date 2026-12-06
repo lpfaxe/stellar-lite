@@ -9,7 +9,11 @@ const SAFE_BACKUP_NAME_RE = /^snapshot-[0-9T-]{10,30}$/;
 
 function createSnapshotArchive({ paths, memoryService, cfg, stampOffsetMs = 0 }) {
   const stamp = new Date(Date.now() + stampOffsetMs).toISOString().replace(/[:.]/g, '-').slice(0, 19);
-  const name = `snapshot-${stamp}`;
+  let name = `snapshot-${stamp}`;
+  let suffix = 1;
+  while (fs.existsSync(path.join(paths.dbBackupsDir, name)) && suffix < 50) {
+    name = `snapshot-${stamp}-${suffix++}`;
+  }
   const dst = path.join(paths.dbBackupsDir, name);
   fs.mkdirSync(dst, { recursive: true });
   if (fs.existsSync(paths.configFile)) fs.copyFileSync(paths.configFile, path.join(dst, 'config.json'));

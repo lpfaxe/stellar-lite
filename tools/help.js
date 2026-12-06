@@ -12,14 +12,14 @@ tool_use({ "tool": "<工具名>", "action": "<动作名>", "params": { ... } })
 一、QQ 聊天与媒体（qq）：
 - send: 发送 QQ 消息（参数 key, token, messages: string|string[], replyToMessageId?, atUserId?, stickerId?, throughSeq?, close?）。7成回复用1条（messages:["一句"]），3成在有转折/补充时用2条，自然交错；私聊回最新一句不传 replyToMessageId。
 - reply_and_finish: 回最后一句并同时自然结束本段对话（参数 key, token, messages, summary?, nextOpening?），比先 send 再 close 省一轮上下文。
-- snapshot / unread / detail / images / read_file / transcribe_audio / active_members: 补查未读/消息详情/看图（images 传 messageId）/读群或私聊文件附件（read_file 支持 xlsx/docx/pptx/pdf/csv/txt，音频自动转写）/听语音或音频文件（transcribe_audio 传 messageId，禁止把内部路径发给对方）/活跃成员。
+- snapshot / unread / detail / images / read_file / transcribe_audio / active_members: 补查未读/消息详情/看图（images 传 messageId）/读群或私聊文件附件（read_file 支持 doc/docx/wps/xlsx/xls/pptx/ppt/pdf/csv/txt，长文档返回 spillId 可续读，音频自动转写）/听语音或音频文件（transcribe_audio 传 messageId，禁止把内部路径发给对方）/活跃成员。
 - wait: 二代仿真等待/观察（参数 key, token, purpose="reply"|"messages", timeoutMs?, quietMs?）。决定潜水前（非明确告别）先等 300000ms 沉睡观察。
 - mark_read / close / wake_config: 提交已读水位 throughSeq、自然收尾或修改唤醒配置（config: {mode, infinite, triggers}）。
 - poke / forward / send_image / list_groups / status: 拍一拍、拆合并转发、发送本地媒体图（filePath）、主人查群列表、查登录态。
 - stickers_list / sticker_image / sticker_send / sticker_collect: 查收藏表情、先看某张表情长啥样、发送表情（stickerId="#01"）或直接用 messageId 一步收藏对方发的图/表情。
-- slang_query / slang_submit / contacts / ask_owner / todo: 黑话、通讯录、替人问主人、待办提醒（actionMode="list"|"add"|"done"）。
+- slang_query / slang_submit / contacts / ask_owner / todo: 黑话、通讯录、替人问主人（ask / list / answer）、待办提醒（actionMode="list"|"add"|"done"|"cancel"，支持 dueAt 如「明天 09:00」「30分钟后」及 target）。
 二、QQ 空间说说（归属 QQ 工具大类 · qzone）：
-- 可直接调 qq(action="qzone_profile" | "qzone_list" | "qzone_post" | "qzone_delete" | "qzone_react", ...) 或 tool_use(tool="qzone", action=..., params=...)，详细规则见 tool_help(topic="qzone")。`,
+- 可直接调 qq(action="qzone_profile" | "qzone_list" | "qzone_card" | "qzone_post" | "qzone_delete" | "qzone_react", ...) 或 tool_use(tool="qzone", action=..., params=...)，详细规则见 tool_help(topic="qzone")。`,
 
   bili: `【B站工具（tool: bili，无 shell 直连）】
 说明：已关闭一切主动巡航与任务要求，仅在主人明确要求时才调用写动作，不主动发评论/动态/私信/三连。
@@ -38,7 +38,7 @@ tool_use({ "tool": "<工具名>", "action": "<动作名>", "params": { ... } })
   qzone: `【QQ 空间工具（tool: qzone）】
 说明：无每日说说条数或每周发帖任务限制；严禁主动发说说、点赞或评论，仅在主人明确要求时执行写操作。
 动作 action：
-- profile / list / feeds / public_feeds / detail / card: 查看空间资料、说说列表（scope="mine"|"owner"|"person"|"friends", uin?, num?）、好友动态、空友爱看流或说说详情（tid, withImages?）。
+- profile / list / feeds / public_feeds / detail / card: 查看空间资料、说说列表（scope="mine"|"owner"|"person"|"friends", uin?, num?）、好友动态、空友爱看流或说说详情/卡片直读（card 传 url 或 tid，自动附带最多 4 张配图）。
 - post / delete: 发说说或删说说（text, image?, right: 1|4|16|64|128, targets?, go?）。仅可引用 data/media/ 或授权媒体目录内图片。
 - react: 点赞、取消赞或评论说说（tid, type="like"|"unlike"|"comment", text?, uin?, cid?, cuin?, time?, go?）。`,
 
@@ -62,9 +62,9 @@ tool_use({ "tool": "<工具名>", "action": "<动作名>", "params": { ... } })
 动作 action：
 - files_list / files_read / files_save: 读写主人文件柜（自动禁止读取 index.jsonl 与密钥文件）。
 - diagram_function / diagram_curve / diagram_mindmap: 本地精准绘制函数图/极坐标曲线/思维导图 PNG。
-- pdf_check / doc_read / pdf_read: 先用 pdf_check 快速体检 PDF（区分文本层与疑似扫描件 <20 字/页，小文件直接返回正文）；再用 doc_read / pdf_read 传 startPage/endPage 分段读取本地文件柜/媒体目录内 pdf/xlsx/docx/pptx/csv/txt（path 或 name）。
+- pdf_check / pdf_outline / doc_read / pdf_read / pdf_figure / spill_read: 先用 pdf_check 快速体检或 pdf_outline 获取章节目录；pdf_read 支持 chapter="7" / pages="10-15" / ocr="auto"|"deepseek"|"local" 阅读扫描件；pdf_figure 按 page 或 chapter+figure 截取插图 PNG；doc_read 支持 doc/docx/wps/xlsx/xls/pptx/ppt/pdf；长结果返回 spillId 时可用 spill_read(id, offset, maxChars) 分段续读。
 - audio_transcribe / audio_status: 转写文件柜或媒体目录内的 mp3/wav/m4a/amr 等音频文件，或查看音频转写配置状态。
-- webimg_search / webimg_list: 搜索或列出网页配图资源。
+- webimg_search / webimg_preload / webimg_pick / webimg_list: 搜索网页图；传 preload=true 或用 webimg_preload 生成编号联系表（看图后再调 webimg_pick(batchId, indices) 只保存挑中的图）。
 - douyin_read / vlog_status: 解析抖音公开分享文本（域名白名单+SSRF校验）或查看 vlog 队列状态。`,
 
   web: `【安全网页工具（tool: web）】

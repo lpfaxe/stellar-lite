@@ -3,10 +3,12 @@ import { createPaths, ensureDataDirs } from './paths.js';
 import { readConfig, saveConfigPatch } from './config.js';
 import { createLogger } from './logger.js';
 import { ensureSafetyBoundary } from './security/safety-policy.js';
+import { ApprovalStore } from './security/approvals.js';
 import { ensurePersonaCard } from './persona/index.js';
 import { MemoryService } from './memory/service.js';
 import { SocialV2Store, WaitQueue, StickerLibrary, SlangRegistry } from './social-v2/index.js';
 import { InboxStore } from './inbox/store.js';
+import { SpillStore } from './brain/spill-store.js';
 import { UsageLedger } from './brain/usage-ledger.js';
 import { SessionStore } from './brain/session-store.js';
 import { TurnTraceStore } from './brain/turn-trace.js';
@@ -66,6 +68,8 @@ export function createStellarLiteApp({ dataDir = '' } = {}) {
   const memoryService = new MemoryService(paths, cfg, logger);
   const socialStore = new SocialV2Store(paths.stateDir);
   const inboxStore = new InboxStore({ inboxDir: paths.inboxDir, logger, retentionDays: cfg.inbox?.retentionDays || 30 });
+  const spillStore = new SpillStore({ stateDir: paths.stateDir });
+  const approvalsStore = new ApprovalStore({ stateDir: paths.stateDir, getConfig, logger });
   const waitQueue = new WaitQueue();
   const stickers = new StickerLibrary(paths.stateDir);
   const slang = new SlangRegistry(paths.stateDir);
@@ -79,7 +83,20 @@ export function createStellarLiteApp({ dataDir = '' } = {}) {
 
   let qqToolExec = null;
   let biliToolExec = null;
+  let qzoneToolExec = null;
   let eventBus = null;
+
+  const notifyOwner = async (text) => {
+    const c = getConfig();
+    if (!c.ownerQQ || !c.snowluma?.enabled) return { sent: false };
+    try {
+      await onebot.sendPrivateMsg(c.ownerQQ, String(text || '').slice(0, 800));
+      return { sent: true };
+    } catch (err) {
+      logger?.warn('app', 'notify_owner.failed', { error: err?.message ?? String(err) });
+      return { sent: false, error: err?.message ?? String(err) };
+    }
+  };
 
   qqToolExec = createQqTool({
     paths,
@@ -91,6 +108,9 @@ export function createStellarLiteApp({ dataDir = '' } = {}) {
     memoryService,
     onebot,
     outboxPush: (entry) => outbox.push(entry),
+    spillStore,
+    inboxStore,
+    getEventBus: () => eventBus,
   });
 
   biliToolExec = createBiliTool({
@@ -99,6 +119,19 @@ export function createStellarLiteApp({ dataDir = '' } = {}) {
     qqToolExec,
     memoryService,
     socialStore,
+    approvalsStore,
+    inboxStore,
+    notifyOwner,
+  });
+
+  qzoneToolExec = createQzoneTool({
+    paths,
+    getConfig,
+    onebot,
+    memoryService,
+    approvalsStore,
+    inboxStore,
+    notifyOwner,
   });
 
   const townApi = createTownApi({ getConfig, paths, logger });
@@ -108,10 +141,10 @@ export function createStellarLiteApp({ dataDir = '' } = {}) {
     handlers: {
       qq: qqToolExec,
       bili: biliToolExec,
-      qzone: createQzoneTool({ paths, getConfig, onebot, memoryService }),
+      qzone: qzoneToolExec,
       memory: createMemoryTool({ memoryService, getConfig, inboxStore }),
       notepad: createNotepadTool({ paths }),
-      media: createMediaTool({ paths, getConfig }),
+      media: createMediaTool({ paths, getConfig, spillStore }),
       web: createWebTool({ getConfig }),
       town: createTownTool({ paths, getConfig, townApi, getBridge: () => townBridge }),
       rss: createRssTool({ paths, getConfig }),
@@ -124,6 +157,7 @@ export function createStellarLiteApp({ dataDir = '' } = {}) {
     memoryService,
     socialStore,
     inboxStore,
+    spillStore,
     sessionStore,
     usageLedger,
     turnTraceStore,
@@ -175,7 +209,72 @@ export function createStellarLiteApp({ dataDir = '' } = {}) {
   };
 
   eventBus = new EventBus({ stateDir: paths.stateDir, agentLoop, logger });
-  const qqWs = new QqWsTrigger({ getConfig, socialStore, waitQueue, memoryService, inboxStore, eventBus, logger });
+
+  const executeApprovedAction = async (id, { decision = 'approve', by = 'owner', reason = '' } = {}) => {
+    const dec = approvalsStore.decide(id, { decision, by, reason });
+    if (!dec.ok) return dec;
+    if (dec.item.status === 'rejected') {
+      return { ok: true, item: dec.item, executed: false };
+    }
+    const ver = approvalsStore.verifyForExecution(id);
+    if (!ver.ok) return ver;
+    const rec = ver.item;
+    try {
+      const result = await registry.execute(rec.tool, { ...rec.args, action: rec.action, go: true }, {
+        sessionKey: 'owner:approval',
+        conversationKey: rec.fromKey || `private:${getConfig().ownerQQ || ''}`,
+        isOwner: true,
+        trusted: true,
+        peerId: getConfig().ownerQQ || '',
+      });
+      const updated = approvalsStore.markExecuted(id, {
+        ok: true,
+        resultSummary: JSON.stringify(result).slice(0, 260),
+      });
+      return { ok: true, executed: true, item: updated || dec.item, result };
+    } catch (err) {
+      const msg = err?.message ?? String(err);
+      const updated = approvalsStore.markExecuted(id, { ok: false, error: msg });
+      return { ok: false, executed: false, error: msg, item: updated || dec.item };
+    }
+  };
+
+  const answerAskOwner = async (questionId, answer) => {
+    return await registry.execute('qq', { action: 'ask_owner', actionMode: 'answer', questionId, answer }, {
+      sessionKey: 'owner:private',
+      conversationKey: getConfig().ownerQQ ? `private:${getConfig().ownerQQ}` : '',
+      isOwner: true,
+      trusted: true,
+    });
+  };
+
+  const onOwnerCommand = async (plainText) => {
+    const text = String(plainText || '').trim();
+    const aprM = /^(同意|批准|拒绝|驳回)\s+(apr_[a-z0-9_]+)(?:\s+([\s\S]+))?$/i.exec(text);
+    if (aprM) {
+      const decision = /拒绝|驳回/.test(aprM[1]) ? 'reject' : 'approve';
+      const out = await executeApprovedAction(aprM[2], { decision, by: 'qq_owner', reason: aprM[3] || '' });
+      const msg = out.ok
+        ? (decision === 'reject' ? `已拒绝审批单 ${aprM[2]}` : `已批准并执行审批单 ${aprM[2]}：${out.item?.label || ''}`)
+        : `处理审批单 ${aprM[2]} 失败：${out.error || '未知错误'}`;
+      await notifyOwner(msg);
+      return { handled: true, type: 'approval_command', out };
+    }
+    const qM = /^回复\s+(q-[a-z0-9]+)\s+([\s\S]+)$/i.exec(text);
+    if (qM) {
+      try {
+        const out = await answerAskOwner(qM[1], qM[2]);
+        await notifyOwner(`已记录对请示 ${qM[1]} 的答复${out.queuedBack ? '，并已通知 Cetus 转达原会话' : ''}。`);
+        return { handled: true, type: 'ask_owner_reply', out };
+      } catch (err) {
+        await notifyOwner(`回复请示 ${qM[1]} 失败：${err?.message ?? String(err)}`);
+        return { handled: true, type: 'ask_owner_reply', ok: false, error: err?.message ?? String(err) };
+      }
+    }
+    return { handled: false };
+  };
+
+  const qqWs = new QqWsTrigger({ getConfig, socialStore, waitQueue, memoryService, inboxStore, eventBus, logger, onOwnerCommand });
   const scheduler = new LiteScheduler({ paths, getConfig, eventBus, outbox, onebot, memoryService, inboxStore, biliTool: biliToolExec, rssStore, askDream, logger });
 
   return {
@@ -187,6 +286,10 @@ export function createStellarLiteApp({ dataDir = '' } = {}) {
     memoryService,
     socialStore,
     inboxStore,
+    spillStore,
+    approvalsStore,
+    executeApprovedAction,
+    answerAskOwner,
     waitQueue,
     stickers,
     slang,

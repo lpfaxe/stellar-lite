@@ -102,14 +102,25 @@ export async function handleChannelsRoutes({ req, res, url, app, auth }) {
   if (url.pathname === '/api/qq/todo-add' && req.method === 'POST') {
     if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
     const body = await readJsonBody(req);
-    const r = await registry.execute('qq', { action: 'todo', actionMode: 'add', text: body.text, dueAt: body.dueAt }, { isOwner: true, trusted: true });
-    return sendJson(res, 200, r);
+    try {
+      const r = await registry.execute('qq', { action: 'todo', actionMode: 'add', text: body.text, dueAt: body.dueAt, target: body.target }, { isOwner: true, trusted: true });
+      return sendJson(res, 200, r);
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, message: err?.message ?? String(err) });
+    }
   }
 
   if (url.pathname === '/api/qq/todo-done' && req.method === 'POST') {
     if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
     const body = await readJsonBody(req);
     const r = await registry.execute('qq', { action: 'todo', actionMode: 'done', id: body.id }, { isOwner: true, trusted: true });
+    return sendJson(res, 200, r);
+  }
+
+  if (url.pathname === '/api/qq/todo-cancel' && req.method === 'POST') {
+    if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
+    const body = await readJsonBody(req);
+    const r = await registry.execute('qq', { action: 'todo', actionMode: 'cancel', id: body.id }, { isOwner: true, trusted: true });
     return sendJson(res, 200, r);
   }
 

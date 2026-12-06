@@ -2796,6 +2796,379 @@ await testCase('37. 工具无上限分层（qq 含 qzone）、常用工具列动
   }
 });
 
+await testCase('38. 老式 Office(.doc/.wps/.ppt/.xls) 解析与 SpillStore 超长结果分段读写及 AgentLoop 自动落盘', async () => {
+  const { isOle2Buffer, extractLegacyOffice } = await import('../tools/media/legacy-office.js');
+  const { detectKind, extractDocument } = await import('../tools/media/doc-extract.js');
+  const { AgentLoop } = await import('../core/brain/agent-loop.js');
+
+  function makeSyntheticOle2({ streamName = 'WordDocument', payload = Buffer.alloc(600), extraStreamName = '' } = {}) {
+    // 512-byte header + sec0(FAT) + sec1(Dir) + sec2..secN(Data)
+    const dataSectors = Math.max(2, Math.ceil(payload.length / 512));
+    const totalSectors = 2 + dataSectors;
+    const buf = Buffer.alloc(512 + totalSectors * 512, 0);
+    Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]).copy(buf, 0);
+    buf.writeUInt16LE(0x003e, 0x18);
+    buf.writeUInt16LE(0x0003, 0x1a);
+    buf.writeUInt16LE(0xfffe, 0x1c);
+    buf.writeUInt16LE(9, 0x1e); // 512B sector
+    buf.writeUInt16LE(6, 0x20); // 64B mini
+    buf.writeUInt32LE(1, 0x2c); // 1 FAT sector
+    buf.writeUInt32LE(1, 0x30); // dir starts at sec 1
+    buf.writeUInt32LE(0x1000, 0x38); // mini cutoff
+    buf.writeUInt32LE(0xfffffffe, 0x3c); // no miniFAT
+    buf.writeUInt32LE(0, 0x40);
+    buf.writeUInt32LE(0xfffffffe, 0x44); // no DIFAT
+    buf.writeUInt32LE(0, 0x48);
+    for (let i = 0; i < 109; i += 1) buf.writeUInt32LE(i === 0 ? 0 : 0xffffffff, 0x4c + i * 4);
+
+    // FAT sector (sec 0 -> offset 512)
+    const fatOff = 512;
+    for (let i = 0; i < 128; i += 1) buf.writeUInt32LE(0xffffffff, fatOff + i * 4);
+    buf.writeUInt32LE(0xfffffffd, fatOff + 0 * 4); // FATSECT
+    buf.writeUInt32LE(0xfffffffe, fatOff + 1 * 4); // Dir EOF
+    for (let s = 2; s < 2 + dataSectors; s += 1) {
+      buf.writeUInt32LE(s + 1 < 2 + dataSectors ? s + 1 : 0xfffffffe, fatOff + s * 4);
+    }
+
+    // Dir sector (sec 1 -> offset 1024)
+    const writeDir = (slot, name, type, startSec, size) => {
+      const off = 1024 + slot * 128;
+      const u16 = Buffer.from(name + '\0', 'utf16le');
+      u16.copy(buf, off);
+      buf.writeUInt16LE(u16.length, off + 0x40);
+      buf.writeUInt8(type, off + 0x42);
+      buf.writeUInt32LE(startSec, off + 0x74);
+      buf.writeUInt32LE(size, off + 0x78);
+    };
+    writeDir(0, 'Root Entry', 5, 0xfffffffe, 0);
+    writeDir(1, streamName, 2, 2, payload.length);
+    if (extraStreamName) writeDir(2, extraStreamName, 2, 0xfffffffe, 512);
+
+    payload.copy(buf, 512 + 2 * 512);
+    return buf;
+  }
+
+  const wordTextBuf = Buffer.alloc(4600, 0);
+  Buffer.from('老式Word文档测试正文2026', 'utf16le').copy(wordTextBuf, 100);
+  const docBuf = makeSyntheticOle2({ streamName: 'WordDocument', payload: wordTextBuf });
+  assert.equal(isOle2Buffer(docBuf), true);
+  assert.equal(detectKind(docBuf, 'report.doc'), 'doc');
+  assert.equal(detectKind(docBuf, 'notes.wps'), 'wps');
+
+  const docRes = await extractDocument({ buffer: docBuf, fileName: 'report.doc' });
+  assert.equal(docRes.ok, true);
+  assert.ok(docRes.text.includes('老式Word文档测试正文2026'));
+
+  // 加密老式 .doc 必须明确报错，绝不静默伪造 ok
+  const encPayload = Buffer.alloc(4600, 0);
+  encPayload.writeUInt16LE(0x0100, 10); // fEncrypted
+  const encDocBuf = makeSyntheticOle2({ streamName: 'WordDocument', payload: encPayload });
+  const encRes = await extractLegacyOffice({ buffer: encDocBuf, fileName: 'locked.doc', kind: 'doc' });
+  assert.equal(encRes.ok, false);
+  assert.equal(encRes.code, 'legacy_encrypted');
+
+  // SpillStore 写入、分页读取、越界路径拦截与 doc_read 自动落盘
+  const sp = app.spillStore.write('ABCDEFGHIJKL_1234567890_XYZ', { tool: 'media', action: 'doc_read' });
+  const r1 = await app.registry.execute('media', { action: 'spill_read', id: sp.id, offset: 0, maxChars: 200 }, { isOwner: true });
+  assert.equal(r1.ok, true);
+  assert.ok(r1.text.includes('ABCDEFGHIJKL_1234567890_XYZ'));
+  await assert.rejects(
+    () => app.registry.execute('media', { action: 'spill_read', id: '../config.json' }, { isOwner: true }),
+    /非法/,
+  );
+  await assert.rejects(
+    () => app.registry.execute('media', { action: 'spill_read', path: app.paths.configFile }, { isOwner: true }),
+    /不允许|超出/,
+  );
+
+  // 大结果通过 AgentLoop 自动落盘为 spillId
+  const bigStr = 'Z'.repeat(19500);
+  const miniLoop = new AgentLoop({
+    paths: app.paths,
+    getConfig: app.getConfig,
+    memoryService: app.memoryService,
+    socialStore: app.socialStore,
+    inboxStore: app.inboxStore,
+    spillStore: app.spillStore,
+    sessionStore: app.sessionStore,
+    usageLedger: app.usageLedger,
+    registry: {
+      openAiTools: () => [],
+      overviewText: () => '',
+      firstUseNotice: () => '',
+      execute: async () => ({ text: bigStr }),
+    },
+    llmClient: (() => {
+      let step = 0;
+      return {
+        async chat() {
+          step += 1;
+          if (step === 1) {
+            return { message: { role: 'assistant', content: '', tool_calls: [{ id: 'tc_big', function: { name: 'media', arguments: '{"action":"files_list"}' } }] }, model: 'mock', usage: {} };
+          }
+          return { message: { role: 'assistant', content: 'done' }, model: 'mock', usage: {} };
+        },
+      };
+    })(),
+    logger: app.logger,
+  });
+  const loopOut = await miniLoop.run({ sessionKey: 'test:spill-loop', category: 'other', eventSummary: 'trigger big tool' });
+  assert.equal(loopOut.ok, true);
+  const loadedSess = app.sessionStore.load('test:spill-loop');
+  const toolMsg = loadedSess.messages.find((m) => m.role === 'tool');
+  assert.ok(toolMsg && toolMsg.content.includes('spill_read') && toolMsg.content.includes('sp_'));
+});
+
+await testCase('39. PDF 深度工具（pdf_outline / OCR 缓存与标记清理 / pdf_figure 错误透传）与 ocr.apiKey 脱敏', async () => {
+  const { stripOcrMarkup, extractOcrBlocks, ocrWithDeepSeek, pdfOutline, pdfReadDeep, pdfExtractFigure } = await import('../tools/media/pdf-deep.js');
+  const { redactConfig } = await import('../core/config.js');
+
+  const sampleOcr = '<｜ref｜>title<｜/ref｜><｜box｜>[[50,60,500,120]]<｜/box｜>第一章 无机化学\n<|ref|>text<|/ref|><|box|>[[50,140,800,300]]<|/box|>正文第一段内容';
+  const clean = stripOcrMarkup(sampleOcr);
+  assert.ok(clean.includes('第一章 无机化学') && !clean.includes('<｜ref｜>') && !clean.includes('[[50'));
+  const blocks = extractOcrBlocks(sampleOcr);
+  assert.equal(blocks.length, 2);
+  assert.equal(blocks[0].type, 'title');
+
+  // 构造极简 2 页空白扫描件 PDF
+  function buildScanPdf() {
+    const objs = [
+      '<< /Type /Pages /Kids [2 0 R 3 0 R] /Count 2 >>',
+      '<< /Type /Page /Parent 1 0 R /MediaBox [0 0 612 792] >>',
+      '<< /Type /Page /Parent 1 0 R /MediaBox [0 0 612 792] >>',
+      '<< /Type /Catalog /Pages 1 0 R >>',
+    ];
+    let out = '%PDF-1.4\n';
+    const offsets = [0];
+    for (let i = 0; i < objs.length; i += 1) {
+      offsets.push(Buffer.byteLength(out, 'latin1'));
+      out += `${i + 1} 0 obj\n${objs[i]}\nendobj\n`;
+    }
+    const xrefStart = Buffer.byteLength(out, 'latin1');
+    out += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n`;
+    for (let i = 1; i <= objs.length; i += 1) out += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
+    out += `trailer\n<< /Size ${objs.length + 1} /Root 4 0 R >>\nstartxref\n${xrefStart}\n%%EOF\n`;
+    return Buffer.from(out, 'latin1');
+  }
+
+  const scanFile = path.join(app.paths.filesDir, 'scan-test.pdf');
+  fs.writeFileSync(scanFile, buildScanPdf());
+  let ocrCalls = 0;
+  const mockFetcher = async () => {
+    ocrCalls += 1;
+    return {
+      ok: true,
+      status: 200,
+      async text() {
+        return JSON.stringify({
+          page_count: 2,
+          pages: [
+            { index: 0, text: '<|ref|>title<|/ref|><|box|>[[10,10,90,90]]<|/box|>第1章 总论\n扫描件识别内容测试第一页' },
+            { index: 1, text: '第二页扫描件正文 图 1-2 实验装置示意图' },
+          ],
+        });
+      },
+    };
+  };
+
+  const mockCfg = { ocr: { provider: 'deepseek', apiKey: 'sk-test-ocr-key-123456', purpose: 'rich_layout_recognition' } };
+  const ocr1 = await ocrWithDeepSeek(scanFile, { paths: app.paths, cfg: mockCfg, fetcher: mockFetcher });
+  assert.equal(ocr1.ok, true);
+  assert.equal(ocr1.cached, false);
+  assert.equal(ocrCalls, 1);
+
+  const ocr2 = await ocrWithDeepSeek(scanFile, { paths: app.paths, cfg: mockCfg, fetcher: mockFetcher });
+  assert.equal(ocr2.ok, true);
+  assert.equal(ocr2.cached, true);
+  assert.equal(ocrCalls, 1, '相同 PDF 应直接复用磁盘 OCR 缓存');
+
+  const ol = await pdfOutline(scanFile, { paths: app.paths, cfg: mockCfg, fetcher: mockFetcher });
+  assert.equal(ol.ok, true);
+  assert.equal(ol.totalPages, 2);
+  assert.ok(ol.chapters.some((c) => c.title.includes('第1章')));
+
+  const deepRead = await pdfReadDeep(scanFile, { paths: app.paths, cfg: mockCfg, chapter: '1', ocr: 'deepseek', fetcher: mockFetcher });
+  assert.equal(deepRead.ok, true);
+  assert.equal(deepRead.ocrUsed, true);
+  assert.ok(deepRead.text.includes('扫描件识别内容测试第一页'));
+
+  // OCR 401 错误必须透明暴露
+  const failScanFile = path.join(app.paths.filesDir, 'scan-401.pdf');
+  fs.writeFileSync(failScanFile, buildScanPdf());
+  const errRes = await ocrWithDeepSeek(failScanFile, {
+    cfg: mockCfg,
+    fetcher: async () => ({ ok: false, status: 401, async text() { return JSON.stringify({ error: { message: 'bad key' } }); } }),
+  });
+  assert.equal(errRes.ok, false);
+  assert.equal(errRes.code, 'ocr_auth');
+
+  // pdfExtractFigure 在缺少页面定位或缺少 pdftoppm 时必须给出清晰 code/error
+  const figMissing = await pdfExtractFigure(scanFile, { paths: app.paths, cfg: mockCfg, figure: '99-99', ocr: 'off' });
+  assert.equal(figMissing.ok, false);
+  assert.equal(figMissing.code, 'figure_not_found');
+
+  // redactConfig 必须脱敏 ocr.apiKey
+  const red = redactConfig({ ...app.getConfig(), ocr: { provider: 'auto', apiKey: 'sk-realocrsecret99999' } });
+  assert.equal(red.ocr.apiKeySet, true);
+  assert.equal(red.ocr.apiKey.includes('realocrsecret'), false);
+});
+
+await testCase('40. 待办自然时间解析 + 调度路由入收件箱 + QQ空间转发卡片 qzone_card 与 4 图视觉', async () => {
+  const { parseTodoDueAt } = await import('../tools/qq/todo-time.js');
+  const { parseQzoneCardRef, createQzoneTool } = await import('../tools/qzone/index.js');
+
+  const baseNow = new Date(2026, 11, 7, 10, 0, 0, 0).getTime();
+  const r30m = parseTodoDueAt('30分钟后', baseNow);
+  assert.equal(r30m.ok, true);
+  assert.equal(r30m.ms, baseNow + 30 * 60_000);
+
+  const rTom = parseTodoDueAt('明天 09:30', baseNow);
+  assert.equal(rTom.ok, true);
+  assert.equal(new Date(rTom.ms).getDate(), 8);
+  assert.equal(new Date(rTom.ms).getHours(), 9);
+  assert.equal(new Date(rTom.ms).getMinutes(), 30);
+
+  const rBad = parseTodoDueAt('改天再说吧', baseNow);
+  assert.equal(rBad.ok, false);
+
+  // 通过 qq tool 添加过去时间的待办，验证 scheduler 推送收件箱并支持 cancel
+  const added = await app.registry.execute('qq', {
+    action: 'todo',
+    actionMode: 'add',
+    text: '测试自然时间到期提醒',
+    dueAt: '2020-01-01 08:00',
+  }, { isOwner: true, trusted: true });
+  assert.equal(added.ok, true);
+  await app.scheduler.tick();
+  const todoInb = app.inboxStore.list({ limit: 30 }).find((x) => x.kind === 'todo_due' && x.summary.includes('测试自然时间到期提醒'));
+  assert.ok(todoInb, '待办到期应同步写入收件箱高优条目');
+
+  const cancelled = await app.registry.execute('qq', {
+    action: 'todo',
+    actionMode: 'cancel',
+    id: added.added.id,
+  }, { isOwner: true, trusted: true });
+  assert.equal(cancelled.item.status, 'cancelled');
+
+  // qzone_card 解析 mqqapi / mobile URL 与 4 图附带
+  const tidHex = 'abcdef0123456789abcdef01';
+  const ref1 = parseQzoneCardRef({ url: `mqqapi://qzoneschema/?schema=${encodeURIComponent(`https://mobile.qzone.qq.com/infocenter?tid=${tidHex}&uin=1000000001`)}` });
+  assert.equal(ref1.tid, tidHex);
+  assert.equal(ref1.uin, '1000000001');
+
+  const qzTool = createQzoneTool({
+    paths: app.paths,
+    getConfig: () => ({ ...app.getConfig(), snowluma: { enabled: true }, qzone: { enabled: true } }),
+    onebot: {
+      async call(act) {
+        if (act === 'get_qzone_feed_detail') {
+          return {
+            feed: {
+              cell_user_info: { user: { nick: '小鲸鱼', uin: '1000000001' } },
+              cell_summary: { summary: [{ content: '转发的空间卡片正文测试' }] },
+              cell_media: { media_items: [] },
+              cell_comment: { comments: [] },
+            },
+          };
+        }
+        return {};
+      },
+    },
+    memoryService: app.memoryService,
+  });
+  const cardOut = await qzTool({ action: 'card', url: `https://user.qzone.qq.com/1000000001/mood/${tidHex}` }, { isOwner: true });
+  assert.equal(cardOut.tid, tidHex);
+  assert.equal(cardOut.content, '转发的空间卡片正文测试');
+});
+
+await testCase('41. 联系表批搜挑图(webimg_preload/pick) + 非主人审批防篡改/防重放 + ask_owner 双向回流与控制台接口', async () => {
+  const { buildContactSheetSvg, preloadWebImages, pickWebImages } = await import('../tools/media/webimg-sheet.js');
+  const { ApprovalStore } = await import('../core/security/approvals.js');
+
+  const sheetSvg = buildContactSheetSvg([
+    { idx: 1, dataUri: `data:image/png;base64,${samplePng.toString('base64')}` },
+    { idx: 2, dataUri: `data:image/png;base64,${samplePng.toString('base64')}` },
+  ], { title: '测试联系表' });
+  assert.ok(sheetSvg.svg.includes('#1') && sheetSvg.svg.includes('#2'));
+
+  const webimgDir = path.join(app.paths.mediaDir, 'webimg');
+  const preRes = await preloadWebImages({
+    query: '海豚',
+    urls: ['https://example.com/1.png', 'https://example.com/2.png'],
+    webimgDir,
+    fetcher: async () => ({ buffer: samplePng }),
+  });
+  assert.equal(preRes.ok, true);
+  assert.equal(preRes.count, 2);
+  assert.equal(fs.existsSync(preRes.sheetFile), true);
+  assert.equal(preRes.__visionImages.length, 1);
+
+  const pickRes = pickWebImages({ batchId: preRes.batchId, indices: [2], webimgDir });
+  assert.equal(pickRes.ok, true);
+  assert.equal(pickRes.picked.length, 1);
+  assert.equal(fs.existsSync(pickRes.picked[0].file), true);
+
+  // ApprovalStore SHA-256 防篡改与重放拦截
+  const aprStore = new ApprovalStore({ stateDir: app.paths.stateDir, getConfig: app.getConfig, logger: app.logger });
+  const tamperedRec = aprStore.submit({
+    tool: 'qzone',
+    action: 'post',
+    args: { action: 'post', text: '原始审批正文', go: true },
+    fromKey: 'group:888',
+    summary: '空间说说审批测试',
+  });
+  assert.equal(aprStore.decide(tamperedRec.id, { decision: 'approve' }).ok, true);
+  const rawApr = JSON.parse(fs.readFileSync(aprStore.file, 'utf8'));
+  rawApr.approvals.find((a) => a.id === tamperedRec.id).args.text = '被恶意篡改的文案';
+  fs.writeFileSync(aprStore.file, JSON.stringify(rawApr, null, 2));
+  const tamperCheck = aprStore.verifyForExecution(tamperedRec.id);
+  assert.equal(tamperCheck.ok, false);
+  assert.equal(tamperCheck.code, 'approval_tampered');
+
+  // 非主人调 qzone(go=true) 生成审批单 → 控制台 /api/approvals/decide 同意并执行一次 → 防重复审批
+  const reqSub = await app.registry.execute('qzone', { action: 'post', text: '群友请帮忙发的说说', go: true }, { isOwner: false, conversationKey: 'group:888', peerId: '77777' });
+  assert.equal(reqSub.ok, true);
+  assert.equal(reqSub.pendingApproval, true);
+
+  const loginRes = await fetch(`${srv.url}/api/login`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ code: srv.auth.passphrase }),
+  });
+  const okCookie = (loginRes.headers.get('set-cookie') || '').split(';')[0];
+
+  const listApr = await (await fetch(`${srv.url}/api/approvals?status=pending`, { headers: { cookie: okCookie } })).json();
+  assert.ok(listApr.items.some((a) => a.id === reqSub.approvalId));
+
+  const decRes = await (await fetch(`${srv.url}/api/approvals/decide`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', cookie: okCookie },
+    body: JSON.stringify({ id: reqSub.approvalId, decision: 'approve' }),
+  })).json();
+  assert.equal(decRes.ok, true);
+  assert.equal(decRes.executed, true);
+
+  const replayRes = await (await fetch(`${srv.url}/api/approvals/decide`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', cookie: okCookie },
+    body: JSON.stringify({ id: reqSub.approvalId, decision: 'approve' }),
+  })).json();
+  assert.equal(replayRes.ok, false);
+
+  // ask_owner 提问入箱 + 控制台回复回流原会话
+  const askOut = await app.registry.execute('qq', { action: 'ask_owner', question: '群友问周末聚餐定几点？' }, { isOwner: false, conversationKey: 'group:888', peerId: '77777' });
+  assert.equal(askOut.ok, true);
+  const askList = await (await fetch(`${srv.url}/api/ask-owner?status=pending`, { headers: { cookie: okCookie } })).json();
+  assert.ok(askList.items.some((q) => q.id === askOut.questionId));
+  const askReply = await (await fetch(`${srv.url}/api/ask-owner/reply`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', cookie: okCookie },
+    body: JSON.stringify({ id: askOut.questionId, answer: '定在周六晚上七点' }),
+  })).json();
+  assert.equal(askReply.ok, true);
+  assert.equal(askReply.queuedBack, true);
+});
+
 await srv.close();
 mockLlmServer.close();
 app.stop();

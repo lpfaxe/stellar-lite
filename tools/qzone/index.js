@@ -21,7 +21,34 @@ function detectMime(buf) {
   return 'image/jpeg';
 }
 
-export function createQzoneTool({ paths, getConfig, onebot, memoryService }) {
+export function parseQzoneCardRef({ url = '', tid = '', uin = '' } = {}) {
+  let resolvedTid = /^[0-9a-fA-F]{24}$/.test(String(tid || '').trim()) ? String(tid).trim() : '';
+  let resolvedUin = /^\d{5,15}$/.test(String(uin || '').trim()) ? String(uin).trim() : '';
+  let raw = String(url || tid || '').trim();
+  if (!raw) return { tid: resolvedTid, uin: resolvedUin };
+
+  for (let i = 0; i < 3; i += 1) {
+    try {
+      const dec = decodeURIComponent(raw);
+      if (dec === raw) break;
+      raw = dec;
+    } catch {
+      break;
+    }
+  }
+
+  if (!resolvedTid) {
+    const tidM = /(?:tid=|feed_?id=|mood\/|说说\s*)([0-9a-fA-F]{24})/i.exec(raw) || /\b([0-9a-fA-F]{24})\b/.exec(raw);
+    if (tidM) resolvedTid = tidM[1];
+  }
+  if (!resolvedUin) {
+    const uinM = /(?:uin=|hostuin=|user\.qzone\.qq\.com\/|作者\s*QQ\s*)(\d{5,15})/i.exec(raw);
+    if (uinM) resolvedUin = uinM[1];
+  }
+  return { tid: resolvedTid, uin: resolvedUin };
+}
+
+export function createQzoneTool({ paths, getConfig, onebot, memoryService, approvalsStore = null, inboxStore = null, notifyOwner = null }) {
   const postsFile = path.join(paths.stateDir, 'qzone-posts.json');
 
   function readPosts() {
@@ -33,9 +60,9 @@ export function createQzoneTool({ paths, getConfig, onebot, memoryService }) {
     return cfg.ownerQQ ? [String(cfg.ownerQQ)] : [];
   }
 
-  async function fetchVisionImages(urls = [], labelPrefix = '空间图') {
+  async function fetchVisionImages(urls = [], labelPrefix = '空间图', maxImages = 4) {
     const out = [];
-    for (const u of (Array.isArray(urls) ? urls : []).slice(0, 3)) {
+    for (const u of (Array.isArray(urls) ? urls : []).slice(0, maxImages)) {
       const s = typeof u === 'string' ? u : (u?.url?.url || u?.url || u?.default_url?.url || '');
       if (!/^https?:\/\//i.test(s)) continue;
       try {
@@ -51,6 +78,47 @@ export function createQzoneTool({ paths, getConfig, onebot, memoryService }) {
     if (cfg.qzone?.enabled === false) throw new Error('QQ 空间通道已被控制台关闭');
     const act = String(args.action || '').trim().toLowerCase();
     if (['post', 'delete', 'react'].includes(act) && ctx && ctx.isOwner === false) {
+      if (approvalsStore && approvalsStore.isEnabled()) {
+        if (args.go !== true) {
+          return {
+            ok: true,
+            dryRun: true,
+            needsApproval: true,
+            note: '非主人会话演练通过；若确定需要执行，请传 go: true 将请求提交给主人审批。',
+          };
+        }
+        const rec = approvalsStore.submit({
+          tool: 'qzone',
+          action: act,
+          args,
+          fromKey: ctx.conversationKey || ctx.sessionKey || '',
+          fromPeer: ctx.peerId || '',
+          summary: `QQ 空间 ${act}${args.text ? `：${String(args.text).slice(0, 60)}` : ''}`,
+        });
+        inboxStore?.ingest?.({
+          source: 'qzone',
+          channelKey: 'qzone:approval',
+          kind: 'approval',
+          dedupKey: `approval:${rec.id}`,
+          senderId: String(ctx.peerId || ''),
+          senderName: String(ctx.conversationKey || '非主人会话'),
+          summary: `[待审批 #${rec.id}] ${rec.summary}`,
+          detail: JSON.stringify(rec.args).slice(0, 500),
+          ref: { approvalId: rec.id, tool: 'qzone', action: act },
+          audience: 'owner',
+          priority: 'urgent',
+          status: 'pending',
+        });
+        if (typeof notifyOwner === 'function') {
+          try { await notifyOwner(`[待审批 ${rec.id}] 来自 ${rec.fromKey || '会话'}：${rec.summary}\n回复「同意 ${rec.id}」或「拒绝 ${rec.id}」，也可在控制台审批。`); } catch {}
+        }
+        return {
+          ok: true,
+          pendingApproval: true,
+          approvalId: rec.id,
+          message: `已提交主人审批（${rec.id}），主人同意后将自动执行。`,
+        };
+      }
       throw new Error('仅在主人明确指令时允许执行 QQ 空间写操作');
     }
 
@@ -145,11 +213,14 @@ export function createQzoneTool({ paths, getConfig, onebot, memoryService }) {
     }
 
     if (act === 'detail' || act === 'card') {
-      const tid = String(args.tid || args.id || '').trim();
-      if (!tid) throw new Error(`${act} 需要提供 tid`);
+      const parsedRef = parseQzoneCardRef({ url: args.url, tid: args.tid || args.id, uin: args.uin });
+      const tid = parsedRef.tid;
+      const targetUin = parsedRef.uin || String(args.uin || '').trim();
+      const wantImages = act === 'card' ? args.withImages !== false : args.withImages === true;
+      if (!tid) throw new Error(`${act} 需要提供有效说说 tid 或包含说说 id 的空间卡片 url`);
       if (!cfg.snowluma?.enabled) {
         const found = (readPosts().items || []).find((x) => x.id === tid || x.tid === tid);
-        return found ? { source: 'local', item: found } : { source: 'local', item: null };
+        return found ? { source: 'local', tid, item: found } : { source: 'local', tid, item: null };
       }
       let feedDetail = null;
       try {
@@ -158,12 +229,12 @@ export function createQzoneTool({ paths, getConfig, onebot, memoryService }) {
       } catch {}
       if (feedDetail) {
         const urls = (feedDetail?.cell_media?.media_items || []).map((m) => m?.image?.default_url?.url || m?.image?.photo_url?.[0]?.url).filter(Boolean);
-        const visionImages = args.withImages === true ? await fetchVisionImages(urls, `空间动态(${tid.slice(0, 8)})`) : [];
+        const visionImages = wantImages ? await fetchVisionImages(urls, `空间动态(${tid.slice(0, 8)})`, 4) : [];
         return {
           source: 'snowluma',
           tid,
           nick: feedDetail?.cell_user_info?.user?.nick || '',
-          uin: feedDetail?.cell_user_info?.user?.uin || '',
+          uin: feedDetail?.cell_user_info?.user?.uin || targetUin || '',
           content: (feedDetail?.cell_summary?.summary || []).map((s) => s?.content || '').join(' '),
           comments: (feedDetail?.cell_comment?.comments || []).slice(0, 15).map((c) => ({
             id: c.id,
@@ -176,12 +247,13 @@ export function createQzoneTool({ paths, getConfig, onebot, memoryService }) {
         };
       }
       const msgBody = { tid, pos: 0, num: Number(args.num) || 20 };
-      if (args.uin) msgBody.target_uin = Number(args.uin);
+      if (targetUin) msgBody.target_uin = Number(targetUin);
       const data = await onebot.call('get_qzone_msg_detail', msgBody);
-      const visionImages = args.withImages === true ? await fetchVisionImages(data?.images || [], `空间说说(${tid.slice(0, 8)})`) : [];
+      const visionImages = wantImages ? await fetchVisionImages(data?.images || [], `空间说说(${tid.slice(0, 8)})`, 4) : [];
       return {
         source: 'snowluma',
         tid,
+        uin: targetUin || undefined,
         content: cleanQzoneText(data?.content || ''),
         commentCount: data?.comment_num ?? 0,
         comments: (data?.comments || []).slice(0, 15).map((c) => ({

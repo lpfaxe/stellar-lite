@@ -4,6 +4,7 @@ import { pathToFileURL } from 'node:url';
 import { assertOutboundSafe, checkPermission, assertPathInside } from '../../core/security/guards.js';
 import { validateFetchUrl, safeFetchBuffer, looksLikeImageBuffer } from '../../core/security/safe-fetch.js';
 import { extractDocument } from '../media/doc-extract.js';
+import { parseTodoDueAt } from './todo-time.js';
 import {
   DEFAULT_VOICE_MAX_BYTES,
   audioExtOf,
@@ -34,7 +35,7 @@ function readJsonList(file, fallback = []) {
   }
 }
 
-export function createQqTool({ paths, getConfig, socialStore, waitQueue, stickers, slang, memoryService, onebot, outboxPush }) {
+export function createQqTool({ paths, getConfig, socialStore, waitQueue, stickers, slang, memoryService, onebot, outboxPush, spillStore = null, inboxStore = null, eventBus = null, getEventBus = null }) {
   const contactsFile = path.join(paths.stateDir, 'contacts.json');
   const todosFile = path.join(paths.stateDir, 'todos.json');
   const askOwnerFile = path.join(paths.stateDir, 'owner-questions.json');
@@ -99,13 +100,28 @@ export function createQqTool({ paths, getConfig, socialStore, waitQueue, sticker
       const data = readJsonList(todosFile, { items: [] });
       const items = Array.isArray(data.items) ? data.items : (Array.isArray(data) ? data : []);
       const mode = String(args.actionMode || 'list').toLowerCase();
-      if (mode === 'list') return { items: items.slice(0, 30) };
+      if (mode === 'list') {
+        const wantStatus = String(args.status || '').trim().toLowerCase();
+        const filtered = wantStatus ? items.filter((x) => String(x.status || '').toLowerCase() === wantStatus) : items;
+        return { items: filtered.slice(0, 30) };
+      }
       if (mode === 'add') {
         checkPermission(ctx, 'trusted');
+        const parsedDue = parseTodoDueAt(args.dueAt);
+        if (!parsedDue.ok) {
+          throw new Error(`${parsedDue.error}${parsedDue.hint ? `（${parsedDue.hint}）` : ''}`);
+        }
+        let targetKey = String(args.target || '').trim();
+        if (/^\d{5,15}$/.test(targetKey)) targetKey = `private:${targetKey}`;
+        if (targetKey && !/^(private|group):\d{5,15}$/.test(targetKey)) {
+          throw new Error('待办提醒 target 必须为 private:<QQ> 或 group:<群号>');
+        }
         const next = {
           id: 'td-' + Date.now().toString(36),
           text: String(args.text || '').slice(0, 200),
-          dueAt: args.dueAt || '',
+          dueAt: parsedDue.iso || '',
+          dueLabel: parsedDue.label || '',
+          target: targetKey || '',
           by: ctx.peerId || key,
           status: 'pending',
           createdAt: Date.now(),
@@ -115,24 +131,60 @@ export function createQqTool({ paths, getConfig, socialStore, waitQueue, sticker
         atomicWriteJson(todosFile, { items });
         return { ok: true, added: next };
       }
-      if (mode === 'done') {
+      if (mode === 'done' || mode === 'cancel') {
         checkPermission(ctx, 'trusted');
         const idx = items.findIndex((x) => x.id === args.id);
         if (idx < 0) throw new Error('未找到该待办 id');
-        items[idx].status = 'done';
-        items[idx].doneAt = Date.now();
+        items[idx].status = mode === 'cancel' ? 'cancelled' : 'done';
+        items[idx][mode === 'cancel' ? 'cancelledAt' : 'doneAt'] = Date.now();
         atomicWriteJson(todosFile, { items });
         return { ok: true, item: items[idx] };
       }
-      throw new Error('未知 todo actionMode');
+      throw new Error('未知 todo actionMode（支持 list / add / done / cancel）');
     }
 
     if (act === 'ask_owner') {
       if (cfg.capabilities?.askOwner === false) throw new Error('「替人问主人」能力已被控制台关闭');
-      const question = String(args.question || args.text || '').trim();
-      if (!question) throw new Error('提问内容不能为空');
+      const mode = String(args.actionMode || 'ask').toLowerCase();
       const data = readJsonList(askOwnerFile, { items: [] });
       const items = Array.isArray(data.items) ? data.items : [];
+      if (mode === 'list') {
+        checkPermission(ctx, 'owner');
+        const wantStatus = String(args.status || '').trim().toLowerCase();
+        return {
+          items: items.filter((x) => !wantStatus || String(x.status || '') === wantStatus).slice(0, 30),
+        };
+      }
+      if (mode === 'answer') {
+        checkPermission(ctx, 'owner');
+        const qid = String(args.questionId || args.id || '').trim();
+        const ans = String(args.answer || args.text || '').trim();
+        if (!qid || !ans) throw new Error('回复请示需要提供 questionId 与 answer');
+        const idx = items.findIndex((x) => x.id === qid);
+        if (idx < 0) throw new Error(`未找到请示编号 ${qid}`);
+        items[idx].status = 'answered';
+        items[idx].answer = ans.slice(0, 500);
+        items[idx].answeredAt = Date.now();
+        atomicWriteJson(askOwnerFile, { items: items.slice(0, 50) });
+        const bus = (typeof getEventBus === 'function' ? getEventBus() : null) || eventBus;
+        if (bus && items[idx].fromKey) {
+          bus.enqueue({
+            sessionKey: items[idx].fromKey === `private:${cfg.ownerQQ}` ? 'owner:private' : `qq:${items[idx].fromKey}`,
+            conversationKey: items[idx].fromKey,
+            category: 'qq',
+            audience: items[idx].fromKey.startsWith('group:') ? 'group' : 'private',
+            isOwner: items[idx].fromKey === `private:${cfg.ownerQQ}`,
+            trusted: true,
+            eventType: 'qq:ask_owner_answered',
+            eventSummary: `主人回复了请示 #${qid}（原问题：${items[idx].question}）→ 主人答复：${items[idx].answer}。请用自然语气在当前会话转达答复。`,
+            queryText: items[idx].answer,
+          });
+        }
+        return { ok: true, item: items[idx], queuedBack: Boolean(bus && items[idx].fromKey) };
+      }
+
+      const question = String(args.question || args.text || '').trim();
+      if (!question) throw new Error('提问内容不能为空');
       const rec = {
         id: 'q-' + Math.random().toString(36).slice(2, 7),
         fromKey: key,
@@ -143,8 +195,22 @@ export function createQqTool({ paths, getConfig, socialStore, waitQueue, sticker
       };
       items.unshift(rec);
       atomicWriteJson(askOwnerFile, { items: items.slice(0, 50) });
+      inboxStore?.ingest?.({
+        source: 'qq',
+        channelKey: key || 'qq:ask_owner',
+        kind: 'ask_owner',
+        dedupKey: `ask_owner:${rec.id}`,
+        senderId: String(ctx.peerId || ''),
+        senderName: String(key || '非主人会话'),
+        summary: `[替人问主人 #${rec.id}] ${rec.question}`,
+        detail: `来自 ${key}，请回复「回复 ${rec.id} <你的答复>」或在控制台回复。`,
+        ref: { questionId: rec.id, fromKey: key },
+        audience: 'owner',
+        priority: 'urgent',
+        status: 'pending',
+      });
       if (cfg.ownerQQ && cfg.snowluma?.enabled) {
-        await dispatchTextOrSegments(`private:${cfg.ownerQQ}`, `[替人问主人 #${rec.id}]（来自 ${key}）：${rec.question}`);
+        await dispatchTextOrSegments(`private:${cfg.ownerQQ}`, `[替人问主人 #${rec.id}]（来自 ${key}）：${rec.question}\n可直接私聊回复：「回复 ${rec.id} 你的答复」`);
       }
       return { ok: true, questionId: rec.id, notifiedOwner: Boolean(cfg.ownerQQ) };
     }
@@ -542,6 +608,14 @@ export function createQqTool({ paths, getConfig, socialStore, waitQueue, sticker
         }
         throw new Error(parsed.error || `无法解析文件 ${f.name}`);
       }
+      let spillMeta = {};
+      if (parsed.clipped && spillStore && parsed.fullText) {
+        const sp = spillStore.write(parsed.fullText, { tool: 'qq', action: 'read_file', file: f.name });
+        spillMeta = {
+          spillId: sp.id,
+          spillHint: `全文共 ${sp.totalChars} 字已落盘，可调 media(action="spill_read", id="${sp.id}", offset=${parsed.text.length}, maxChars=8000) 分段续读。`,
+        };
+      }
       return {
         ok: true,
         messageId: mid,
@@ -550,6 +624,7 @@ export function createQqTool({ paths, getConfig, socialStore, waitQueue, sticker
         kindLabel: parsed.kindLabel,
         chars: parsed.chars,
         clipped: parsed.clipped,
+        ...spillMeta,
         meta: parsed.meta,
         ...(parsed.suspectScan ? { suspectScan: true, warning: parsed.warning, hint: parsed.hint } : {}),
         text: parsed.text,

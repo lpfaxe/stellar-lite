@@ -1,7 +1,7 @@
 import { api } from '../api.js';
-import { esc, fmtTime, toast } from '../ui.js';
+import { confirmDialog, esc, fmtTime, toast } from '../ui.js';
 
-const SRC_LABEL = { qq: 'QQ', bili: 'B站', qzone: 'QQ空间', town: '鱼缸小镇' };
+const SRC_LABEL = { qq: 'QQ', bili: 'B站', qzone: 'QQ空间', town: '鱼缸小镇', system: '系统' };
 const ST_LABEL = {
   pending: '待处理',
   processing: '处理中',
@@ -30,7 +30,13 @@ export async function renderInbox(host, { refreshStatusBar }) {
   if (state.source) qs.set('source', state.source);
   if (state.status) qs.set('status', state.status);
 
-  const data = await api.get(`/api/inbox?${qs.toString()}`);
+  const [data, aprRes, askRes] = await Promise.all([
+    api.get(`/api/inbox?${qs.toString()}`),
+    api.get('/api/approvals?status=pending').catch(() => ({ items: [] })),
+    api.get('/api/ask-owner?status=pending').catch(() => ({ items: [] })),
+  ]);
+  const pendingApprovals = aprRes.items || [];
+  const pendingQuestions = askRes.items || [];
   state.day = data.day || '';
   const st = data.stats || {};
   const cfg = data.config || {};
@@ -44,6 +50,47 @@ export async function renderInbox(host, { refreshStatusBar }) {
       <div class="stat-tile"><small>需人工复核</small><b>${esc(st.needsReview || 0)}</b><span class="muted">重启保护 / 失败 ${esc(st.failed || 0)}</span></div>
       <div class="stat-tile"><small>待转告主人</small><b>${esc(notifyPending)}</b><span class="muted">${st.archived ? '当日已归档记忆池' : '当日尚未归档'}</span></div>
     </section>
+
+    ${(pendingApprovals.length || pendingQuestions.length) ? `
+      <section class="card" style="border-color:color-mix(in srgb,var(--accent) 45%,var(--line))">
+        <div class="card-head">
+          <h3>待审批与请示（${esc(pendingApprovals.length + pendingQuestions.length)} 项）</h3>
+          <span class="tag dynamic">需主人确认</span>
+        </div>
+        <div class="list">
+          ${pendingApprovals.map((a) => `
+            <div class="list-item" style="align-items:flex-start;gap:12px">
+              <div style="flex:1;min-width:0">
+                <div class="row" style="gap:6px;flex-wrap:wrap;margin-bottom:4px">
+                  <span class="tag dynamic">审批单</span>
+                  <b>${esc(a.label || a.action)}</b>
+                  <small class="muted">${esc(a.id)} · 来源 ${esc(a.fromKey || '会话')} · ${fmtTime(a.createdAt)}</small>
+                </div>
+                <div style="word-break:break-word">${esc(a.summary || '')}</div>
+              </div>
+              <div class="row" style="gap:6px;flex-shrink:0">
+                <button class="btn sm js-apr-decide" data-id="${esc(a.id)}" data-decision="approve">同意执行</button>
+                <button class="btn ghost sm js-apr-decide" data-id="${esc(a.id)}" data-decision="reject">拒绝</button>
+              </div>
+            </div>`).join('')}
+          ${pendingQuestions.map((q) => `
+            <div class="list-item" style="align-items:flex-start;gap:12px;flex-direction:column">
+              <div style="width:100%">
+                <div class="row" style="gap:6px;flex-wrap:wrap;margin-bottom:4px">
+                  <span class="tag static">替人请示</span>
+                  <b>${esc(q.id)}</b>
+                  <small class="muted">来自 ${esc(q.fromKey || '会话')} · ${fmtTime(q.createdAt)}</small>
+                </div>
+                <div style="word-break:break-word">${esc(q.question || '')}</div>
+              </div>
+              <div class="row" style="width:100%;gap:8px">
+                <input class="js-ask-input" data-id="${esc(q.id)}" placeholder="输入答复，将通知 Cetus 转达原会话">
+                <button class="btn sm js-ask-reply" data-id="${esc(q.id)}" style="flex-shrink:0">答复</button>
+              </div>
+            </div>`).join('')}
+        </div>
+      </section>
+    ` : ''}
 
     <section class="card">
       <div class="card-head">
@@ -201,6 +248,37 @@ export async function renderInbox(host, { refreshStatusBar }) {
       try {
         await api.post('/api/inbox/update', { id: btn.dataset.id, day: state.day, notifyOwner: 'notified' });
         toast('已标记转告已读');
+        await reload();
+      } catch (err) { toast(err.message, true); }
+    });
+  });
+
+  host.querySelectorAll('.js-apr-decide').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const approve = btn.dataset.decision === 'approve';
+      const ok = await confirmDialog({
+        title: approve ? '确认同意并执行该操作？' : '确认拒绝该审批请求？',
+        message: `审批单 ${btn.dataset.id}`,
+        confirmText: approve ? '同意并执行' : '拒绝',
+        danger: approve,
+      });
+      if (!ok) return;
+      try {
+        const r = await api.post('/api/approvals/decide', { id: btn.dataset.id, decision: btn.dataset.decision });
+        toast(approve ? (r.executed ? '已批准并执行' : '已审批') : '已拒绝请求');
+        await reload();
+      } catch (err) { toast(err.message, true); }
+    });
+  });
+
+  host.querySelectorAll('.js-ask-reply').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const inp = host.querySelector(`.js-ask-input[data-id="${CSS.escape(btn.dataset.id)}"]`);
+      const answer = inp?.value.trim() || '';
+      if (!answer) { toast('请输入答复内容', true); return; }
+      try {
+        await api.post('/api/ask-owner/reply', { id: btn.dataset.id, answer });
+        toast('已记录答复并通知转达');
         await reload();
       } catch (err) { toast(err.message, true); }
     });

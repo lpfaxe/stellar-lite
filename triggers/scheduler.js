@@ -511,6 +511,8 @@ export class LiteScheduler {
           const tdata = JSON.parse(fs.readFileSync(this.todosFile, 'utf8'));
           const items = Array.isArray(tdata?.items) ? tdata.items : [];
           let touched = false;
+          const allowGroups = new Set((cfg.qq?.allowGroups || cfg.qq?.allow?.groups || []).map(String));
+          const allowPriv = new Set((cfg.qq?.allowPrivates || cfg.qq?.allow?.private || []).map(String));
           for (const item of items) {
             if (item.status === 'pending' && item.dueAt) {
               const dueMs = Date.parse(item.dueAt);
@@ -518,15 +520,40 @@ export class LiteScheduler {
                 item.status = 'reminded';
                 item.remindedAt = now;
                 touched = true;
-                this.eventBus.enqueue({
-                  sessionKey: 'owner:private',
-                  conversationKey: cfg.ownerQQ ? `private:${cfg.ownerQQ}` : '',
-                  category: 'qq',
+                let destKey = cfg.ownerQQ ? `private:${cfg.ownerQQ}` : '';
+                const rawTarget = String(item.target || '').trim();
+                if (rawTarget.startsWith('private:')) {
+                  const id = rawTarget.slice(8);
+                  if (id === String(cfg.ownerQQ || '') || allowPriv.has(id)) destKey = rawTarget;
+                } else if (rawTarget.startsWith('group:')) {
+                  const id = rawTarget.slice(6);
+                  if (allowGroups.has(id)) destKey = rawTarget;
+                }
+                const targetIsOwner = destKey === `private:${cfg.ownerQQ}`;
+                this.inboxStore?.ingest?.({
+                  source: 'qq',
+                  channelKey: destKey || 'qq:todo',
+                  kind: 'todo_due',
+                  dedupKey: `todo:due:${item.id}`,
+                  senderId: String(cfg.ownerQQ || ''),
+                  senderName: '待办提醒',
+                  summary: `待办到点：${item.text}`,
+                  detail: `目标会话：${destKey || 'owner'}，原定时间：${item.dueLabel || item.dueAt}`,
+                  ref: { todoId: item.id, target: destKey },
                   audience: 'owner',
-                  isOwner: true,
+                  priority: 'urgent',
+                  status: 'pending',
+                  ts: now,
+                });
+                this.eventBus.enqueue({
+                  sessionKey: targetIsOwner ? 'owner:private' : (destKey ? `qq:${destKey}` : 'owner:private'),
+                  conversationKey: destKey,
+                  category: 'qq',
+                  audience: destKey.startsWith('group:') ? 'group' : (targetIsOwner ? 'owner' : 'private'),
+                  isOwner: targetIsOwner,
                   trusted: true,
                   eventType: 'todo:due',
-                  eventSummary: `待办到点提醒：${item.text}（请通过 qq 或控制台确认并调用 todo(actionMode="done", id="${item.id}")）`,
+                  eventSummary: `待办到点提醒：${item.text}（请通过 qq 或控制台确认并调用 qq(action="todo", actionMode="done", id="${item.id}")）`,
                   queryText: item.text,
                 });
               }

@@ -94,6 +94,16 @@ export function readConfig(paths = createPaths()) {
     const p = Number(process.env.STELLAR_LITE_PORT);
     if (Number.isInteger(p) && p >= 1 && p <= 65535) merged.console.port = p;
   }
+  const envOcrKey = String(process.env.STELLAR_OCR_API_KEY || '').trim();
+  const envOcrProv = String(process.env.STELLAR_OCR_PROVIDER || '').trim().toLowerCase();
+  if (envOcrKey && !merged.ocr?.apiKey) {
+    merged.ocr = merged.ocr || {};
+    merged.ocr.apiKey = envOcrKey;
+  }
+  if (['local', 'auto', 'deepseek'].includes(envOcrProv)) {
+    merged.ocr = merged.ocr || {};
+    merged.ocr.provider = envOcrProv;
+  }
   return merged;
 }
 
@@ -104,6 +114,7 @@ const SECRET_FIELD_PATHS = [
   ['snowluma', 'wsToken'],
   ['town', 'bridge', 'code'],
   ['audio', 'asr', 'apiKey'],
+  ['ocr', 'apiKey'],
 ];
 
 function getNestedParent(obj, pathParts) {

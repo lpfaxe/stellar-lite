@@ -177,5 +177,15 @@
     "archiveHour": 23,
     "archiveMinute": 30,
     "retentionDays": 30
+  },
+  "ocr": {
+    "provider": "auto",
+    "purpose": "rich_layout_recognition",
+    "apiUrl": "https://api.deepseek.com/v1/tools/ocr",
+    "apiKey": "",
+    "timeoutMs": 180000
+  },
+  "approvals": {
+    "enabled": true
   }
 }

@@ -108,7 +108,7 @@ export function parseOneBotMessage(rawMsg) {
 }
 
 export class QqWsTrigger {
-  constructor({ getConfig, socialStore, waitQueue, memoryService, inboxStore = null, eventBus, logger }) {
+  constructor({ getConfig, socialStore, waitQueue, memoryService, inboxStore = null, eventBus, logger, onOwnerCommand = null }) {
     this.getConfig = getConfig;
     this.socialStore = socialStore;
     this.waitQueue = waitQueue;
@@ -116,6 +116,7 @@ export class QqWsTrigger {
     this.inboxStore = inboxStore;
     this.eventBus = eventBus;
     this.logger = logger;
+    this.onOwnerCommand = onOwnerCommand;
     this.ws = null;
     this.running = false;
     this.connected = false;
@@ -440,6 +441,12 @@ export class QqWsTrigger {
     });
 
     const isPrivateOwner = msg.key === `private:${cfg.ownerQQ}`;
+    if (isPrivateOwner && typeof this.onOwnerCommand === 'function') {
+      const cmdRes = await this.onOwnerCommand(String(msg.plain || '').trim(), msg);
+      if (cmdRes?.handled) {
+        return { woken: false, handledCommand: cmdRes.type || 'owner_command', result: cmdRes };
+      }
+    }
     const inbKind = msg.isPoke
       ? 'poke'
       : (msg.records?.length ? 'voice' : (msg.images?.length ? 'image' : (msg.files?.length ? 'file' : 'msg')));
