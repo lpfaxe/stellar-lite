@@ -23,7 +23,17 @@
     "service:stop": "node scripts/service-ctl.mjs stop",
     "service:restart": "node scripts/service-ctl.mjs restart",
     "service:install": "node scripts/service-ctl.mjs install-autostart",
-    "service:uninstall": "node scripts/service-ctl.mjs uninstall-autostart"
+    "service:uninstall": "node scripts/service-ctl.mjs uninstall-autostart",
+    "tunnel": "node scripts/tunnel.mjs",
+    "test:maint": "node scripts/test-maint-handoff.mjs",
+    "maint:status": "node scripts/maint/sync.mjs status",
+    "maint:run": "node scripts/maint/sync.mjs pre-start",
+    "maint:push": "node scripts/maint/sync.mjs push",
+    "maint:pull": "node scripts/maint/sync.mjs pull",
+    "maint:deploy": "node scripts/maint/deploy-server.mjs"
+  },
+  "dependencies": {
+    "ssh2": "^1.17.0"
   },
   "optionalDependencies": {
     "@resvg/resvg-js": "^2.6.2",

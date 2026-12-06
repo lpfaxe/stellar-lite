@@ -2114,12 +2114,14 @@ await testCase('31. 收件箱四端联动、防注入降权批处理、memory �
   assert.equal(archApi.ok, true);
 });
 
-await testCase('32. 安全评估回归：密钥脱敏、文件读取红线、图片魔数、非主人工具隔离与鉴权健壮性', async () => {
+await testCase('32. 安全评估回归：密钥脱敏、文件读取红线、图片魔数、非主人工具隔离、鉴权健壮性与 SSH 指纹校验', async () => {
   const { FILE_READ_DENY_RE, assertPathInside } = await import('../core/security/guards.js');
   const { redactConfig, saveConfigPatch } = await import('../core/config.js');
   const { redactSecrets } = await import('../core/logger.js');
   const { resolveSnowLumaWebui } = await import('../tools/qq/snowluma-webui.js');
   const { createRssTool } = await import('../tools/rss/index.js');
+  const { createHostVerifier, knownHostsFileOf } = await import('./maint/transport.mjs');
+  const { validateRemoteDir } = await import('./maint/deploy-server.mjs');
 
   // 1) FILE_READ_DENY_RE 与 assertPathInside：拒绝敏感文件、备份后缀、__ 扁平副本与符号链接穿透
   for (const name of [
@@ -2286,6 +2288,28 @@ await testCase('32. 安全评估回归：密钥脱敏、文件读取红线、图
   const badLibOut = await badTownApi.call('status', {});
   assert.equal(badLibOut.ok, false);
   assert.equal(badLibOut.code, 'unsafe_plugin_lib');
+
+  // 10) SSH 主机指纹 TOFU 固定/防篡改 & 远端路径校验
+  const khPaths = { stateDir: path.join(tmpRoot, 'ssh-kh-test') };
+  fs.mkdirSync(khPaths.stateDir, { recursive: true });
+  const prevEnvFp = process.env.ECS_SSH_FINGERPRINT;
+  delete process.env.ECS_SSH_FINGERPRINT;
+  try {
+    const verifier = createHostVerifier({ paths: khPaths, host: '203.0.113.10', port: 22 });
+    const k1 = Buffer.from('ssh-host-key-v1');
+    const k2 = Buffer.from('ssh-host-key-evil-mitm');
+    assert.equal(verifier(k1), true, '首次连接 TOFU 应放行并固定指纹');
+    assert.equal(fs.existsSync(knownHostsFileOf(khPaths)), true);
+    assert.equal(verifier(k1), true, '相同主机公钥应继续放行');
+    assert.equal(verifier(k2), false, '主机公钥变更必须立即拒绝');
+  } finally {
+    if (prevEnvFp !== undefined) process.env.ECS_SSH_FINGERPRINT = prevEnvFp;
+  }
+
+  assert.equal(validateRemoteDir('/opt/stellar-lite'), '/opt/stellar-lite');
+  for (const badDir of ['/opt/a; rm -rf /', '/opt/../etc', '/opt/a\nb', 'relative/path', '']) {
+    assert.throws(() => validateRemoteDir(badDir), (err) => err.code === 'maint.bad-remote-dir');
+  }
 });
 
 await srv.close();

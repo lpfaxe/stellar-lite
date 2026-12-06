@@ -1,0 +1,29 @@
+[Unit]
+Description=Stellar Lite (QQ agent)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=@SVC_USER@
+Group=@SVC_USER@
+WorkingDirectory=@APP_DIR@
+Environment=STELLAR_LITE_HOME=@DATA_DIR@
+Environment=NODE_ENV=production
+UMask=0077
+ExecStart=/usr/bin/node @APP_DIR@/index.js
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+# 数据目录必须可写，否则 ProtectSystem=strict 下启动即 ENOENT/EROFS
+ReadWritePaths=@DATA_DIR@
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

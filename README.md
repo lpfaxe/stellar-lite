@@ -1,4 +1,15 @@
-# Stellar Lite
+# Stellar Lite（可选分支：`feat/server-deploy`）
+
+> 本分支在 [`main`](../../tree/main) 纯本地轻量内核的基础上，额外包含**云服务器部署、SSH 反向隧道、远程夜间维护协同与 Tailscale 私网远程控制台**支持；如果只需要纯本地单机运行，请切回 [`main`](../../tree/main) 分支（零必选外部依赖）。
+
+## 本分支新增能力与使用入口
+
+- **安装传输依赖**：本分支通过纯 Node `ssh2` 连接服务器（无需本机安装 OpenSSH 客户端），请先执行 `npm install`。
+- **云端 Ubuntu `systemd` 部署**：见 [`deploy/MIGRATE.md`](deploy/MIGRATE.md) 与 [`deploy/README.md`](deploy/README.md)（含 `ubuntu-setup.sh`、`stellar-lite.service`、`patch-config.mjs` 及 **Tailscale 私网远程访问** 指引）。
+- **家机 SSH 反向隧道**：`npm run tunnel -- --host <YOUR_SERVER_IP>` 或 `node scripts/tunnel-keepalive.mjs`（内置 `data/state/ssh/known_hosts.json` SHA-256 TOFU 主机指纹校验，防止中间人攻击）。
+- **夜间远端记忆维护交接**：见 [`docs/guides/REMOTE-MAINTENANCE.md`](docs/guides/REMOTE-MAINTENANCE.md) 与 `npm run test:maint`。
+
+---
 
 > 模型（OpenAI 兼容 / DeepSeek）+ 角色卡 + 记忆库 + 10 个静态网关工具 + 安全边界，单进程轻量架构。
 
