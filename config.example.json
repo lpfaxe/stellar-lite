@@ -18,7 +18,8 @@
     "host": "127.0.0.1",
     "port": 3400,
     "passphrase": "",
-    "trustProxy": false
+    "trustProxy": false,
+    "remoteUrl": ""
   },
   "snowluma": {
     "enabled": false,
@@ -84,9 +85,32 @@
   "images": {
     "maxBytes": 268435456
   },
+  "audio": {
+    "enabled": true,
+    "maxBytes": 20971520,
+    "maxKeepFiles": 80,
+    "asr": {
+      "baseUrl": "",
+      "apiKey": "",
+      "model": "FunAudioLLM/SenseVoiceSmall",
+      "language": "zh",
+      "timeoutMs": 45000
+    },
+    "localCmd": ""
+  },
   "tools": {
+    "frequent": [
+      "tool_help",
+      "tool_use",
+      "qq",
+      "memory",
+      "media",
+      "web",
+      "bili"
+    ],
     "enabled": {
       "tool_help": true,
+      "tool_use": true,
       "qq": true,
       "bili": true,
       "qzone": true,

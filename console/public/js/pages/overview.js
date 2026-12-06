@@ -1,5 +1,5 @@
 import { api } from '../api.js';
-import { esc, fmtTime, toast } from '../ui.js';
+import { confirmDialog, esc, fmtTime, toast } from '../ui.js';
 
 function fmtUptime(sec) {
   const s = Math.max(0, Number(sec) || 0);
@@ -9,37 +9,49 @@ function fmtUptime(sec) {
   return h ? `${h}h ${m}m` : `${m}m ${r}s`;
 }
 
-export async function renderOverview(host, { refreshStatusBar }) {
-  const [status, cost, planData, tasksData, outbox, svc] = await Promise.all([
+function wireInteractiveChart(host, hourly = []) {
+  const readout = document.getElementById('chartReadout');
+  const cols = host.querySelectorAll('.chart-col');
+  if (!cols.length || !readout) return;
+  const selectCol = (col) => {
+    cols.forEach((c) => c.classList.remove('is-selected'));
+    col.classList.add('is-selected');
+    const hr = Number(col.dataset.hour || 0);
+    const val = Number(col.dataset.cost || 0);
+    const turns = Number(col.dataset.turns || 0);
+    const isPeak = hr < 8;
+    readout.textContent = `${String(hr).padStart(2, '0')}:00 · ¥${val.toFixed(4)} · ${turns} 次${isPeak ? '（谷期 ×1）' : '（平峰）'}`;
+  };
+  cols.forEach((col) => {
+    col.addEventListener('click', () => selectCol(col));
+    col.addEventListener('mouseenter', () => selectCol(col));
+  });
+}
+
+export async function renderOverview(host, { refreshStatusBar, openPage, isDevMode, setDevMode }) {
+  const devMode = typeof isDevMode === 'function' ? isDevMode() : false;
+  const [status, cost, planData, tasksData, outbox, svc, toolsRes] = await Promise.all([
     api.get('/api/status'),
     api.get('/api/cost'),
     api.get('/api/daily-plan'),
     api.get('/api/daily-tasks'),
     api.get('/api/outbox'),
     api.get('/api/ops/service').catch(() => ({})),
+    api.get('/api/brain/tools').catch(() => ({ totalTools: 11, frequentCount: 7 })),
   ]);
 
-  const maxHour = Math.max(0.001, ...(cost.hourly || []).map((h) => Number(h.costCny) || 0));
-  const peakHour = (cost.hourly || []).reduce((best, h) => ((Number(h.costCny) || 0) > (Number(best?.costCny) || 0) ? h : best), null);
-  const barsHtml = (cost.hourly || []).map((h) => {
+  const hourly = cost.hourly || [];
+  const maxHour = Math.max(0.001, ...hourly.map((h) => Number(h.costCny) || 0));
+  const peakHour = hourly.reduce((best, h) => ((Number(h.costCny) || 0) > (Number(best?.costCny) || 0) ? h : best), null);
+  const barsHtml = hourly.map((h) => {
     const val = Number(h.costCny) || 0;
     const pct = Math.max(4, Math.round((val / maxHour) * 100));
     const isPeak = Boolean(peakHour && val > 0 && h.hour === peakHour.hour);
-    return `<div class="chart-col${isPeak ? ' is-peak' : ''}" style="height:${pct}%" title="${h.hour}:00 · ¥${val.toFixed(4)}"></div>`;
+    return `<button type="button" class="chart-col${isPeak ? ' is-peak is-selected' : ''}" data-hour="${esc(h.hour)}" data-cost="${esc(val)}" data-turns="${esc(h.turns || 0)}" style="height:${pct}%" title="${esc(h.hour)}:00 · ¥${val.toFixed(4)}" aria-label="${esc(h.hour)}时 ¥${val.toFixed(4)}"></button>`;
   }).join('');
 
   const pctBudget = Math.min(100, Math.round((cost.ratio || 0) * 100));
-  const slots = planData.plan?.slots || [];
-  const autostartOn = Boolean(svc.autostart?.installed);
-  const currentEffort = String(status.model?.reasoningEffort || '');
-  const effortOptions = [
-    ['', '默认'],
-    ['none', '关闭(none)'],
-    ['low', '低(low)'],
-    ['medium', '中(medium)'],
-    ['high', '高(high)'],
-    ['max', '极高(max)'],
-  ];
+  const currentEffort = String(status.model?.reasoningEffort || 'high');
   const alerts = [];
   if (status.lastFailure) {
     alerts.push(`最近回合失败 [${esc(status.lastFailure.code || 'error')}]（${fmtTime(status.lastFailure.at)}）：${esc(status.lastFailure.error || '')} · 建议：${esc(status.lastFailure.hint || '检查接口后重试')}`);
@@ -54,6 +66,121 @@ export async function renderOverview(host, { refreshStatusBar }) {
     ? `<section class="banner-danger">${alerts.map((a) => `<div>${a}</div>`).join('')}</section>`
     : '';
 
+  const inboxPending = Number(status.inbox?.pending || 0) + Number(status.inbox?.needsReview || 0);
+  const qqOnline = Boolean(status.qq?.loggedIn && status.qq?.wsConnected);
+
+  if (!devMode) {
+    const userEfforts = [
+      ['low', '轻聊省钱'],
+      ['high', '日常均衡'],
+      ['max', '深度推理'],
+    ];
+    host.innerHTML = `
+      ${alertHtml}
+      <section class="card hero-card">
+        <div class="hero-top">
+          <div class="hero-identity">
+            <span class="live-dot ${qqOnline ? 'is-online' : 'is-warn'}" aria-hidden="true"></span>
+            <div>
+              <h3>${esc(status.qq?.nickname || 'Cetus')} ${qqOnline ? '在线值守中' : '等待 QQ 连接'}</h3>
+              <p class="muted">${status.lastActivity ? `最近动态：${esc(status.lastActivity.summary)}（${fmtTime(status.lastActivity.at)}）` : '当前安静待命中，随时可以找她聊两句'}</p>
+            </div>
+          </div>
+          <button type="button" class="btn sm js-go-page" data-target="chat">发起对话</button>
+        </div>
+        <div class="hero-kpis">
+          <div class="hero-kpi"><small>今日花费</small><b>¥${Number(cost.totalCostCny || 0).toFixed(3)}</b><span class="muted">上限 ¥${esc(cost.dailyLimitCny)}</span></div>
+          <div class="hero-kpi"><small>记忆话题</small><b>${esc(status.memory?.topics || 0)}</b><span class="muted">待归档 ${esc(status.memory?.cacheNew || 0)} 条</span></div>
+          <div class="hero-kpi"><small>可用能力</small><b>${esc(toolsRes.totalTools || 11)} 项</b><span class="muted">常用列 ${esc(toolsRes.frequentCount || 7)} 项</span></div>
+        </div>
+      </section>
+
+      <section class="quick-grid" aria-label="常用入口">
+        <button type="button" class="quick-tile js-go-page" data-target="chat">
+          <b>和 Cetus 对话</b>
+          <span class="muted">不打扰 QQ 好友，随时问答与测试新工具</span>
+        </button>
+        <button type="button" class="quick-tile js-go-page" data-target="inbox">
+          <b>收件箱 ${inboxPending > 0 ? `<span class="tag">${esc(inboxPending)} 待办</span>` : ''}</b>
+          <span class="muted">查看 QQ / B站 / 空间 / 小镇统一事件流</span>
+        </button>
+        <button type="button" class="quick-tile js-go-page" data-target="memory">
+          <b>记忆与人设</b>
+          <span class="muted">搜索历史话题、事实记忆与主人记事本</span>
+        </button>
+        <button type="button" class="quick-tile js-go-page" data-target="connect">
+          <b>连接与工具大类</b>
+          <span class="muted">B站扫码、通道状态与分层能力总览</span>
+        </button>
+      </section>
+
+      <section class="grid-2">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h3>今日互动节奏（点击柱条查看详情）</h3>
+              <small id="chartReadout" class="muted">${peakHour ? `${String(peakHour.hour).padStart(2, '0')}:00 · ¥${Number(peakHour.costCny || 0).toFixed(4)} · 高峰时段` : '暂无今日花费记录'}</small>
+            </div>
+            <span class="tag">${cost.peak ? '高峰 ×2' : '谷期 ×1'}</span>
+          </div>
+          <div class="bar-track" style="margin-bottom:10px"><div class="bar-fill" style="width:${pctBudget}%"></div></div>
+          <div class="chart-bars">${barsHtml}</div>
+          <div class="chart-axis" aria-hidden="true"><span>00:00</span><span>06:00</span><span>12:00</span><span>18:00</span><span>23:00</span></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h3>回复思考深度</h3>
+              <small class="muted">按当前需要单选切换，无杂乱开关</small>
+            </div>
+            <span class="tag">${esc(currentEffort || '默认')}</span>
+          </div>
+          <div class="seg-control" style="margin-bottom:14px">
+            ${userEfforts.map(([val, label]) => `<button type="button" class="seg-btn ${currentEffort === val ? 'is-active' : ''} js-effort" data-effort="${esc(val)}">${esc(label)}</button>`).join('')}
+          </div>
+          <div class="list">
+            <div class="list-item"><span>QQ 通道</span><b>${qqOnline ? '在线正常' : '离线 / 待连'}</b></div>
+            <div class="list-item"><span>工具系统</span><b>不设上限 · 常用列 ${esc(toolsRes.frequentCount || 7)} / ${esc(toolsRes.totalTools || 11)}</b></div>
+          </div>
+          <div class="row" style="margin-top:12px;justify-content:flex-end">
+            <button id="ovOpenDevPanel" class="btn ghost sm" type="button">打开开发者面板（全部高级开关）</button>
+          </div>
+        </div>
+      </section>
+    `;
+
+    wireInteractiveChart(host, hourly);
+    host.querySelectorAll('.js-go-page').forEach((btn) => {
+      btn.addEventListener('click', () => openPage?.(btn.dataset.target));
+    });
+    document.getElementById('ovOpenDevPanel')?.addEventListener('click', () => setDevMode?.(true));
+    host.querySelectorAll('.js-effort').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        try {
+          const effort = btn.dataset.effort || '';
+          await api.post('/api/brain/config', { patch: { model: { reasoningEffort: effort } } });
+          toast(`思考强度已切换为：${effort || '默认'}`);
+          await refreshStatusBar();
+          await renderOverview(host, { refreshStatusBar, openPage, isDevMode, setDevMode });
+        } catch (err) { toast(err.message, true); }
+      });
+    });
+    return;
+  }
+
+  // Developer Mode full operational dashboard
+  const slots = planData.plan?.slots || [];
+  const autostartOn = Boolean(svc.autostart?.installed);
+  const effortOptions = [
+    ['', '默认'],
+    ['none', '关闭(none)'],
+    ['low', '低(low)'],
+    ['medium', '中(medium)'],
+    ['high', '高(high)'],
+    ['max', '极高(max)'],
+  ];
+
   host.innerHTML = `
     ${alertHtml}
     <section class="grid-4">
@@ -66,21 +193,21 @@ export async function renderOverview(host, { refreshStatusBar }) {
     <section class="card">
       <div class="card-head">
         <div>
-          <h3>系统进程与后台托管状态</h3>
+          <h3>系统进程与后台托管状态（开发者运维）</h3>
           <small class="muted">PID ${esc(svc.pid || '-')} · 运行 ${fmtUptime(svc.uptimeSec)} · 内存 ${esc(svc.memoryMb || '-')} MB · 端口 ${esc(svc.port || 3400)}</small>
         </div>
         <div class="row">
-          <span class="tag ${svc.managedByWatchdog ? 'static' : 'dynamic'}">${svc.managedByWatchdog ? `系统守护中 (watchdog ${esc(svc.watchdogPid || '')})` : '非守护直接启动'}</span>
+          <span class="tag ${svc.managedByWatchdog ? 'static' : 'dynamic'}">${svc.managedByWatchdog ? `系统守护中 (watchdog ${esc(svc.watchdogPid || '')})` : 'systemd / 直接运行'}</span>
           <span class="tag ${autostartOn ? 'static' : ''}">${autostartOn ? '开机自启：已安装' : '开机自启：未安装'}</span>
         </div>
       </div>
       <div class="row">
-        <button id="ovRestartSvc" class="btn sm">重启服务（移交系统守护）</button>
-        <button id="ovReloadCfg" class="btn ghost sm">热重载配置</button>
-        <button id="ovToggleAutostart" class="btn ghost sm">${autostartOn ? '卸载 Windows 开机自启' : '安装 Windows 开机自启'}</button>
-        <button id="ovReplan" class="btn ghost sm">刷新今日计划</button>
-        <button id="ovFlush" class="btn ghost sm">立即补发队列</button>
-        <button id="ovProbeQq" class="btn ghost sm">探测 SnowLuma</button>
+        <button id="ovRestartSvc" class="btn sm" type="button">重启服务</button>
+        <button id="ovReloadCfg" class="btn ghost sm" type="button">热重载配置</button>
+        <button id="ovToggleAutostart" class="btn ghost sm" type="button">${autostartOn ? '卸载 Windows 开机自启' : '安装 Windows 开机自启'}</button>
+        <button id="ovReplan" class="btn ghost sm" type="button">刷新今日计划</button>
+        <button id="ovFlush" class="btn ghost sm" type="button">立即补发队列</button>
+        <button id="ovProbeQq" class="btn ghost sm" type="button">探测 SnowLuma</button>
       </div>
     </section>
 
@@ -91,9 +218,9 @@ export async function renderOverview(host, { refreshStatusBar }) {
           <span class="tag">${esc(status.runMode)}</span>
         </div>
         <div class="row" style="margin-bottom:14px">
-          <button class="btn ${status.runMode === 'normal' ? '' : 'ghost'} sm js-mode" data-mode="normal">正常模式</button>
-          <button class="btn ${status.runMode === 'idle' ? '' : 'ghost'} sm js-mode" data-mode="idle">摸鱼模式</button>
-          <button class="btn ${status.runMode === 'minimal' ? '' : 'ghost'} sm js-mode" data-mode="minimal">最低限度（仅回消息）</button>
+          <button class="btn ${status.runMode === 'normal' ? '' : 'ghost'} sm js-mode" data-mode="normal" type="button">正常模式</button>
+          <button class="btn ${status.runMode === 'idle' ? '' : 'ghost'} sm js-mode" data-mode="idle" type="button">摸鱼模式</button>
+          <button class="btn ${status.runMode === 'minimal' ? '' : 'ghost'} sm js-mode" data-mode="minimal" type="button">最低限度（仅回消息）</button>
         </div>
         <div style="margin-top:8px">
           <div class="row" style="justify-content:space-between;margin-bottom:6px">
@@ -101,16 +228,18 @@ export async function renderOverview(host, { refreshStatusBar }) {
             <span class="tag">${esc(currentEffort || '默认')}</span>
           </div>
           <div class="row" style="gap:6px;flex-wrap:wrap">
-            ${effortOptions.map(([val, label]) => `<button class="btn ${currentEffort === val ? '' : 'ghost'} sm js-effort" data-effort="${esc(val)}">${esc(label)}</button>`).join('')}
+            ${effortOptions.map(([val, label]) => `<button class="btn ${currentEffort === val ? '' : 'ghost'} sm js-effort" data-effort="${esc(val)}" type="button">${esc(label)}</button>`).join('')}
           </div>
-          <small class="muted" style="display:block;margin-top:6px">DeepSeek 原生档位为 none / low / high / max（medium 会映射为 high），降档建议选 low；切换后立即生效。</small>
         </div>
         <p class="muted" style="margin-top:12px">最近活动：${status.lastActivity ? `${esc(status.lastActivity.sessionKey)} · ${esc(status.lastActivity.summary)}（${fmtTime(status.lastActivity.at)}）` : '暂无唤醒记录'}</p>
       </div>
 
       <div class="card">
         <div class="card-head">
-          <h3>今日花费构成与 24h 分布</h3>
+          <div>
+            <h3>今日花费构成与 24h 分布</h3>
+            <small id="chartReadout" class="muted">${peakHour ? `${String(peakHour.hour).padStart(2, '0')}:00 · ¥${Number(peakHour.costCny || 0).toFixed(4)}` : '点击柱条查看小时消费'}</small>
+          </div>
           <span class="tag">${cost.peak ? '高峰时段 ×2' : '谷期时段 ×1'}</span>
         </div>
         <div class="bar-track" style="margin-bottom:10px"><div class="bar-fill" style="width:${pctBudget}%"></div></div>
@@ -152,14 +281,22 @@ export async function renderOverview(host, { refreshStatusBar }) {
     </section>
   `;
 
+  wireInteractiveChart(host, hourly);
+
   document.getElementById('ovRestartSvc')?.addEventListener('click', async () => {
-    if (!confirm('确定重启 Stellar Lite 后台服务？重启期间页面将短暂断开约 2~3 秒。')) return;
+    const ok = await confirmDialog({
+      title: '重启 Stellar Lite 服务？',
+      message: '重启期间页面将短暂断开约 2~3 秒。',
+      confirmText: '确认重启',
+      danger: true,
+    });
+    if (!ok) return;
     try {
       await api.post('/api/ops/service/restart', {});
       toast('已下发系统守护重启指令，3 秒后自动刷新…');
       setTimeout(() => {
         refreshStatusBar();
-        renderOverview(host, { refreshStatusBar });
+        renderOverview(host, { refreshStatusBar, openPage, isDevMode, setDevMode });
       }, 3200);
     } catch (err) { toast(err.message, true); }
   });
@@ -169,7 +306,7 @@ export async function renderOverview(host, { refreshStatusBar }) {
       const r = await api.post('/api/ops/service/reload', {});
       toast(`配置已热重载（角色：${r.characterId}，模型：${r.model}）`);
       await refreshStatusBar();
-      await renderOverview(host, { refreshStatusBar });
+      await renderOverview(host, { refreshStatusBar, openPage, isDevMode, setDevMode });
     } catch (err) { toast(err.message, true); }
   });
 
@@ -177,7 +314,7 @@ export async function renderOverview(host, { refreshStatusBar }) {
     try {
       const r = await api.post('/api/ops/service/autostart', { enabled: !autostartOn });
       toast(r.autostart?.installed ? '已安装 Windows 开机自启保活' : '已卸载 Windows 开机自启');
-      await renderOverview(host, { refreshStatusBar });
+      await renderOverview(host, { refreshStatusBar, openPage, isDevMode, setDevMode });
     } catch (err) { toast(err.message, true); }
   });
 
@@ -187,7 +324,7 @@ export async function renderOverview(host, { refreshStatusBar }) {
         await api.post('/api/run-mode', { mode: btn.dataset.mode });
         toast('运行模式已切换');
         await refreshStatusBar();
-        await renderOverview(host, { refreshStatusBar });
+        await renderOverview(host, { refreshStatusBar, openPage, isDevMode, setDevMode });
       } catch (err) { toast(err.message, true); }
     });
   });
@@ -199,7 +336,7 @@ export async function renderOverview(host, { refreshStatusBar }) {
         await api.post('/api/brain/config', { patch: { model: { reasoningEffort: effort } } });
         toast(`思考强度已切换为：${effort || '默认'}`);
         await refreshStatusBar();
-        await renderOverview(host, { refreshStatusBar });
+        await renderOverview(host, { refreshStatusBar, openPage, isDevMode, setDevMode });
       } catch (err) { toast(err.message, true); }
     });
   });
@@ -208,7 +345,7 @@ export async function renderOverview(host, { refreshStatusBar }) {
     try {
       await api.post('/api/daily-plan/replan', {});
       toast('已刷新今日计划');
-      await renderOverview(host, { refreshStatusBar });
+      await renderOverview(host, { refreshStatusBar, openPage, isDevMode, setDevMode });
     } catch (err) { toast(err.message, true); }
   });
 
@@ -216,7 +353,7 @@ export async function renderOverview(host, { refreshStatusBar }) {
     try {
       const r = await api.post('/api/outbox/flush', {});
       toast(`补发完成：成功 ${r.sent}，剩余 ${r.remaining}`);
-      await renderOverview(host, { refreshStatusBar });
+      await renderOverview(host, { refreshStatusBar, openPage, isDevMode, setDevMode });
     } catch (err) { toast(err.message, true); }
   });
 

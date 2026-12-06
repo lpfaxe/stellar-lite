@@ -19,7 +19,7 @@ export async function renderBrain(host, { refreshStatusBar }) {
   const sessions = sessRes.sessions || [];
   const toolNames = Object.keys(enabledTools).length
     ? Object.keys(enabledTools)
-    : ['tool_help', 'qq', 'bili', 'qzone', 'memory', 'notepad', 'media', 'web', 'town', 'rss'];
+    : ['tool_help', 'tool_use', 'qq', 'bili', 'qzone', 'memory', 'notepad', 'media', 'web', 'town', 'rss'];
 
   host.innerHTML = `
     <section class="card">

@@ -289,26 +289,32 @@ function odfToText(buf) {
   return { text, meta: {} };
 }
 
-async function pdfToText(buf, { maxPages = 15 } = {}) {
-  let pdfjs;
+async function loadPdfJs() {
   let lastErr = null;
   try {
-    pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
+    return await import('pdfjs-dist/legacy/build/pdf.mjs');
   } catch (e1) {
     lastErr = e1;
     try {
-      pdfjs = await import('../../../stellar/node_modules/pdfjs-dist/legacy/build/pdf.mjs');
+      return await import('../../../stellar/node_modules/pdfjs-dist/legacy/build/pdf.mjs');
     } catch (e2) {
       lastErr = e2;
-      const fallbackUrl = pathToFileURL(path.join(process.env.STELLAR_SOURCE_REPO || 'd:\\桌面\\Dsh\\Robot\\stellar', 'node_modules', 'pdfjs-dist', 'legacy', 'build', 'pdf.mjs')).href;
+      const fallbackUrl = process.env.STELLAR_SOURCE_REPO
+        ? pathToFileURL(path.join(process.env.STELLAR_SOURCE_REPO, 'node_modules', 'pdfjs-dist', 'legacy', 'build', 'pdf.mjs')).href
+        : '';
       try {
-        pdfjs = await import(fallbackUrl);
+        if (!fallbackUrl) throw new Error('STELLAR_SOURCE_REPO is not set');
+        return await import(fallbackUrl);
       } catch (e3) {
         lastErr = e3;
         throw new Error(`PDF 解析组件 pdfjs-dist 不可用：${lastErr?.message ?? String(lastErr)}。请在项目根目录运行 npm install 安装可选依赖，或确认 STELLAR_SOURCE_REPO/node_modules 存在。`);
       }
     }
   }
+}
+
+async function pdfToText(buf, { maxPages = 15, startPage = 1, endPage = null } = {}) {
+  const pdfjs = await loadPdfJs();
   const doc = await pdfjs.getDocument({
     data: new Uint8Array(buf),
     useSystemFonts: false,
@@ -316,9 +322,16 @@ async function pdfToText(buf, { maxPages = 15 } = {}) {
     disableFontFace: true,
     verbosity: 0,
   }).promise;
-  const pages = Math.min(doc.numPages, Math.max(1, Number(maxPages) || 15));
+  const totalPages = Math.max(0, Number(doc.numPages) || 0);
+  const s = Math.max(1, Math.min(totalPages || 1, Number(startPage) || 1));
+  const reqMax = Math.max(1, Number(maxPages) || 15);
+  const rawEnd = endPage !== null && endPage !== undefined && endPage !== ''
+    ? Math.max(s, Number(endPage) || s)
+    : s + reqMax - 1;
+  const e = Math.min(totalPages, Math.min(s + reqMax - 1, rawEnd));
   const out = [];
-  for (let p = 1; p <= pages; p += 1) {
+  let visibleChars = 0;
+  for (let p = s; p <= e; p += 1) {
     const page = await doc.getPage(p);
     const content = await page.getTextContent();
     let text = '';
@@ -332,9 +345,91 @@ async function pdfToText(buf, { maxPages = 15 } = {}) {
       text += str;
       lastY = y;
     }
-    out.push('【第 ' + p + ' 页】\n' + tidy(text));
+    const cleanPage = tidy(text);
+    visibleChars += cleanPage.replace(/\s+/g, '').length;
+    out.push('【第 ' + p + ' 页】\n' + cleanPage);
   }
-  return { text: out.join('\n\n'), meta: { pages: doc.numPages, readPages: pages } };
+  const readPages = e >= s ? (e - s + 1) : 0;
+  const charsPerPage = readPages > 0 ? Number((visibleChars / readPages).toFixed(1)) : 0;
+  const verdict = visibleChars === 0 || charsPerPage < 20 ? 'suspect_scan' : 'ok';
+  return {
+    text: out.join('\n\n'),
+    meta: {
+      pages: totalPages,
+      startPage: s,
+      endPage: e,
+      readPages,
+      visibleChars,
+      charsPerPage,
+      verdict,
+      suspectScan: verdict !== 'ok',
+    },
+  };
+}
+
+export async function inspectPdfBuffer(buf, { samplePages = 5, inlineMaxPages = 10, inlineMaxChars = 6000 } = {}) {
+  if (!Buffer.isBuffer(buf) || !buf.length) {
+    return { ok: false, error: 'PDF 内容为空', hint: '请确认文件不为空。' };
+  }
+  if (buf.length < 5 || buf.subarray(0, 5).toString('latin1') !== '%PDF-') {
+    return { ok: false, error: '该文件不是有效的 PDF（缺少 %PDF- 文件头）', hint: '如果这是 Word/Excel/文本文件，请改用 doc_read。' };
+  }
+  const pdfjs = await loadPdfJs();
+  const doc = await pdfjs.getDocument({
+    data: new Uint8Array(buf),
+    useSystemFonts: false,
+    isEvalSupported: false,
+    disableFontFace: true,
+    verbosity: 0,
+  }).promise;
+  const totalPages = Math.max(0, Number(doc.numPages) || 0);
+  const capSample = Math.max(1, Math.min(20, Number(samplePages) || 5));
+  const checkPages = totalPages <= inlineMaxPages ? totalPages : Math.min(totalPages, capSample);
+  const res = await pdfToText(buf, { maxPages: checkPages, startPage: 1, endPage: checkPages });
+  const text = tidy(String(res.text || '').normalize('NFKC'));
+  const { visibleChars, charsPerPage, verdict, suspectScan } = res.meta;
+
+  if (suspectScan) {
+    return {
+      ok: true,
+      pages: totalPages,
+      sampledPages: res.meta.readPages,
+      visibleChars,
+      charsPerPage,
+      verdict: 'suspect_scan',
+      suspectScan: true,
+      inline: false,
+      recommend: 'ocr_or_screenshot',
+      hint: `前 ${res.meta.readPages} 页平均每页仅 ${charsPerPage} 个可见字符（< 20），高度疑似扫描件/图片版 PDF；切勿当成已读完正文，请告诉主人需要 OCR 或关键页截图。`,
+    };
+  }
+  if (totalPages <= inlineMaxPages && visibleChars <= inlineMaxChars) {
+    return {
+      ok: true,
+      pages: totalPages,
+      sampledPages: res.meta.readPages,
+      visibleChars,
+      charsPerPage,
+      verdict: 'ok',
+      suspectScan: false,
+      inline: true,
+      inlineText: text,
+      recommend: 'inline_done',
+      hint: '小文件文本层完整，已直接返回全文，无需再次调用 pdf_read。',
+    };
+  }
+  return {
+    ok: true,
+    pages: totalPages,
+    sampledPages: res.meta.readPages,
+    visibleChars,
+    charsPerPage,
+    verdict: 'ok',
+    suspectScan: false,
+    inline: false,
+    recommend: 'paged_read',
+    hint: `共 ${totalPages} 页且文字层正常（抽样 ${charsPerPage} 字/页），请用 pdf_read 传入 startPage / endPage 按需分段阅读。`,
+  };
 }
 
 function decodeTextBuffer(buf) {
@@ -383,7 +478,7 @@ export async function extractDocument(opts = {}) {
   try {
     switch (kind) {
       case 'pdf':
-        ({ text, meta } = await pdfToText(buffer, { maxPages: opts.maxPages }));
+        ({ text, meta } = await pdfToText(buffer, { maxPages: opts.maxPages, startPage: opts.startPage, endPage: opts.endPage }));
         text = String(text).normalize('NFKC');
         break;
       case 'docx': ({ text, meta } = docxToText(buffer)); break;
@@ -409,7 +504,21 @@ export async function extractDocument(opts = {}) {
     return { ok: false, kind, error: String(err?.message ?? err) };
   }
   text = tidy(text);
-  if (!text) return { ok: false, kind, error: '文件里没有可提取的文字内容', meta };
+  const suspectScan = kind === 'pdf' && Boolean(meta?.suspectScan);
+  const scanHint = suspectScan
+    ? `该 PDF 每页可见字数仅 ${meta.charsPerPage ?? 0}（< 20），高度疑似扫描件/图片版，仅凭页眉页脚不可当作已读完正文；请向主人说明需要 OCR 或关键页截图。`
+    : '';
+  if (!text || (suspectScan && Number(meta?.visibleChars || 0) === 0)) {
+    return {
+      ok: false,
+      kind,
+      kindLabel: kindLabel(kind),
+      suspectScan,
+      error: suspectScan ? 'PDF 页面几乎没有可提取文字（疑似纯图片/扫描件）' : '文件里没有可提取的文字内容',
+      ...(scanHint ? { hint: scanHint } : {}),
+      meta,
+    };
+  }
   const clipped = text.length > maxChars;
   return {
     ok: true,
@@ -419,5 +528,10 @@ export async function extractDocument(opts = {}) {
     chars: text.length,
     clipped,
     meta,
+    ...(suspectScan ? {
+      suspectScan: true,
+      warning: '疑似扫描件：提取到的字数极少（可能只是页眉/页脚/页码）',
+      hint: scanHint,
+    } : {}),
   };
 }

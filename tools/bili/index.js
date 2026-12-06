@@ -8,6 +8,7 @@ import { localDayKey } from '../../core/brain/usage-ledger.js';
 import { FOCUS_TOPICS, parseSearchItem, selectFocusPicks } from './focus-core.mjs';
 import { biliGet, biliPostForm, extractBvid, fetchBiliView, getWbiKeys, readBiliCredentials, signWbiParams } from './api.js';
 import { buildSubtitleOutline, fetchAndCacheSubtitles, searchSubtitleBody } from './subtitles.js';
+import { buildBiliVideoIndex, queryBiliVideoIndex } from './video-index.js';
 
 function readJson(file, fallback) {
   if (!fs.existsSync(file)) return fallback;
@@ -226,7 +227,9 @@ export function createBiliTool({ paths, getConfig, qqToolExec, memoryService, so
         desc: String(view.desc || '').slice(0, 400),
         subtitleLan,
         subtitleOutline,
-        subtitleHint: subtitleOutline.length ? `已缓存字幕（${subtitleLan}），追问细节可调用 bili(action="find", bvid="${bvid}", query="...")` : '该视频无官方字幕或未登录',
+        subtitleHint: subtitleOutline.length
+          ? `已缓存字幕（${subtitleLan}），追问文字调用 bili(action="find", bvid="${bvid}", query="...")；要看演示画面或多次追问可调用 bili(action="video_index", bvid="${bvid}")`
+          : `该视频无官方字幕或未登录；若需查看画面拼图可调用 bili(action="video_index", bvid="${bvid}")`,
         topComments,
         url: `https://www.bilibili.com/video/${bvid}`,
         ...(visionImages.length ? { __visionImages: visionImages } : {}),
@@ -246,6 +249,7 @@ export function createBiliTool({ paths, getConfig, qqToolExec, memoryService, so
           bvid,
           found: true,
           lan: subRes.lan,
+          srtPath: subRes.srtPath || '',
           lines: subRes.body.length,
           outline: buildSubtitleOutline(subRes.body, 300),
           sample: subRes.body.slice(0, Math.min(20, Number(args.limit) || 12)),
@@ -262,6 +266,30 @@ export function createBiliTool({ paths, getConfig, qqToolExec, memoryService, so
         hits,
         outline: hits.length ? undefined : buildSubtitleOutline(subRes.body, 300),
       };
+    }
+
+    if (act === 'video_index') {
+      const bvid = extractBvid(args.bvid || args.url || '');
+      if (!bvid) throw new Error('video_index 需要有效 bvid');
+      return await buildBiliVideoIndex({
+        bvid,
+        cookieHeader: cookie,
+        biliDir: paths.biliDir,
+        refresh: args.refresh === true || args.force === true,
+      });
+    }
+
+    if (act === 'video_query') {
+      const bvid = extractBvid(args.bvid || args.url || '');
+      if (!bvid) throw new Error('video_query 需要有效 bvid');
+      return queryBiliVideoIndex({
+        bvid,
+        biliDir: paths.biliDir,
+        query: args.query || args.q || '',
+        atSec: args.atSec,
+        mode: args.mode || 'auto',
+        limit: Number(args.limit) || 3,
+      });
     }
 
     if (act === 'comments') {

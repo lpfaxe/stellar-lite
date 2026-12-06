@@ -1,26 +1,92 @@
 import { getHelpText, helpTopicsOverview } from './help.js';
 
-const TOOL_SPECS = [
+export const CORE_PINNED_TOOLS = ['tool_help', 'tool_use'];
+export const DEFAULT_FREQUENT_TOOLS = ['tool_help', 'tool_use', 'qq', 'memory', 'media', 'web', 'bili'];
+
+export const TOOL_CATEGORIES = [
+  {
+    id: 'qq',
+    label: 'QQ 工具',
+    desc: 'QQ 消息收发、看图/语音转写/读文件、表情黑话，以及 QQ 空间说说浏览与发布互动',
+  },
+  {
+    id: 'memory',
+    label: '记忆与笔记',
+    desc: 'SQLite 分层记忆库、全端收件箱与主人长文本记事本',
+  },
+  {
+    id: 'media',
+    label: '媒体与文档',
+    desc: '文件柜、PDF 前置体检与分页阅读、音频转写、绘图与图片夹',
+  },
+  {
+    id: 'web',
+    label: '网络与资讯',
+    desc: '安全公网搜索/正文抓取与 RSS 订阅聚合',
+  },
+  {
+    id: 'bili',
+    label: 'B站工具',
+    desc: '搜视频、看懂视频与字幕(.srt)、故事板画面索引追问及互动',
+  },
+  {
+    id: 'town',
+    label: '鱼缸小镇',
+    desc: '鱼缸小镇真实接口查询、位置互动与日志（可选）',
+  },
+  {
+    id: 'system',
+    label: '工具导航',
+    desc: '按大类/子类查询说明书（tool_help）及调用全量扩展工具（tool_use）',
+  },
+];
+
+const BUILTIN_TOOL_SPECS = [
   {
     name: 'tool_help',
-    overview: `tool_help: 按需查询任意工具的参数、动作清单与使用规则（专题：${helpTopicsOverview()}）。`,
-    description: '按需查询任一领域工具的详细动作名、参数与约束规则（list 返回目录，或传 topic）。',
-    actions: ['list', 'qq', 'bili', 'qzone', 'memory', 'notepad', 'media', 'web', 'town', 'rss'],
-    example: '{"topic":"bili"}',
+    category: 'system',
+    subGroup: 'system.help',
+    subLabel: '分层说明书',
+    overview: `tool_help: 按大类或工具名查询详细参数、动作清单与使用规则（专题：${helpTopicsOverview()}）。`,
+    description: '按需查询任一大类或领域工具的详细动作名、参数与约束规则（list 返回完整分层目录，或传 topic）。',
+    actions: ['list', 'tool_use', 'qq', 'qzone', 'bili', 'memory', 'notepad', 'media', 'media_image', 'web', 'town', 'rss'],
+    example: '{"topic":"qq"}',
     parameters: {
       type: 'object',
       properties: {
-        topic: { type: 'string', description: 'qq / bili / qzone / memory / notepad / media / web / town / rss / list' },
+        topic: { type: 'string', description: 'list / tool_use / qq / qzone / bili / memory / notepad / media / media_image / web / town / rss / 任意已注册工具名' },
       },
     },
   },
   {
+    name: 'tool_use',
+    category: 'system',
+    subGroup: 'system.dispatch',
+    subLabel: '全量工具调度器',
+    overview: 'tool_use: 通用分层工具调用入口——突破工具列数量上限，可按 tool + action + params 调用任意未放入常用列的扩展工具（如 qzone / notepad / rss / town 及后续新增工具）。',
+    description: '通用工具调度器（不设上限）。调用前可用 tool_help(topic="<工具名>") 查参数；传 tool、action 与 params 即可执行任意已注册工具。',
+    actions: ['dispatch'],
+    example: '{"tool":"qzone","action":"profile","params":{}}',
+    parameters: {
+      type: 'object',
+      properties: {
+        tool: { type: 'string', description: '目标工具名（如 qzone / notepad / rss / town / 或扩展工具名）' },
+        action: { type: 'string', description: '目标工具的 action 动作名' },
+        params: { type: 'object', description: '传给目标工具的参数对象' },
+      },
+      required: ['tool', 'action'],
+    },
+  },
+  {
     name: 'qq',
-    overview: 'qq: QQ 消息收发（7:3 交错回复、表情+已读+收尾）、看图/读文档附件(.xlsx/.docx/.pdf)/拆转发、表情包收藏查看、通讯录待办。',
-    description: 'QQ 与二代仿真工具网关。常用 action: send, reply_and_finish, snapshot, unread, detail, images, read_file, send_image, wait, mark_read, close, wake_config, active_members, forward, poke, stickers_list, sticker_image, sticker_send, sticker_collect, slang_query, slang_submit, contacts, ask_owner, todo, list_groups, status。',
-    actions: ['send', 'reply_and_finish', 'snapshot', 'unread', 'detail', 'images', 'read_file', 'send_image', 'wait', 'mark_read', 'close', 'wake_config', 'active_members', 'forward', 'poke', 'stickers_list', 'sticker_image', 'sticker_send', 'sticker_collect', 'slang_query', 'slang_submit', 'contacts', 'ask_owner', 'todo', 'list_groups', 'status'],
+    category: 'qq',
+    subGroup: 'qq.chat',
+    subLabel: 'QQ 聊天、媒体与空间分流',
+    overview: 'qq: QQ 消息收发（7:3 交错回复、表情+已读+收尾）、看图/听语音转写(transcribe_audio)/读文档(.xlsx/.docx/.pdf/.mp3)、表情收藏、通讯录待办；并支持通过 qzone_*（如 qzone_post）直接调用同大类下的 QQ 空间说说。',
+    description: 'QQ 与二代仿真工具网关（QQ 工具大类主力入口，支持 qzone_* 转调 QQ 空间）。常用 action: send, reply_and_finish, snapshot, unread, detail, images, read_file, transcribe_audio, send_image, wait, mark_read, close, wake_config, active_members, forward, poke, stickers_list, sticker_image, sticker_send, sticker_collect, slang_query, slang_submit, contacts, ask_owner, todo, list_groups, status, qzone_profile, qzone_list, qzone_post, qzone_react。',
+    actions: ['send', 'reply_and_finish', 'snapshot', 'unread', 'detail', 'images', 'read_file', 'transcribe_audio', 'send_image', 'wait', 'mark_read', 'close', 'wake_config', 'active_members', 'forward', 'poke', 'stickers_list', 'sticker_image', 'sticker_send', 'sticker_collect', 'slang_query', 'slang_submit', 'contacts', 'ask_owner', 'todo', 'list_groups', 'status', 'qzone_profile', 'qzone_list', 'qzone_feeds', 'qzone_post', 'qzone_delete', 'qzone_react'],
     example: '{"action":"reply_and_finish","key":"private:123","token":"<令牌>","messages":["看到了"]}',
-    firstUseNotice: '【QQ 首用提醒】文本输出不会发给对方，必须调 reply_and_finish 或 send；约7成用1条一句说完，3成有转折补充再发2条，私聊回最新一句不传 replyToMessageId；看图用 images(messageId)，收表情可直接传 messageId 给 sticker_collect，读表格/文档调 read_file(messageId)。',
+    firstUseNotice: '【QQ 首用提醒】文本输出不会发给对方，必须调 reply_and_finish 或 send；约7成用1条一句说完，3成有转折补充再发2条，私聊回最新一句不传 replyToMessageId；看图用 images(messageId)，听语音/音频文件用 transcribe_audio(messageId)，收表情可直接传 messageId 给 sticker_collect，读表格/文档调 read_file(messageId)；发说说可调 qq(action="qzone_post", ...) 或 tool_use(tool="qzone", action="post", ...)。',
     parameters: {
       type: 'object',
       properties: {
@@ -57,15 +123,61 @@ const TOOL_SPECS = [
         question: { type: 'string' },
         actionMode: { type: 'string' },
         id: { type: 'string' },
+        language: { type: 'string' },
+        subAction: { type: 'string' },
+        scope: { type: 'string' },
+        uin: { type: 'string' },
+        num: { type: 'number' },
+        image: { type: 'string' },
+        right: { type: 'number' },
+        tid: { type: 'string' },
+        type: { type: 'string' },
+        go: { type: 'boolean' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'qzone',
+    category: 'qq',
+    subGroup: 'qq.qzone',
+    subLabel: 'QQ 空间说说（归属 QQ 大类）',
+    overview: 'qzone（归属 QQ 工具大类 · 空间说说）: 查看 QQ 空间资料/自己与好友说说、图文详情、演练与发布/删除说说、点赞/评论互动。',
+    description: 'QQ 空间真实工具（归属 QQ 工具大类）。action: profile, list, feeds, public_feeds, detail, card, post, delete, react。写操作需传 go: true。',
+    actions: ['profile', 'list', 'feeds', 'public_feeds', 'detail', 'card', 'post', 'delete', 'react'],
+    example: '{"action":"post","text":"今日天气不错","right":4,"go":false}',
+    firstUseNotice: '【空间首用提醒】不主动发说说或评论点赞，仅在主人明确要求时执行，无每日条数限制；仅允许使用合法媒体目录图片，对外文字受隐私闸保护。',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string' },
+        scope: { type: 'string' },
+        uin: { type: 'string' },
+        num: { type: 'number' },
+        text: { type: 'string' },
+        image: { type: 'string' },
+        right: { type: 'number' },
+        targets: { oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }] },
+        tid: { type: 'string' },
+        type: { type: 'string' },
+        cid: { type: 'string' },
+        cuin: { type: 'string' },
+        time: { type: 'number' },
+        withImages: { type: 'boolean' },
+        go: { type: 'boolean' },
+        force: { type: 'boolean' },
       },
       required: ['action'],
     },
   },
   {
     name: 'bili',
-    overview: 'bili: B站完整无 shell 工具（搜视频/推荐/前沿选题/看视频详情与字幕检索/评论互动/动态/记分/收藏三连/私信弹幕/分享到QQ/日报日记）。',
-    description: 'B站平台工具网关（进程内直连，无 shell）。读 action: status, feed, focus, debrief, subtitles, find, link, search, comments, comment_digest, likes, watch_history, my, dynamic_list, fish_guard；写 action（需 go:true 真实发送）: score, comment_post, comment_del, dynamic_post, daily_dynamic, share_dynamic, share_to_qq, fav, triple, dm, danmaku, diary, report。',
-    actions: ['status', 'feed', 'focus', 'debrief', 'subtitles', 'find', 'link', 'search', 'comments', 'comment_digest', 'likes', 'watch_history', 'my', 'dynamic_list', 'fish_guard', 'score', 'comment_post', 'comment_del', 'dynamic_post', 'daily_dynamic', 'share_dynamic', 'share_to_qq', 'fav', 'triple', 'dm', 'danmaku', 'diary', 'report'],
+    category: 'bili',
+    subGroup: 'bili.video',
+    subLabel: 'B站视频与互动',
+    overview: 'bili: B站完整无 shell 工具（搜视频/推荐/前沿选题/看视频详情与字幕(.srt)/故事板画面索引(video_index/video_query)/评论互动/动态/记分/收藏三连/私信弹幕/分享到QQ/日报日记）。',
+    description: 'B站平台工具网关（进程内直连，无 shell）。读 action: status, feed, focus, debrief, subtitles, find, video_index, video_query, link, search, comments, comment_digest, likes, watch_history, my, dynamic_list, fish_guard；写 action（需 go:true 真实发送）: score, comment_post, comment_del, dynamic_post, daily_dynamic, share_dynamic, share_to_qq, fav, triple, dm, danmaku, diary, report。',
+    actions: ['status', 'feed', 'focus', 'debrief', 'subtitles', 'find', 'video_index', 'video_query', 'link', 'search', 'comments', 'comment_digest', 'likes', 'watch_history', 'my', 'dynamic_list', 'fish_guard', 'score', 'comment_post', 'comment_del', 'dynamic_post', 'daily_dynamic', 'share_dynamic', 'share_to_qq', 'fav', 'triple', 'dm', 'danmaku', 'diary', 'report'],
     example: '{"action":"find","bvid":"BV1xx411c7mD","query":"核心架构"}',
     firstUseNotice: '【B站首用提醒】仅在主人明确要求时执行写操作（评论/动态/收藏/三连/私信/弹幕），写操作默认演练（dryRun），确认后再传 go: true 执行；严禁在公开评论或动态里出现主人或自己的真实号码。',
     parameters: {
@@ -95,43 +207,17 @@ const TOOL_SPECS = [
         refresh: { type: 'boolean' },
         go: { type: 'boolean' },
         force: { type: 'boolean' },
+        mode: { type: 'string' },
         socialToken: { type: 'string' },
       },
       required: ['action'],
     },
   },
   {
-    name: 'qzone',
-    overview: 'qzone: QQ 空间资料/自己与好友动态查看、图文详情、演练与发布删改说说、点赞/评论互动。',
-    description: 'QQ 空间真实工具。action: profile, list, feeds, public_feeds, detail, card, post, delete, react。写操作需传 go: true。',
-    actions: ['profile', 'list', 'feeds', 'public_feeds', 'detail', 'card', 'post', 'delete', 'react'],
-    example: '{"action":"post","text":"今日天气不错","right":4,"go":false}',
-    firstUseNotice: '【空间首用提醒】不主动发说说或评论点赞，仅在主人明确要求时执行，无每日条数限制；仅允许使用合法媒体目录图片，对外文字受隐私闸保护。',
-    parameters: {
-      type: 'object',
-      properties: {
-        action: { type: 'string' },
-        scope: { type: 'string' },
-        uin: { type: 'string' },
-        num: { type: 'number' },
-        text: { type: 'string' },
-        image: { type: 'string' },
-        right: { type: 'number' },
-        targets: { oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }] },
-        tid: { type: 'string' },
-        type: { type: 'string' },
-        cid: { type: 'string' },
-        cuin: { type: 'string' },
-        time: { type: 'number' },
-        withImages: { type: 'boolean' },
-        go: { type: 'boolean' },
-        force: { type: 'boolean' },
-      },
-      required: ['action'],
-    },
-  },
-  {
     name: 'memory',
+    category: 'memory',
+    subGroup: 'memory.store',
+    subLabel: 'SQLite 分层记忆与收件箱',
     overview: 'memory: SQLite 分层记忆库（五区/主体页/情景与原话/人物事实/侧写/见闻/话题原文按需检索）及当日全端收件箱读写。',
     description: '记忆库与当日收件箱网关。action: regions, catalog, search, read_topic, promote_topic, pages, read_page, save_page, scenes, read_scene, save_scene, facts_list, fact_save, fact_delete, profiles, profile_save, zone_notes, inbox, inbox_ack, inbox_stats。',
     actions: ['regions', 'catalog', 'search', 'read_topic', 'promote_topic', 'pages', 'read_page', 'save_page', 'scenes', 'read_scene', 'save_scene', 'facts_list', 'fact_save', 'fact_delete', 'profiles', 'profile_save', 'zone_notes', 'inbox', 'inbox_ack', 'inbox_stats'],
@@ -183,8 +269,11 @@ const TOOL_SPECS = [
   },
   {
     name: 'notepad',
-    overview: 'notepad: 主人专用长文本记事本（流程/模板/设定，默认不占上下文，仅主人私聊可用）。',
-    description: '主人长记事本。action: list, search, read, save, update, delete。',
+    category: 'memory',
+    subGroup: 'memory.notepad',
+    subLabel: '主人长记事本（归属记忆与笔记大类）',
+    overview: 'notepad（归属记忆与笔记大类 · 主人记事本）: 主人专用长文本记事本（流程/模板/设定，默认不占上下文，仅主人私聊可用）。',
+    description: '主人长记事本（归属记忆与笔记大类）。action: list, search, read, save, update, delete。',
     actions: ['list', 'search', 'read', 'save', 'update', 'delete'],
     example: '{"action":"list"}',
     parameters: {
@@ -203,9 +292,12 @@ const TOOL_SPECS = [
   },
   {
     name: 'media',
-    overview: 'media: 文件柜列表/读写、万能文档解析(xlsx/docx/pptx/pdf/csv/txt)、数学/思维导图绘图、抖音解析、网页找图、图片夹（存图/看用量/删图）与 Vlog 队列。',
-    description: '媒体、文档与文件柜工具。action: files_list, files_read, files_save, doc_read, pdf_read, diagram_function, diagram_curve, diagram_mindmap, webimg_search, webimg_list, image_list, image_save, image_delete, douyin_read, vlog_status。',
-    actions: ['files_list', 'files_read', 'files_save', 'doc_read', 'pdf_read', 'diagram_function', 'diagram_curve', 'diagram_mindmap', 'webimg_search', 'webimg_list', 'image_list', 'image_save', 'image_delete', 'douyin_read', 'vlog_status'],
+    category: 'media',
+    subGroup: 'media.docs_and_images',
+    subLabel: '文档体检、音频转写、绘图与图片夹',
+    overview: 'media: 文件柜列表/读写、PDF 前置体检与分页读取(pdf_check/pdf_read/doc_read)、音频转写(audio_transcribe/audio_status)、数学/思维导图绘图、抖音解析、网页找图、图片夹与 Vlog 队列。',
+    description: '媒体、文档与文件柜工具。action: files_list, files_read, files_save, pdf_check, doc_read, pdf_read, audio_transcribe, audio_status, diagram_function, diagram_curve, diagram_mindmap, webimg_search, webimg_list, image_list, image_save, image_delete, douyin_read, vlog_status。',
+    actions: ['files_list', 'files_read', 'files_save', 'pdf_check', 'doc_read', 'pdf_read', 'audio_transcribe', 'audio_status', 'diagram_function', 'diagram_curve', 'diagram_mindmap', 'webimg_search', 'webimg_list', 'image_list', 'image_save', 'image_delete', 'douyin_read', 'vlog_status'],
     example: '{"action":"files_list"}',
     parameters: {
       type: 'object',
@@ -218,7 +310,11 @@ const TOOL_SPECS = [
         query: { type: 'string' },
         maxChars: { type: 'number' },
         maxPages: { type: 'number' },
+        startPage: { type: 'number' },
+        endPage: { type: 'number' },
+        samplePages: { type: 'number' },
         maxRows: { type: 'number' },
+        language: { type: 'string' },
         functions: { type: 'array', items: { type: 'object' } },
         curves: { type: 'array', items: { type: 'object' } },
         tree: { type: 'object' },
@@ -232,6 +328,9 @@ const TOOL_SPECS = [
   },
   {
     name: 'web',
+    category: 'web',
+    subGroup: 'web.search',
+    subLabel: '公网搜索与抓取',
     overview: 'web: 安全公网关键词搜索与网页正文抓取（SSRF 与内网地址硬拦截）。',
     description: '公网信息检索。action: search, fetch。',
     actions: ['search', 'fetch'],
@@ -249,9 +348,36 @@ const TOOL_SPECS = [
     },
   },
   {
+    name: 'rss',
+    category: 'web',
+    subGroup: 'web.rss',
+    subLabel: 'RSS 订阅聚合（归属网络与资讯大类）',
+    overview: 'rss（归属网络与资讯大类 · RSS 订阅）: 前沿技术博客/GitHub Releases 等 RSS/Atom 订阅管理与新内容拉取（带 GUID 去重与公网校验）。',
+    description: 'RSS/Atom 订阅聚合工具（归属网络与资讯大类）。action: list_feeds, add_feed, remove_feed, fetch, digest。',
+    actions: ['list_feeds', 'add_feed', 'remove_feed', 'fetch', 'digest'],
+    example: '{"action":"fetch"}',
+    firstUseNotice: '【RSS 首用提醒】订阅拉取受公网 SSRF 防护限制，已自动按 GUID 去重；仅汇报新条目即可。',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string' },
+        url: { type: 'string' },
+        name: { type: 'string' },
+        category: { type: 'string' },
+        id: { type: 'string' },
+        limit: { type: 'number' },
+        markSeen: { type: 'boolean' },
+      },
+      required: ['action'],
+    },
+  },
+  {
     name: 'town',
-    overview: 'town: 鱼缸小镇（默认关闭）。status 看在线与桥接；bonds/lobby/record/receipts/social/week/room/album/events/visits/jingyu/look 只读；act/play/visit/goto/photo/song/social_do/jingyu_do/phone_send/agency/bless/card 真正提交并花钱；建模与画廊要主聊天里的 fishbowl_* 工具。',
-    description: '鱼缸小镇工具（真实接口）。action: status, bonds, lobby, record, receipts, social, week, room, album, events, visits, visit_lines, jingyu, look, isle_static, act, play, visit, goto, signup_cancel, photo, song, social_do, jingyu_do, phone_send, agency, bless, consent, card, photo_rate, look_update；别名 snapshot→status、recall→visits。查任何资料都用 look 且必须带 topic（不带 = 我的）；topic 只能是：我的/地/楼/铺位/店/订单/缺的/统计/镇规/怎么做/我的店/价/地图/样子/田/镇民/住宿/玩的/估价/流水；看玩法与牌桌/游戏店用 topic="玩的"；问某个动作怎么写用 topic="怎么做" 加 verb；再看某条地/店/楼用 spot 或 near；账目用 topic="我的" 加 more={"panel":"流水"}。',
+    category: 'town',
+    subGroup: 'town.world',
+    subLabel: '鱼缸小镇世界',
+    overview: 'town: 鱼缸小镇（默认关闭）。status 看在线与桥接；bonds/lobby/record/receipts/social/week/room/album/events/visits/jingyu/look 只读；act/play/visit/goto/photo/song/social_do/jingyu_do/phone_send/agency/bless/card 真正提交并花钱。',
+    description: '鱼缸小镇工具（真实接口）。action: status, bonds, lobby, record, receipts, social, week, room, album, events, visits, visit_lines, jingyu, look, isle_static, act, play, visit, goto, signup_cancel, photo, song, social_do, jingyu_do, phone_send, agency, bless, consent, card, photo_rate, look_update；别名 snapshot→status、recall→visits。',
     actions: ['status', 'bonds', 'lobby', 'record', 'receipts', 'social', 'week', 'room', 'album', 'events', 'visits', 'visit_lines', 'jingyu', 'look', 'isle_static', 'act', 'play', 'visit', 'goto', 'signup_cancel', 'photo', 'song', 'social_do', 'jingyu_do', 'phone_send', 'agency', 'bless', 'consent', 'card', 'photo_rate', 'look_update'],
     example: '{"action":"lobby"}',
     parameters: {
@@ -285,83 +411,234 @@ const TOOL_SPECS = [
       required: ['action'],
     },
   },
-  {
-    name: 'rss',
-    overview: 'rss: 前沿技术博客/GitHub Releases 等 RSS/Atom 订阅管理与新内容拉取（带 GUID 去重与公网校验）。',
-    description: 'RSS/Atom 订阅聚合工具。action: list_feeds, add_feed, remove_feed, fetch, digest。',
-    actions: ['list_feeds', 'add_feed', 'remove_feed', 'fetch', 'digest'],
-    example: '{"action":"fetch"}',
-    firstUseNotice: '【RSS 首用提醒】订阅拉取受公网 SSRF 防护限制，已自动按 GUID 去重；仅汇报新条目即可。',
-    parameters: {
-      type: 'object',
-      properties: {
-        action: { type: 'string' },
-        url: { type: 'string' },
-        name: { type: 'string' },
-        category: { type: 'string' },
-        id: { type: 'string' },
-        limit: { type: 'number' },
-        markSeen: { type: 'boolean' },
-      },
-      required: ['action'],
-    },
-  },
 ];
+
+function cloneSpec(s) {
+  return {
+    ...s,
+    actions: Array.isArray(s.actions) ? [...s.actions] : [],
+    parameters: s.parameters ? JSON.parse(JSON.stringify(s.parameters)) : { type: 'object', properties: {} },
+  };
+}
 
 export class ToolRegistry {
   constructor({ getConfig, handlers = {} }) {
     this.getConfig = getConfig;
-    this.handlers = handlers;
-  }
-
-  specs() {
-    return TOOL_SPECS;
+    this.handlers = { ...handlers };
+    this._categories = TOOL_CATEGORIES.map((c) => ({ ...c }));
+    this._specs = BUILTIN_TOOL_SPECS.map(cloneSpec);
   }
 
   /**
-   * 为保证模型 KV-Cache 前缀绝对稳定，始终返回固定长度的 9 个统一网关工具 Schema；
-   * 若某工具在配置里被关闭，也在 overview 与执行期拦截说明，避免增删工具名击穿缓存。
+   * 动态注册新工具（不设总数上限）：可指定既有 category（如 qq / bili / media）或新建大类。
+   */
+  registerTool(spec, handler) {
+    if (!spec || typeof spec !== 'object' || !String(spec.name || '').trim()) {
+      throw new Error('registerTool 需要有效的 spec.name');
+    }
+    if (typeof handler !== 'function') {
+      throw new Error(`registerTool(${spec.name}) 需要传入执行函数 handler`);
+    }
+    const name = String(spec.name).trim();
+    if (CORE_PINNED_TOOLS.includes(name)) {
+      throw new Error(`保留工具名 ${name} 不允许覆盖`);
+    }
+    const catId = String(spec.category || 'other').trim() || 'other';
+    if (!this._categories.some((c) => c.id === catId)) {
+      this._categories.push({
+        id: catId,
+        label: String(spec.categoryLabel || catId),
+        desc: String(spec.categoryDesc || `扩展工具大类：${catId}`),
+      });
+    }
+    const normalized = cloneSpec({
+      category: catId,
+      subGroup: String(spec.subGroup || `${catId}.${name}`),
+      subLabel: String(spec.subLabel || name),
+      overview: String(spec.overview || `${name}: ${spec.description || '扩展工具'}`),
+      description: String(spec.description || spec.overview || name),
+      actions: Array.isArray(spec.actions) ? spec.actions : [],
+      example: String(spec.example || ''),
+      firstUseNotice: String(spec.firstUseNotice || ''),
+      parameters: spec.parameters || { type: 'object', properties: { action: { type: 'string' } }, required: ['action'] },
+      ...spec,
+      name,
+    });
+    const idx = this._specs.findIndex((s) => s.name === name);
+    if (idx >= 0) this._specs[idx] = normalized;
+    else this._specs.push(normalized);
+    this.handlers[name] = handler;
+    return normalized;
+  }
+
+  specs() {
+    return this._specs;
+  }
+
+  allToolNames() {
+    return this._specs.map((s) => s.name);
+  }
+
+  frequentToolNames() {
+    const cfgFreq = this.getConfig()?.tools?.frequent;
+    const base = Array.isArray(cfgFreq) && cfgFreq.length ? cfgFreq : DEFAULT_FREQUENT_TOOLS;
+    const valid = new Set(this._specs.map((s) => s.name));
+    const picked = [];
+    for (const pinned of CORE_PINNED_TOOLS) {
+      if (valid.has(pinned) && !picked.includes(pinned)) picked.push(pinned);
+    }
+    for (const raw of base) {
+      const name = String(raw || '').trim();
+      if (valid.has(name) && !picked.includes(name)) picked.push(name);
+    }
+    return picked;
+  }
+
+  isFrequent(name) {
+    return this.frequentToolNames().includes(String(name || ''));
+  }
+
+  isToolEnabled(name) {
+    const cfg = this.getConfig?.() || {};
+    const enabledMap = cfg.tools?.enabled || {};
+    if (CORE_PINNED_TOOLS.includes(name)) return true;
+    if (name === 'town' && cfg.town?.enabled === false) return false;
+    return enabledMap[name] !== false;
+  }
+
+  /**
+   * 仅把「常用工具列」作为直接 function tool 暴露给模型，兼顾 KV-Cache 前缀稳定性；
+   * 未放入常用列的工具仍全部存在于分级目录中，可通过 tool_use(tool, action, params) 或大类转调按需调用，总数不设上限。
    */
   openAiTools() {
-    return TOOL_SPECS.map((s) => ({
-      type: 'function',
-      function: {
+    const specMap = new Map(this._specs.map((s) => [s.name, s]));
+    return this.frequentToolNames()
+      .map((name) => specMap.get(name))
+      .filter(Boolean)
+      .map((s) => ({
+        type: 'function',
+        function: {
+          name: s.name,
+          description: s.description,
+          parameters: s.parameters,
+        },
+      }));
+  }
+
+  catalog() {
+    const freqSet = new Set(this.frequentToolNames());
+    const catMap = new Map(this._categories.map((c) => [c.id, { ...c, tools: [] }]));
+    for (const s of this._specs) {
+      const catId = s.category || 'other';
+      if (!catMap.has(catId)) {
+        catMap.set(catId, { id: catId, label: catId, desc: '', tools: [] });
+      }
+      catMap.get(catId).tools.push({
         name: s.name,
+        category: catId,
+        subGroup: s.subGroup || `${catId}.${s.name}`,
+        subLabel: s.subLabel || s.name,
+        overview: s.overview,
         description: s.description,
-        parameters: s.parameters,
-      },
-    }));
+        actions: Array.isArray(s.actions) ? [...s.actions] : [],
+        example: s.example || '',
+        frequent: freqSet.has(s.name),
+        core: CORE_PINNED_TOOLS.includes(s.name),
+        enabled: this.isToolEnabled(s.name),
+      });
+    }
+    return {
+      unlimited: true,
+      totalTools: this._specs.length,
+      frequentCount: freqSet.size,
+      frequent: [...freqSet],
+      categories: [...catMap.values()].filter((c) => c.tools.length > 0),
+    };
   }
 
   overviewText() {
-    const enabled = this.getConfig()?.tools?.enabled || {};
-    return TOOL_SPECS.map((s) => {
-      const off = enabled[s.name] === false ? ' [已停用]' : '';
-      return `- ${s.overview}${off}`;
-    }).join('\n');
+    const cat = this.catalog();
+    const lines = [];
+    lines.push('【常用工具列（可直接按工具名调用，前缀固定）】');
+    for (const group of cat.categories) {
+      const freqTools = group.tools.filter((t) => t.frequent);
+      if (!freqTools.length) continue;
+      lines.push(`◆ ${group.label}（${group.id}）：`);
+      for (const t of freqTools) {
+        const off = t.enabled ? '' : ' [已停用]';
+        lines.push(`  - ${t.overview}${off}`);
+      }
+    }
+
+    const extTools = [];
+    for (const group of cat.categories) {
+      for (const t of group.tools) {
+        if (!t.frequent) extTools.push({ group, tool: t });
+      }
+    }
+    if (extTools.length) {
+      lines.push('');
+      lines.push('【扩展分层工具目录（工具数量不设上限 · 需先用 tool_help(topic) 查参，再用 tool_use(tool, action, params) 调用）】');
+      for (const group of cat.categories) {
+        const items = group.tools.filter((t) => !t.frequent);
+        if (!items.length) continue;
+        lines.push(`◆ ${group.label}（${group.id}）：`);
+        for (const t of items) {
+          const off = t.enabled ? '' : ' [已停用]';
+          lines.push(`  - [${t.subLabel}] ${t.name}: ${t.overview}${off}`);
+        }
+      }
+    }
+    return lines.join('\n');
   }
 
   firstUseNotice(name) {
-    return TOOL_SPECS.find((s) => s.name === name)?.firstUseNotice || '';
+    return this._specs.find((s) => s.name === name)?.firstUseNotice || '';
   }
 
   async execute(name, args = {}, ctx = {}) {
     if (name === 'tool_help') {
-      return getHelpText(args?.topic);
+      return getHelpText(args?.topic, this.catalog());
     }
-    const enabled = this.getConfig()?.tools?.enabled || {};
-    if (enabled[name] === false) {
+
+    if (name === 'tool_use') {
+      const target = String(args?.tool || '').trim();
+      if (!target) throw new Error('tool_use 需要指定目标工具名 tool');
+      if (target === 'tool_use') throw new Error('tool_use 不能递归调用自身');
+      if (target === 'tool_help') return getHelpText(args?.params?.topic || args?.topic || args?.action, this.catalog());
+      const { tool: _t, params, ...rest } = args || {};
+      const mergedArgs = {
+        ...(params && typeof params === 'object' ? params : {}),
+        ...rest,
+      };
+      if (args?.action && !mergedArgs.action) mergedArgs.action = args.action;
+      return await this.execute(target, mergedArgs, ctx);
+    }
+
+    // 分层兼容：qq 大类可直接转调 qq.qzone（例如 qq(action="qzone_post") 或 qq(action="qzone", subAction="post")）
+    if (name === 'qq') {
+      const act = String(args?.action || '').trim().toLowerCase();
+      if (act === 'qzone' || act.startsWith('qzone_')) {
+        const subAct = act === 'qzone'
+          ? String(args?.subAction || 'list').trim()
+          : act.slice('qzone_'.length);
+        const { subAction: _sa, ...rest } = args || {};
+        return await this.execute('qzone', { ...rest, action: subAct }, ctx);
+      }
+    }
+
+    if (!this.isToolEnabled(name)) {
       throw new Error(`工具「${name}」已在控制台配置中停用`);
     }
     const fn = this.handlers[name];
     if (typeof fn !== 'function') {
-      throw new Error(`未注册的工具：${name}。可选工具：${TOOL_SPECS.map((s) => s.name).join(', ')}`);
+      throw new Error(`未注册的工具：${name}。可通过 tool_help(topic="list") 查看全部分层工具（当前共 ${this._specs.length} 个）。`);
     }
     try {
       return await fn(args || {}, ctx);
     } catch (err) {
       const msg = String(err?.message ?? err);
-      const spec = TOOL_SPECS.find((s) => s.name === name);
+      const spec = this._specs.find((s) => s.name === name);
       if (spec && /未知|缺少|需要/.test(msg)) {
         const hint = spec.actions?.length
           ? `\n[自纠提示] 可用 action: ${spec.actions.join(', ')}${spec.example ? ` | 示例参数: ${spec.example}` : ''}`

@@ -146,14 +146,18 @@ await testCase('1. 安全底座与 SSRF 防护判据', async () => {
   assert.equal(bad.ok, false);
 });
 
-await testCase('2. 四件套上下文、KV-Cache 前缀不变性、10 工具与隐私隔离', async () => {
+await testCase('2. 四件套上下文、KV-Cache 前缀不变性、常用工具列与隐私隔离', async () => {
   app.memoryService.saveFact({ ownerId: '10001', kind: 'address', label: '住址', text: '住在秘密基地A', privacy: 'secret', weight: 5 });
   app.memoryService.saveFact({ ownerId: '10001', kind: 'like', label: '爱好', text: '喜欢星露谷物语', privacy: 'normal', weight: 4 });
 
   const s1 = buildStaticSystemPrompt({ paths: app.paths, cfg: app.getConfig(), toolOverviewText: app.registry.overviewText() });
   const s2 = buildStaticSystemPrompt({ paths: app.paths, cfg: app.getConfig(), toolOverviewText: app.registry.overviewText() });
   assert.equal(s1.systemText, s2.systemText, 'System 前缀跨轮次必须逐字节一致');
-  assert.equal(app.registry.openAiTools().length, 10, '工具表必须严格为 10 个统一网关（含 rss）');
+  const openNames = app.registry.openAiTools().map((t) => t.function.name);
+  assert.deepEqual(openNames, app.registry.frequentToolNames(), 'openAiTools 必须与常用工具列一一对应');
+  assert.equal(openNames.includes('tool_help'), true);
+  assert.equal(openNames.includes('tool_use'), true);
+  assert.equal(app.registry.allToolNames().length >= 11, true, '分层总目录应包含全部内置+扩展工具');
 
   const ownerTurn = buildEventUserTurn({
     cfg: app.getConfig(),
@@ -315,6 +319,7 @@ await testCase('7. SQLite 记忆库写入、切分与做梦回调', async () => 
   let dreamCalled = false;
   const maint = await app.memoryService.runMaintenance({
     runDreamJob: true,
+    window: { hour: 0, minute: 0 },
     ask: async () => { dreamCalled = true; return '{}'; },
   });
   assert.equal(maint.ok, true);
@@ -631,7 +636,7 @@ await testCase('10. OneBot 多号隔离 (targetUin) 与 allowAllWhenEmpty=false 
   const obSrv = http.createServer(async (req, res) => {
     res.writeHead(200, { 'content-type': 'application/json' });
     if (req.url === '/get_login_info') {
-      res.end(JSON.stringify({ status: 'ok', retcode: 0, data: { user_id: 2700564690, nickname: 'Cetus' } }));
+      res.end(JSON.stringify({ status: 'ok', retcode: 0, data: { user_id: 1000000003, nickname: 'Cetus' } }));
     } else if (req.url === '/get_status') {
       res.end(JSON.stringify({ status: 'ok', retcode: 0, data: { online: true, good: true } }));
     } else {
@@ -641,11 +646,11 @@ await testCase('10. OneBot 多号隔离 (targetUin) 与 allowAllWhenEmpty=false 
   await new Promise((r) => obSrv.listen(0, '127.0.0.1', r));
   const obPort = obSrv.address().port;
   try {
-    const matchCfg = { snowluma: { enabled: true, targetUin: '2700564690', httpUrl: `http://127.0.0.1:${obPort}`, httpToken: 'tk1' } };
+    const matchCfg = { snowluma: { enabled: true, targetUin: '1000000003', httpUrl: `http://127.0.0.1:${obPort}`, httpToken: 'tk1' } };
     const obMatch = new OneBotClient(() => matchCfg);
     const st1 = await obMatch.checkLoginStatus({ fresh: true });
     assert.equal(st1.loggedIn, true);
-    assert.equal(st1.uin, '2700564690');
+    assert.equal(st1.uin, '1000000003');
     assert.equal(st1.nickname, 'Cetus');
 
     const mismatchCfg = { snowluma: { enabled: true, targetUin: '1000000002', httpUrl: `http://127.0.0.1:${obPort}`, httpToken: 'tk1' } };
@@ -658,7 +663,7 @@ await testCase('10. OneBot 多号隔离 (targetUin) 与 allowAllWhenEmpty=false 
       getConfig: () => ({
         ownerQQ: '1000000001',
         selfName: 'Cetus',
-        snowluma: { enabled: true, targetUin: '2700564690' },
+        snowluma: { enabled: true, targetUin: '1000000003' },
         qq: { enabled: true, allowAllWhenEmpty: false, allowPrivates: [], allowGroups: [] },
       }),
       socialStore: app.socialStore,
@@ -667,7 +672,7 @@ await testCase('10. OneBot 多号隔离 (targetUin) 与 allowAllWhenEmpty=false 
       eventBus: app.eventBus,
       logger: app.logger,
     });
-    wsTrig.selfId = '2700564690';
+    wsTrig.selfId = '1000000003';
     wsTrig.ingestEvent = async (m) => { ingested.push(m); return { woken: true }; };
 
     // 非主人私聊应被忽略
@@ -1001,11 +1006,11 @@ await testCase('16. Windows 系统进程托管与 Watchdog 契约校验', async 
   const { isStellarLiteProcessCmd, computeBackoffMs, shouldStopByFlag } = await import('./keepalive-watchdog.mjs');
   const { getAutostartStatus } = await import('./service-ctl.mjs');
 
-  assert.equal(isStellarLiteProcessCmd('"C:\\Program Files\\nodejs\\node.exe" D:\\桌面\\AGY\\stellar-lite\\index.js'), true);
-  assert.equal(isStellarLiteProcessCmd('node D:/桌面/AGY/stellar-lite/scripts/keepalive-watchdog.mjs'), true);
-  assert.equal(isStellarLiteProcessCmd('node d:\\桌面\\Dsh\\Robot\\stellar\\index.js'), false, '绝不误匹配原版 Stellar');
+  assert.equal(isStellarLiteProcessCmd('"C:\\Program Files\\nodejs\\node.exe" C:\\Apps\\stellar-lite\\index.js'), true);
+  assert.equal(isStellarLiteProcessCmd('node C:/Apps/stellar-lite/scripts/keepalive-watchdog.mjs'), true);
+  assert.equal(isStellarLiteProcessCmd('node C:\\Apps\\legacy-bot\\index.js'), false, '绝不误匹配原版 Stellar');
   assert.equal(isStellarLiteProcessCmd('node D:\\SnowLuma\\index.js'), false, '绝不误匹配 SnowLuma');
-  assert.equal(isStellarLiteProcessCmd('node d:\\桌面\\Dsh\\Robot\\stellar-publish\\index.js'), false);
+  assert.equal(isStellarLiteProcessCmd('node C:\\Apps\\legacy-bot-publish\\index.js'), false);
 
   const now = Date.now();
   assert.equal(computeBackoffMs([now - 5000, now - 2000], { now }), 3000);
@@ -1130,11 +1135,11 @@ await testCase('17. QQ 通讯录一键同步、白名单开关与失败路径透
 
 await testCase('18. 聊天限制：AI 账号互呛止损、主人豁免、小时/日上限与入队计数', async () => {
   const base = new Date(2026, 11, 5, 23, 0, 0).getTime();
-  const g = normalizeChatGuard({ maxRepliesPerHour: 0, maxRepliesPerDay: -3, botPeers: [1000000002, ' 2700564690 ', ''], botMaxRepliesPerHour: 999 });
+  const g = normalizeChatGuard({ maxRepliesPerHour: 0, maxRepliesPerDay: -3, botPeers: [1000000002, ' 1000000003 ', ''], botMaxRepliesPerHour: 999 });
   assert.equal(g.maxRepliesPerHour, 1);
   assert.equal(g.maxRepliesPerDay, 1);
   assert.equal(g.botMaxRepliesPerHour, 100);
-  assert.deepEqual(g.botPeers, ['1000000002', '2700564690']);
+  assert.deepEqual(g.botPeers, ['1000000002', '1000000003']);
 
   const guardCfg = { botPeers: ['1000000002'], botMaxRepliesPerHour: 3, botMinGapMs: 120000 };
   assert.equal(evaluateChatGuard({ key: 'private:1000000002', times: [], now: base, guard: guardCfg }).allowed, true);
@@ -1361,7 +1366,7 @@ await testCase('21. SEC-1：allowAllWhenEmpty 默认关闭、非主人私聊不�
     getConfig: () => ({
       ownerQQ: '1000000001',
       selfName: 'Cetus',
-      snowluma: { enabled: true, targetUin: '2700564690' },
+      snowluma: { enabled: true, targetUin: '1000000003' },
       qq: { enabled: true, allowPrivates: [], allowGroups: [] },
     }),
     socialStore: app.socialStore,
@@ -1370,7 +1375,7 @@ await testCase('21. SEC-1：allowAllWhenEmpty 默认关闭、非主人私聊不�
     eventBus: { enqueue: async (t) => ({ ok: true, task: t }) },
     logger: app.logger,
   });
-  wsStrict.selfId = '2700564690';
+  wsStrict.selfId = '1000000003';
   wsStrict.ingestEvent = async (m) => { ingested.push(m); return { woken: true }; };
   await wsStrict._handleFrame(JSON.stringify({ post_type: 'message', message_type: 'private', user_id: 99887766, message: 'hi' }));
   assert.equal(ingested.length, 0, '未配置 allowAllWhenEmpty 时必须默认拦截陌生人私聊');
@@ -1381,7 +1386,7 @@ await testCase('21. SEC-1：allowAllWhenEmpty 默认关闭、非主人私聊不�
     getConfig: () => ({
       ownerQQ: '1000000001',
       selfName: 'Cetus',
-      snowluma: { enabled: true, targetUin: '2700564690' },
+      snowluma: { enabled: true, targetUin: '1000000003' },
       qq: { enabled: true, debounceMs: 0, allowAllWhenEmpty: false, allowPrivates: ['99887766'], allowGroups: [] },
     }),
     socialStore: app.socialStore,
@@ -1390,7 +1395,7 @@ await testCase('21. SEC-1：allowAllWhenEmpty 默认关闭、非主人私聊不�
     eventBus: { enqueue: async (t) => { enqueuedTasks.push(t); return { ok: true }; } },
     logger: app.logger,
   });
-  wsAllow.selfId = '2700564690';
+  wsAllow.selfId = '1000000003';
   await wsAllow.ingestEvent({ key: 'private:99887766', userId: '99887766', sender: '好友', plain: '在吗', isOwner: false });
   assert.equal(enqueuedTasks.length, 1);
   assert.equal(enqueuedTasks[0].trusted, false, '非主人私聊严禁自动授予 trusted');
@@ -1891,10 +1896,10 @@ await testCase('30. 统一收件箱存储：幂等去重/点赞聚合、重启�
   const now = Date.now();
   const rOwner = store.ingest({
     source: 'qq',
-    channelKey: 'private:3025145051',
+    channelKey: 'private:1000000001',
     kind: 'msg',
     dedupKey: 'qq:m-owner-1',
-    senderId: '3025145051',
+    senderId: '1000000001',
     senderName: '主人',
     summary: '主人私密交代：密码线索别在群里说',
     audience: 'owner',
@@ -1905,7 +1910,7 @@ await testCase('30. 统一收件箱存储：幂等去重/点赞聚合、重启�
 
   const rDup = store.ingest({
     source: 'qq',
-    channelKey: 'private:3025145051',
+    channelKey: 'private:1000000001',
     kind: 'msg',
     dedupKey: 'qq:m-owner-1',
     senderName: '主人',
@@ -1998,7 +2003,7 @@ await testCase('30. 统一收件箱存储：幂等去重/点赞聚合、重启�
   assert.equal(groupSnap.text.includes('密码线索别在群里说'), false, '群聊快照绝不能泄露主人私聊条目');
   assert.equal(groupSnap.text.includes('待顺口转告主人'), false, '群聊快照不能出现转告主人清单');
 
-  const ownerSnap = reloaded.getSnapshot({ now, audience: 'owner', conversationKey: 'private:3025145051' });
+  const ownerSnap = reloaded.getSnapshot({ now, audience: 'owner', conversationKey: 'private:1000000001' });
   assert.ok(ownerSnap.text.includes('密码线索别在群里说'));
   assert.ok(ownerSnap.text.includes('待顺口转告主人'));
 
@@ -2012,8 +2017,9 @@ await testCase('30. 统一收件箱存储：幂等去重/点赞聚合、重启�
 });
 
 await testCase('31. 收件箱四端联动、防注入降权批处理、memory 工具扩展与控制台 API 端到端', async () => {
-  // 严格守住 10 个静态网关工具上限
-  assert.equal(app.registry.openAiTools().length, 10, '必须保持 10 个静态网关工具不膨胀');
+  // 常用工具列固定且全量目录开放扩展
+  assert.equal(app.registry.openAiTools().length, app.registry.frequentToolNames().length);
+  assert.equal(app.registry.allToolNames().length >= 11, true);
 
   // Qzone 增量轮询：首次建基线，第二次采集点赞聚合与新评论
   const q1 = await app.scheduler.pollQzoneWatch({
@@ -2032,7 +2038,7 @@ await testCase('31. 收件箱四端联动、防注入降权批处理、memory �
   // 非主人群聊看收件箱看不到主人条目，且禁调 inbox_ack
   app.inboxStore.ingest({
     source: 'qq',
-    channelKey: 'private:3025145051',
+    channelKey: 'private:1000000001',
     kind: 'msg',
     dedupKey: 'qq:priv-secret-t31',
     senderName: '主人',
@@ -2309,6 +2315,508 @@ await testCase('32. 安全评估回归：密钥脱敏、文件读取红线、图
   assert.equal(validateRemoteDir('/opt/stellar-lite'), '/opt/stellar-lite');
   for (const badDir of ['/opt/a; rm -rf /', '/opt/../etc', '/opt/a\nb', 'relative/path', '']) {
     assert.throws(() => validateRemoteDir(badDir), (err) => err.code === 'maint.bad-remote-dir');
+  }
+});
+
+await testCase('33. 调度器挂起任务失败指数退避：防止模型故障时每 30 秒风暴重试', async () => {
+  const { LiteScheduler } = await import('../triggers/scheduler.js');
+  let dreamCalls = 0;
+  let shouldFail = true;
+  const fakeMemory = {
+    runMaintenance: async () => {
+      dreamCalls += 1;
+      if (shouldFail) throw new Error('upstream fetch failed');
+      return { dream: { ok: true }, profile: { ok: true } };
+    },
+  };
+  const fakeInbox = {
+    stats: () => ({}),
+    archiveDayToMemory: async () => ({ ok: true }),
+    pruneOldFiles: () => {},
+  };
+  const sched = new LiteScheduler({
+    paths: app.paths,
+    getConfig: () => ({
+      proactive: { enabled: false },
+      memory: { worker: true, model: true, window: { hour: 6, minute: 35, days: 3 }, profile: { hour: 7, minute: 0 } },
+      inbox: { enabled: true, archiveHour: 23, archiveMinute: 30 },
+    }),
+    eventBus: { isStopped: () => false, enqueue: async () => ({ ok: true }) },
+    outbox: { flush: async () => {} },
+    onebot: {},
+    memoryService: fakeMemory,
+    inboxStore: fakeInbox,
+    biliTool: null,
+    rssStore: null,
+    askDream: async () => '{}',
+    logger: app.logger,
+  });
+
+  // 设在 08:00 触发当天首次 dream+profile，失败一次应设置 >=2min 退避
+  const baseMs = new Date(2026, 11, 6, 8, 0, 0).getTime();
+  await sched.tick(baseMs);
+  assert.equal(dreamCalls, 1);
+  assert.equal(sched.pendingDream, true);
+  assert.equal(sched.maintNextRetryAt >= baseMs + 120_000, true, '首次失败后至少退避 2 分钟');
+
+  // 30 秒与 90 秒后轮询绝不应再狂轰上游
+  await sched.tick(baseMs + 30_000);
+  await sched.tick(baseMs + 90_000);
+  assert.equal(dreamCalls, 1, '退避窗口内不应重复触发 runMaintenance');
+
+  // 超过 2 分钟退避窗口后恢复重试并成功后清零退避
+  shouldFail = false;
+  await sched.tick(baseMs + 125_000);
+  assert.equal(dreamCalls, 2);
+  assert.equal(sched.pendingDream, false);
+  assert.equal(sched.maintNextRetryAt, 0);
+});
+
+await testCase('34. QQ 语音/音频文件转写与配置脱敏（get_record_text / WAV+ASR / read_file 路由）', async () => {
+  const { parseOneBotMessage } = await import('../triggers/qq-ws.js');
+  const { createQqTool } = await import('../tools/qq/index.js');
+  const { createMediaTool } = await import('../tools/media/index.js');
+  const { SocialV2Store } = await import('../core/social-v2/store.js');
+  const { redactConfig } = await import('../core/config.js');
+  const { isSilkBuffer, isWavBuffer, voiceGatewayCandidates } = await import('../tools/media/audio-transcribe.js');
+
+  const parsedSeg = parseOneBotMessage([
+    { type: 'record', data: { file: 'abc.amr', file_id: 'rec_1', url: 'https://cdn.example/abc.amr?k=1' } },
+    { type: 'file', data: { name: 'voice-memo.mp3', file_id: 'f_mp3', busid: 102, file_hash: 'deadbeef' } },
+  ]);
+  assert.equal(parsedSeg.records.length, 1);
+  assert.equal(parsedSeg.records[0].fileId, 'rec_1');
+  assert.equal(parsedSeg.files[0].busid, 102);
+  assert.equal(parsedSeg.files[0].fileHash, 'deadbeef');
+  assert.equal(parsedSeg.plain.includes('[语音]'), true);
+  assert.equal(parsedSeg.plain.includes('[文件: voice-memo.mp3]'), true);
+
+  const parsedCq = parseOneBotMessage('[CQ:record,file=foo.amr,id=r2]');
+  assert.equal(parsedCq.records.length, 1);
+  assert.equal(parsedCq.records[0].fileId, 'r2');
+
+  assert.equal(isSilkBuffer(Buffer.from('\x02#!SILK_V3abc')), true);
+  assert.equal(isWavBuffer(Buffer.from('RIFF\x24\x00\x00\x00WAVEfmt ')), true);
+  assert.deepEqual(voiceGatewayCandidates({ fileId: 'f1', file: 'dir/sub/f2.amr', url: 'https://a.com/x/f3.amr?x=1' }), ['f1', 'f2.amr', 'f3.amr']);
+  assert.deepEqual(voiceGatewayCandidates({ fileId: '../evil/path', file: 'clean.amr' }), ['clean.amr']);
+
+  // Mock OpenAI-compatible HTTP ASR 服务
+  let asrHits = 0;
+  const mockAsr = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      asrHits += 1;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ text: '测试转写：今晚记得带伞' }));
+    });
+  });
+  await new Promise((r) => mockAsr.listen(0, '127.0.0.1', r));
+  const asrPort = mockAsr.address().port;
+
+  try {
+    const audioDir = path.join(tmpRoot, 'audio-test-data');
+    const audioPaths = {
+      dataDir: audioDir,
+      stateDir: path.join(audioDir, 'state'),
+      mediaDir: path.join(audioDir, 'media'),
+      filesDir: path.join(audioDir, 'files'),
+    };
+    fs.mkdirSync(audioPaths.stateDir, { recursive: true });
+    fs.mkdirSync(audioPaths.mediaDir, { recursive: true });
+    fs.mkdirSync(audioPaths.filesDir, { recursive: true });
+
+    const store = new SocialV2Store(audioPaths.stateDir);
+    const key = 'private:10086';
+    const st = store.get(key);
+    store.appendInbound(key, {
+      messageId: 'msg-voice-1',
+      userId: '10086',
+      sender: '测试好友',
+      plain: '[语音]',
+      records: [{ file: 'v1.amr', fileId: 'v1.amr' }],
+    });
+    assert.equal(st.recentMessages[0].records.length, 1);
+
+    const wavDummy = Buffer.from('RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x80\x3e\x00\x00\x00\x7d\x00\x00\x02\x00\x10\x00data\x00\x00\x00\x00', 'latin1');
+    const mp3Dummy = Buffer.from('ID3\x03\x00\x00\x00\x00\x00\x00dummy-mp3-frame', 'latin1');
+    const mp3DataUrl = `base64://${mp3Dummy.toString('base64')}`;
+
+    store.appendInbound(key, {
+      messageId: 'msg-mp3-1',
+      userId: '10086',
+      sender: '测试好友',
+      plain: '[文件: song.mp3]',
+      files: [{ name: 'song.mp3', fileId: 'mp3_id_1', url: mp3DataUrl }],
+    });
+
+    let cfgObj = {
+      selfName: 'Cetus',
+      snowluma: { enabled: true },
+      audio: { enabled: true, maxBytes: 10 * 1024 * 1024, maxKeepFiles: 80, asr: { baseUrl: '', apiKey: '', model: 'SenseVoiceSmall', language: 'zh' } },
+    };
+    let gwText = '网关直接识别：你好世界';
+    const fakeOnebot = {
+      getRecordText: async () => (gwText ? { text: gwText } : { text: '' }),
+      getRecord: async () => ({ base64: wavDummy.toString('base64') }),
+      getPrivateFileUrl: async () => ({ url: mp3DataUrl }),
+      getGroupFileUrl: async () => ({ url: mp3DataUrl }),
+      getMsg: async () => null,
+    };
+    const qqExec = createQqTool({
+      paths: audioPaths,
+      getConfig: () => cfgObj,
+      socialStore: store,
+      waitQueue: { wait: async () => ({ ok: true }) },
+      stickers: { search: () => [], list: () => [] },
+      slang: { query: () => [] },
+      memoryService: null,
+      onebot: fakeOnebot,
+      outboxPush: () => {},
+    });
+
+    // 1) QQ 语音走 get_record_text
+    const vRes = await qqExec({ action: 'transcribe_audio', key, token: st.agentToken, messageId: 'msg-voice-1' });
+    assert.equal(vRes.ok, true);
+    assert.equal(vRes.provider, 'snowluma:get_record_text');
+    assert.equal(vRes.text, '网关直接识别：你好世界');
+
+    // 2) 未配置 audio.asr 时，mp3 返回清晰可行动 hint 并先存盘
+    const unconfRes = await qqExec({ action: 'read_file', key, token: st.agentToken, messageId: 'msg-mp3-1' });
+    assert.equal(unconfRes.ok, false);
+    assert.equal(unconfRes.code, 'audio.asr_not_configured');
+    assert.ok(unconfRes.hint.includes('audio.asr'));
+    assert.equal(fs.existsSync(unconfRes.savedFile), true);
+
+    // 3) 配置 HTTP ASR 后：QQ 语音回退 get_record(wav)+ASR，mp3 走 read_file 自动转写
+    gwText = '';
+    cfgObj.audio.asr = { baseUrl: `http://127.0.0.1:${asrPort}/v1`, apiKey: 'sk-asr-secret-9999', model: 'SenseVoiceSmall', language: 'zh' };
+    const red = redactConfig(cfgObj);
+    assert.equal(red.audio.asr.apiKey.includes('9999'), false, 'audio.asr.apiKey 必须被 redactConfig 脱敏');
+
+    // 裸 SILK 语音自动经网关转 WAV 后转写
+    store.appendInbound(key, {
+      messageId: 'msg-silk-1',
+      userId: '10086',
+      sender: '测试好友',
+      plain: '[语音]',
+      records: [{ file: 's1.amr', fileId: 's1.amr' }],
+    });
+    const silkFake = {
+      ...fakeOnebot,
+      getRecord: async () => ({ base64: wavDummy.toString('base64') }),
+    };
+    const qqExec2 = createQqTool({
+      paths: audioPaths,
+      getConfig: () => cfgObj,
+      socialStore: store,
+      waitQueue: { wait: async () => ({ ok: true }) },
+      stickers: { search: () => [], list: () => [] },
+      slang: { query: () => [] },
+      memoryService: null,
+      onebot: silkFake,
+      outboxPush: () => {},
+    });
+    const vAsr = await qqExec2({ action: 'transcribe_audio', key, token: st.agentToken, messageId: 'msg-silk-1' });
+    assert.equal(vAsr.ok, true);
+    assert.equal(vAsr.provider, 'asr:http');
+    assert.equal(vAsr.text, '测试转写：今晚记得带伞');
+
+    const mp3Asr = await qqExec2({ action: 'read_file', key, token: st.agentToken, messageId: 'msg-mp3-1' });
+    assert.equal(mp3Asr.ok, true);
+    assert.equal(mp3Asr.text, '测试转写：今晚记得带伞');
+    assert.equal(asrHits >= 2, true);
+
+    // 4) media.audio_status 与 audio_transcribe
+    const mediaExec = createMediaTool({ paths: audioPaths, getConfig: () => cfgObj });
+    const stAudio = await mediaExec({ action: 'audio_status' }, { isOwner: true });
+    assert.equal(stAudio.asrConfigured, true);
+    assert.equal(stAudio.voiceFiles >= 1, true);
+    const localSample = path.join(audioPaths.filesDir, 'sample.mp3');
+    fs.writeFileSync(localSample, mp3Dummy);
+    const trLocal = await mediaExec({ action: 'audio_transcribe', name: 'sample.mp3' }, { isOwner: true });
+    assert.equal(trLocal.ok, true);
+    assert.equal(trLocal.text, '测试转写：今晚记得带伞');
+  } finally {
+    mockAsr.close();
+  }
+});
+
+await testCase('35. B站 .srt 字幕时间戳导出与故事板视频索引/追问（video_index / video_query）', async () => {
+  const { formatSrtTime, subtitlesToSrt } = await import('../tools/bili/subtitles.js');
+  const { buildBiliVideoIndex, queryBiliVideoIndex, locateStoryboardFrame } = await import('../tools/bili/video-index.js');
+
+  assert.equal(formatSrtTime(0.9996), '00:00:01,000', '999.6ms 必须进位成 00:00:01,000 而非 ,1000');
+  const srt = subtitlesToSrt([
+    { from: 1.2, to: 4.5, content: '第一句台词' },
+    { from: 5.0, content: '第二句无 to 自动推算' },
+  ]);
+  assert.equal(srt.includes('00:00:01,200 --> 00:00:04,500'), true);
+  assert.equal(srt.includes('00:00:05,000 --> 00:00:07,000'), true);
+
+  const biliDir = path.join(tmpRoot, 'bili-vidx-test');
+  fs.mkdirSync(biliDir, { recursive: true });
+  let viewCalls = 0;
+  const idxRes = await buildBiliVideoIndex({
+    bvid: 'BV1xx411c7mD',
+    biliDir,
+    fetchViewFn: async () => {
+      viewCalls += 1;
+      return {
+        aid: 1001,
+        cid: 2002,
+        title: '测试长视频',
+        duration: 120,
+        owner: { name: '测试UP' },
+        desc: '简介',
+      };
+    },
+    fetchSubsFn: async ({ bvid }) => ({
+      found: true,
+      lan: 'ai-zh',
+      srtPath: path.join(biliDir, 'subs', `${bvid}.srt`),
+      body: [
+        { from: 10, to: 20, content: '先介绍整体系统架构' },
+        { from: 45, to: 65, content: '这里展示核心架构图表和实验数据' },
+      ],
+    }),
+    biliGetFn: async () => ({
+      image: ['https://i0.hdslb.com/bfs/videoshot/sample_0.jpg'],
+      img_x_len: 10,
+      img_y_len: 10,
+      img_x_size: 160,
+      img_y_size: 90,
+      index: [0, 15, 30, 45, 60, 75, 90, 105],
+    }),
+    fetchBufferFn: async () => ({ buffer: samplePng }),
+  });
+
+  assert.equal(idxRes.ok, true);
+  assert.equal(idxRes.reused, false);
+  assert.equal(idxRes.capabilities.subtitles, 'ready');
+  assert.equal(idxRes.capabilities.storyboard, 'ready');
+  assert.equal(idxRes.textCoverageRatio > 0.2, true);
+
+  // 二次调用默认命中缓存，不再请求 view
+  const idxReuse = await buildBiliVideoIndex({
+    bvid: 'BV1xx411c7mD',
+    biliDir,
+    fetchViewFn: async () => { throw new Error('should reuse'); },
+  });
+  assert.equal(idxReuse.reused, true);
+  assert.equal(viewCalls, 1);
+
+  const qVisual = queryBiliVideoIndex({ bvid: 'BV1xx411c7mD', biliDir, query: '核心架构 图表 画面', mode: 'auto' });
+  assert.equal(qVisual.ok, true);
+  assert.equal(qVisual.hits.length, 1);
+  assert.ok(qVisual.hits[0].evidenceId.startsWith('EVID_'));
+  assert.equal(qVisual.visualFrames.length >= 1, true);
+  assert.equal(qVisual.__visionImages.length, 1);
+
+  const loc = locateStoryboardFrame({ images: ['sheet-0.jpg'], imgXLen: 10, imgYLen: 10, index: [0, 15, 30, 45] }, 44);
+  assert.equal(loc.row, 1);
+  assert.equal(loc.col, 4);
+
+  const missing = queryBiliVideoIndex({ bvid: 'BV1yy411c7mD', biliDir, query: 'x' });
+  assert.equal(missing.ok, false);
+  assert.equal(missing.code, 'video_index.not_found');
+  assert.ok(missing.hint.includes('video_index'));
+});
+
+await testCase('36. PDF 前置体检（pdf_check）、疑似扫描件防假 ok、分段读与分层工具目录完整性', async () => {
+  const { inspectPdfBuffer, extractDocument } = await import('../tools/media/doc-extract.js');
+  const { createMediaTool } = await import('../tools/media/index.js');
+
+  function makeSimplePdf(pageTexts) {
+    const objs = [];
+    const addObj = (body) => {
+      objs.push(body);
+      return objs.length;
+    };
+    const fontId = addObj('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>');
+    const pageIds = [];
+    const pagesId = objs.length + 1;
+    addObj('PLACEHOLDER_PAGES');
+    for (const txt of pageTexts) {
+      const escaped = String(txt).replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)');
+      const streamBody = txt ? `BT\n/F1 12 Tf\n72 720 Td\n(${escaped}) Tj\nET\n` : '';
+      const contentId = addObj(`<< /Length ${Buffer.byteLength(streamBody, 'latin1')} >>\nstream\n${streamBody}endstream`);
+      const pageId = addObj(`<< /Type /Page /Parent ${pagesId} 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 ${fontId} 0 R >> >> /Contents ${contentId} 0 R >>`);
+      pageIds.push(`${pageId} 0 R`);
+    }
+    objs[pagesId - 1] = `<< /Type /Pages /Kids [${pageIds.join(' ')}] /Count ${pageIds.length} >>`;
+    const catalogId = addObj(`<< /Type /Catalog /Pages ${pagesId} 0 R >>`);
+
+    let out = '%PDF-1.4\n';
+    const offsets = [0];
+    for (let i = 0; i < objs.length; i += 1) {
+      offsets.push(Buffer.byteLength(out, 'latin1'));
+      out += `${i + 1} 0 obj\n${objs[i]}\nendobj\n`;
+    }
+    const xrefStart = Buffer.byteLength(out, 'latin1');
+    out += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n`;
+    for (let i = 1; i <= objs.length; i += 1) {
+      out += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
+    }
+    out += `trailer\n<< /Size ${objs.length + 1} /Root ${catalogId} 0 R >>\nstartxref\n${xrefStart}\n%%EOF\n`;
+    return Buffer.from(out, 'latin1');
+  }
+
+  const textPdf = makeSimplePdf([
+    'Page one sample text content with plenty of readable words for inspection.',
+    'Page two detailed experiment results and summary paragraph for pagination test.',
+    'Page three final conclusion and references section.',
+  ]);
+  const scanPdf = makeSimplePdf(['P1', 'P2', '']);
+
+  const chkText = await inspectPdfBuffer(textPdf);
+  assert.equal(chkText.ok, true);
+  assert.equal(chkText.verdict, 'ok');
+  assert.equal(chkText.suspectScan, false);
+  assert.equal(chkText.inline, true);
+  assert.equal(chkText.inlineText.includes('Page two detailed experiment'), true);
+
+  const chkScan = await inspectPdfBuffer(scanPdf);
+  assert.equal(chkScan.ok, true);
+  assert.equal(chkScan.verdict, 'suspect_scan');
+  assert.equal(chkScan.suspectScan, true);
+  assert.equal(chkScan.recommend, 'ocr_or_screenshot');
+
+  const docScan = await extractDocument({ buffer: scanPdf, fileName: 'scan.pdf' });
+  assert.equal(docScan.suspectScan, true);
+  assert.ok(docScan.hint.includes('扫描件'));
+
+  const docPage2 = await extractDocument({ buffer: textPdf, fileName: 'text.pdf', startPage: 2, endPage: 2 });
+  assert.equal(docPage2.ok, true);
+  assert.equal(docPage2.meta.startPage, 2);
+  assert.equal(docPage2.meta.endPage, 2);
+  assert.equal(docPage2.text.includes('Page two'), true);
+  assert.equal(docPage2.text.includes('Page one'), false);
+
+  const pdfFile = path.join(app.paths.filesDir, 'preflight-test.pdf');
+  fs.writeFileSync(pdfFile, textPdf);
+  const mediaExec = createMediaTool({ paths: app.paths, getConfig: app.getConfig });
+  const mChk = await mediaExec({ action: 'pdf_check', name: 'preflight-test.pdf' }, { isOwner: true });
+  assert.equal(mChk.verdict, 'ok');
+  assert.equal(mChk.inline, true);
+
+  assert.equal(app.registry.openAiTools().length, app.registry.frequentToolNames().length);
+  assert.equal(app.registry.openAiTools().some((t) => t.function.name === 'media'), true);
+});
+
+await testCase('37. 工具无上限分层（qq 含 qzone）、常用工具列动态管理与云端控制台快捷启动器解析', async () => {
+  const { ToolRegistry } = await import('../tools/registry.js');
+
+  const qzoneActions = [];
+  const reg = new ToolRegistry({
+    getConfig: () => ({
+      tools: {
+        frequent: ['tool_help', 'tool_use', 'qq', 'memory'],
+        enabled: { qq: true, qzone: true, memory: true, tool_help: true, tool_use: true },
+      },
+    }),
+    handlers: {
+      qq: async (args) => ({ from: 'qq', action: args.action }),
+      qzone: async (args) => {
+        qzoneActions.push(args.action);
+        return { from: 'qzone', action: args.action, text: args.text || '' };
+      },
+      memory: async (args) => ({ from: 'memory', action: args.action }),
+    },
+  });
+
+  // 1) qzone 归属 qq 大类，可通过 qq_qzone / qzone_* 或 tool_use 透明调度
+  const cat = reg.catalog();
+  const qqGroup = cat.categories.find((c) => c.id === 'qq');
+  assert.ok(qqGroup, '必须存在 QQ 工具大类');
+  assert.equal(qqGroup.tools.some((t) => t.name === 'qq'), true);
+  assert.equal(qqGroup.tools.some((t) => t.name === 'qzone'), true, 'qzone 必须归类在 QQ 工具大类下');
+
+  const d1 = await reg.execute('qq', { action: 'qzone_post', text: '测试说说', go: false }, { isOwner: true });
+  assert.equal(d1.from, 'qzone');
+  assert.equal(d1.action, 'post');
+  const d2 = await reg.execute('qq', { action: 'qzone', subAction: 'profile' }, { isOwner: true });
+  assert.equal(d2.action, 'profile');
+  const d3 = await reg.execute('tool_use', { tool: 'qzone', action: 'list', params: { num: 3 } }, { isOwner: true });
+  assert.equal(d3.action, 'list');
+  assert.deepEqual(qzoneActions, ['post', 'profile', 'list']);
+
+  // 2) 不设数量上限：动态注册 12 个以上工具全部可查可用，常用工具列仍紧凑
+  for (let i = 1; i <= 5; i += 1) {
+    reg.registerTool({
+      name: `ext_tool_${i}`,
+      category: 'custom_lab',
+      categoryLabel: '实验工具集',
+      subLabel: `自定义 ${i}`,
+      actions: ['ping'],
+      description: `扩展测试工具 ${i}`,
+    }, async (args) => ({ ok: true, id: i, action: args.action }));
+  }
+  assert.equal(reg.allToolNames().length >= 16, true, '工具总数不得受限于 10 个');
+  assert.equal(reg.openAiTools().length, 4, '常用工具列只喂给模型配置的精选工具，保持缓存精简');
+  const extOut = await reg.execute('tool_use', { tool: 'ext_tool_5', action: 'ping' }, { isOwner: true });
+  assert.equal(extOut.ok, true);
+  assert.equal(extOut.id, 5);
+  const helpList = await reg.execute('tool_help', { topic: 'list' });
+  assert.equal(helpList.includes('ext_tool_5'), true);
+  assert.equal(helpList.includes('QQ 工具'), true);
+
+  // 3) 控制台 /api/brain/tools 与 /api/brain/tools/frequent 端到端
+  const loginRes = await fetch(`${srv.url}/api/login`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ code: srv.auth.passphrase }),
+  });
+  const okCookie = (loginRes.headers.get('set-cookie') || '').split(';')[0];
+
+  const toolsApi = await (await fetch(`${srv.url}/api/brain/tools`, { headers: { cookie: okCookie } })).json();
+  assert.equal(toolsApi.ok, true);
+  assert.equal(toolsApi.unlimited, true);
+  const apiQqCat = toolsApi.categories.find((c) => c.id === 'qq');
+  assert.equal(apiQqCat.tools.some((t) => t.name === 'qzone'), true);
+
+  const prevFreq = toolsApi.frequent;
+  try {
+    const upd = await (await fetch(`${srv.url}/api/brain/tools/frequent`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', cookie: okCookie },
+      body: JSON.stringify({ frequent: ['qq', 'qzone'] }),
+    })).json();
+    assert.equal(upd.ok, true);
+    assert.equal(upd.frequent.includes('tool_help'), true, 'tool_help 必须强制保留');
+    assert.equal(upd.frequent.includes('tool_use'), true, 'tool_use 必须强制保留');
+    assert.equal(upd.frequent.includes('qzone'), true);
+  } finally {
+    await fetch(`${srv.url}/api/brain/tools/frequent`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', cookie: okCookie },
+      body: JSON.stringify({ frequent: prevFreq }),
+    });
+  }
+
+  // 4) 新页面静态资源路由可读性（登录后 HTTP 200）
+  for (const asset of ['/js/pages/chat.js', '/js/pages/connect.js', '/js/pages/tools.js']) {
+    const aRes = await fetch(`${srv.url}${asset}`, { headers: { cookie: okCookie } });
+    assert.equal(aRes.status, 200, `${asset} 必须可正常加载`);
+  }
+
+  // 5) 云端控制台快捷启动器路由优先级（当文件存在时校验）
+  const cloudLauncherFile = path.join(process.cwd(), 'scripts', 'open-cloud-console.mjs');
+  if (fs.existsSync(cloudLauncherFile)) {
+    const { resolveConsoleTarget } = await import('../scripts/open-cloud-console.mjs');
+    const rTunnel = await resolveConsoleTarget({
+      cfg: { console: { remoteUrl: 'https://remote.example' } },
+      checkUrlFn: async (u) => u.includes(':3401'),
+    });
+    assert.equal(rTunnel.url, 'http://127.0.0.1:3401');
+    assert.equal(rTunnel.source, 'tunnel');
+
+    const rRemote = await resolveConsoleTarget({
+      cfg: { console: { remoteUrl: 'http://remote.example/' } },
+      checkUrlFn: async (u) => u.startsWith('http://remote.example'),
+    });
+    assert.equal(rRemote.url, 'http://remote.example');
+    assert.equal(rRemote.source, 'remote');
   }
 });
 

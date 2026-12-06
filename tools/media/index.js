@@ -3,7 +3,8 @@ import path from 'node:path';
 import { assertPathInside } from '../../core/security/guards.js';
 import { safeFetch, safeFetchBuffer } from '../../core/security/safe-fetch.js';
 import { listCabinetNames, saveToCabinet, CABINET_INDEX } from './file-cabinet.js';
-import { extractDocument } from './doc-extract.js';
+import { extractDocument, inspectPdfBuffer } from './doc-extract.js';
+import { isAudioFileName, transcribeAudio } from './audio-transcribe.js';
 import { plotFunction } from './diagram/function-plot.js';
 import { plotCurve } from './diagram/curve-plot.js';
 import { drawMindmap } from './diagram/mindmap.js';
@@ -42,6 +43,8 @@ const OWNER_ONLY_MEDIA_ACTIONS = new Set([
   'files_save',
   'doc_read',
   'pdf_read',
+  'pdf_check',
+  'audio_transcribe',
   'image_save',
   'image_delete',
   'vlog_status',
@@ -156,6 +159,23 @@ export function createMediaTool({ paths, getConfig }) {
       return { query: q, candidates: urls, downloaded };
     }
 
+    if (act === 'pdf_check') {
+      const rawPath = String(args.path || (args.name ? path.join(paths.filesDir, path.basename(String(args.name))) : '')).trim();
+      if (!rawPath) throw new Error('pdf_check 需要提供 path 或文件柜文件名 name');
+      const file = assertPathInside(rawPath, [paths.filesDir, paths.mediaDir]);
+      const stat = fs.statSync(file);
+      if (stat.size > 60 * 1024 * 1024) {
+        throw new Error(`文件过大（${(stat.size / 1048576).toFixed(1)} MB），超出 60 MB 上限`);
+      }
+      const buf = fs.readFileSync(file);
+      const res = await inspectPdfBuffer(buf, {
+        samplePages: Number(args.samplePages) || 5,
+        inlineMaxPages: Number(args.inlineMaxPages) || 10,
+        inlineMaxChars: Number(args.inlineMaxChars) || 6000,
+      });
+      return { file, ...res };
+    }
+
     if (act === 'doc_read' || act === 'pdf_read') {
       const rawPath = String(args.path || (args.name ? path.join(paths.filesDir, path.basename(String(args.name))) : '')).trim();
       if (!rawPath) throw new Error(`${act} 需要提供 path 或文件柜文件名 name`);
@@ -165,15 +185,33 @@ export function createMediaTool({ paths, getConfig }) {
         maxChars: Number(args.maxChars) || 12000,
         maxPages: Number(args.maxPages) || 15,
         maxRows: Number(args.maxRows) || 250,
+        startPage: args.startPage,
+        endPage: args.endPage,
       });
-      if (!res.ok) throw new Error(res.error || '文档解析失败');
+      if (!res.ok) {
+        if (res.suspectScan) {
+          return {
+            ok: false,
+            file,
+            kind: res.kind,
+            kindLabel: res.kindLabel,
+            suspectScan: true,
+            meta: res.meta,
+            error: res.error,
+            hint: res.hint,
+          };
+        }
+        throw new Error(res.error || '文档解析失败');
+      }
       return {
+        ok: true,
         file,
         kind: res.kind,
         kindLabel: res.kindLabel,
         chars: res.chars,
         clipped: res.clipped,
         meta: res.meta,
+        ...(res.suspectScan ? { suspectScan: true, warning: res.warning, hint: res.hint } : {}),
         text: res.text,
       };
     }
@@ -189,6 +227,54 @@ export function createMediaTool({ paths, getConfig }) {
       const title = page.body.match(/<title[^>]*>([^<]+)<\/title>/i)?.[1] || '';
       const desc = page.body.match(/<meta[^>]+name=["']description["'][^>]+content=["']([^"']+)["']/i)?.[1] || '';
       return { url: page.url, title, desc };
+    }
+
+    if (act === 'audio_status') {
+      const cfg = getConfig ? getConfig() : {};
+      const audioCfg = cfg.audio || {};
+      const voiceDir = path.join(paths.mediaDir, 'voice');
+      let files = [];
+      let totalBytes = 0;
+      if (fs.existsSync(voiceDir)) {
+        for (const n of fs.readdirSync(voiceDir)) {
+          const p = path.join(voiceDir, n);
+          try {
+            const st = fs.statSync(p);
+            if (st.isFile()) {
+              files.push(n);
+              totalBytes += st.size;
+            }
+          } catch {}
+        }
+      }
+      return {
+        ok: true,
+        enabled: audioCfg.enabled !== false,
+        asrConfigured: Boolean(audioCfg.asr?.baseUrl && audioCfg.asr?.apiKey),
+        asrBaseUrl: audioCfg.asr?.baseUrl || '',
+        asrModel: audioCfg.asr?.model || '',
+        localCmdConfigured: Boolean(audioCfg.localCmd),
+        voiceDir,
+        voiceFiles: files.length,
+        voiceBytes: totalBytes,
+      };
+    }
+
+    if (act === 'audio_transcribe') {
+      const cfg = getConfig ? getConfig() : {};
+      const rawPath = String(args.path || (args.name ? path.join(paths.filesDir, path.basename(String(args.name))) : '')).trim();
+      if (!rawPath) throw new Error('audio_transcribe 需要提供 path 或文件柜文件名 name');
+      const file = assertPathInside(rawPath, [paths.filesDir, paths.mediaDir]);
+      if (!isAudioFileName(file)) {
+        throw new Error(`不支持的音频后缀：${path.extname(file) || '无'}（支持 mp3/wav/m4a/aac/flac/ogg/opus/wma/amr）`);
+      }
+      return await transcribeAudio({
+        filePath: file,
+        fileName: path.basename(file),
+        cfg,
+        paths,
+        language: args.language || '',
+      });
     }
 
     if (act === 'vlog_status') {

@@ -41,9 +41,20 @@ export async function renderChannels(host, { refreshStatusBar }) {
   host.innerHTML = `
     <section class="card">
       <div class="card-head">
-        <h3>能力、自主任务与限额策略（主人实权控制）</h3>
-        <button id="saveCaps" class="btn sm">保存全部策略与开关</button>
+        <div>
+          <h3>能力、自主任务与限额策略（开发者防误触锁）</h3>
+          <small class="muted">默认处于锁定浏览态，点击右侧解锁后才可调整开关</small>
+        </div>
+        <div class="row">
+          <button id="capUnlockBtn" class="btn ghost sm" type="button">解锁编辑开关</button>
+          <button id="capCancelBtn" class="btn ghost sm" type="button" hidden>取消</button>
+          <button id="saveCaps" class="btn sm" type="button" hidden>保存全部策略与开关</button>
+        </div>
       </div>
+      <div id="capLockBanner" class="lock-bar">
+        <span>当前处于<b>只读保护状态</b>，滑动页面不会误改任何开关。</span>
+      </div>
+      <div id="capSwitchBody" class="switchboard-locked">
       <div class="grid-3" style="margin-bottom:12px">
         <label class="switch-row"><span>启用 QQ 通道</span><input type="checkbox" id="swQq" ${caps.qqEnabled ? 'checked' : ''}></label>
         <label class="switch-row"><span>启用 B站工具通道</span><input type="checkbox" id="swBili" ${caps.biliEnabled ? 'checked' : ''}></label>
@@ -66,6 +77,7 @@ export async function renderChannels(host, { refreshStatusBar }) {
       <div class="grid-2" style="margin-top:10px">
         <div class="field-stack"><label>QQ 空间每日说说上限（0 = 不限条数）</label><input id="polQzLimit" type="number" min="0" value="${esc(caps.qzone?.dailyLimit ?? 0)}"></div>
         <div class="field-stack"><label>群聊随机插话概率（0 = 绝不随机插话，0~1）</label><input id="polQqProb" type="number" step="0.01" min="0" max="1" value="${esc(caps.qqWake?.probability ?? 0)}"></div>
+      </div>
       </div>
     </section>
 
@@ -310,7 +322,23 @@ export async function renderChannels(host, { refreshStatusBar }) {
     </section>
   `;
 
-  document.getElementById('saveCaps')?.addEventListener('click', async () => {
+  const capBody = document.getElementById('capSwitchBody');
+  const capBanner = document.getElementById('capLockBanner');
+  const capUnlockBtn = document.getElementById('capUnlockBtn');
+  const capCancelBtn = document.getElementById('capCancelBtn');
+  const saveCapsBtn = document.getElementById('saveCaps');
+
+  capUnlockBtn?.addEventListener('click', () => {
+    capBody?.classList.remove('switchboard-locked');
+    if (capBanner) capBanner.innerHTML = '<span><b>编辑已解锁</b>：修改完成后请点右侧保存，或点取消还原。</span>';
+    if (capUnlockBtn) capUnlockBtn.hidden = true;
+    if (capCancelBtn) capCancelBtn.hidden = false;
+    if (saveCapsBtn) saveCapsBtn.hidden = false;
+  });
+
+  capCancelBtn?.addEventListener('click', () => renderChannels(host, { refreshStatusBar }));
+
+  saveCapsBtn?.addEventListener('click', async () => {
     const capabilities = {};
     host.querySelectorAll('.js-cap').forEach((el) => { capabilities[el.dataset.key] = el.checked; });
     try {

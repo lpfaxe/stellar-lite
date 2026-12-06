@@ -75,8 +75,10 @@ async function loadResvg() {
   const fallbacks = [
     new URL('../../../../stellar/node_modules/@resvg/resvg-js/index.js', import.meta.url).href,
     new URL('../../../../stellar/node_modules/@resvg/resvg-js/index.mjs', import.meta.url).href,
-    pathToFileURL(path.join(process.env.STELLAR_SOURCE_REPO || 'd:\\桌面\\Dsh\\Robot\\stellar', 'node_modules', '@resvg', 'resvg-js', 'index.js')).href,
-    pathToFileURL(path.join(process.env.STELLAR_SOURCE_REPO || 'd:\\桌面\\Dsh\\Robot\\stellar', 'node_modules', '@resvg', 'resvg-js', 'index.mjs')).href,
+    ...(process.env.STELLAR_SOURCE_REPO ? [
+      pathToFileURL(path.join(process.env.STELLAR_SOURCE_REPO, 'node_modules', '@resvg', 'resvg-js', 'index.js')).href,
+      pathToFileURL(path.join(process.env.STELLAR_SOURCE_REPO, 'node_modules', '@resvg', 'resvg-js', 'index.mjs')).href,
+    ] : []),
   ];
   let lastErr = null;
   for (const url of fallbacks) {

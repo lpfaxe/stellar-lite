@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { atomicWriteJson } from '../../core/config.js';
+import { atomicWriteJson, atomicWriteText } from '../../core/config.js';
 import { safeFetch } from '../../core/security/safe-fetch.js';
 import { ensureBiliCookie, getWbiKeys, signWbiParams } from './api.js';
 
@@ -9,6 +9,40 @@ const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
 export function formatMmSs(sec) {
   const n = Math.max(0, Math.floor(Number(sec) || 0));
   return `${String(Math.floor(n / 60)).padStart(2, '0')}:${String(n % 60).padStart(2, '0')}`;
+}
+
+/**
+ * 标准 SRT 时间戳（整毫秒四舍五入，避免 999.6ms 进位成 HH:MM:SS,1000 非法格式）。
+ */
+export function formatSrtTime(sec) {
+  const totalMs = Math.max(0, Math.round((Number(sec) || 0) * 1000));
+  const ms = totalMs % 1000;
+  const totalSec = Math.floor(totalMs / 1000);
+  const s = totalSec % 60;
+  const totalMin = Math.floor(totalSec / 60);
+  const m = totalMin % 60;
+  const h = Math.floor(totalMin / 60);
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')},${String(ms).padStart(3, '0')}`;
+}
+
+export function subtitlesToSrt(body = []) {
+  if (!Array.isArray(body) || !body.length) return '';
+  const blocks = [];
+  let seq = 1;
+  for (let i = 0; i < body.length; i += 1) {
+    const row = body[i];
+    const content = String(row?.content || '').trim();
+    if (!content) continue;
+    const fromSec = Math.max(0, Number(row?.from) || 0);
+    const nextFrom = Number(body[i + 1]?.from);
+    const rawTo = Number(row?.to);
+    const toSec = Number.isFinite(rawTo) && rawTo > fromSec
+      ? rawTo
+      : (Number.isFinite(nextFrom) && nextFrom > fromSec ? nextFrom : fromSec + 2);
+    blocks.push(`${seq}\n${formatSrtTime(fromSec)} --> ${formatSrtTime(toSec)}\n${content}`);
+    seq += 1;
+  }
+  return blocks.join('\n\n') + (blocks.length ? '\n' : '');
 }
 
 export function buildSubtitleOutline(body = [], bucketSec = 300) {
@@ -81,12 +115,26 @@ export function searchSubtitleBody(body = [], { query = '', atSec = null, limit 
 export async function fetchAndCacheSubtitles({ bvid, aid, cid, cookieHeader = '', biliDir, preferLan = 'ai-zh' } = {}) {
   const subsDir = path.join(biliDir, 'subs');
   const cacheFile = path.join(subsDir, `${bvid}.json`);
+  const srtFile = path.join(subsDir, `${bvid}.srt`);
 
   if (fs.existsSync(cacheFile)) {
     try {
       const cached = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
       if (Array.isArray(cached?.body) && cached.body.length) {
-        return { cached: true, lan: cached.lan, source: cached.source, body: cached.body };
+        if (!fs.existsSync(srtFile)) {
+          try {
+            const srt = subtitlesToSrt(cached.body);
+            if (srt) atomicWriteText(srtFile, srt);
+          } catch {}
+        }
+        return {
+          cached: true,
+          found: true,
+          lan: cached.lan,
+          source: cached.source,
+          body: cached.body,
+          srtPath: fs.existsSync(srtFile) ? srtFile : '',
+        };
       }
     } catch {}
   }
@@ -150,6 +198,18 @@ export async function fetchAndCacheSubtitles({ bvid, aid, cid, cookieHeader = ''
     fetchedAt: Date.now(),
     body,
   });
+  const srt = subtitlesToSrt(body);
+  if (srt) {
+    atomicWriteText(srtFile, srt);
+  }
 
-  return { cached: false, found: true, lan: pick.lan, lanDoc: pick.lan_doc || '', source: src, body };
+  return {
+    cached: false,
+    found: true,
+    lan: pick.lan,
+    lanDoc: pick.lan_doc || '',
+    source: src,
+    body,
+    srtPath: srt ? srtFile : '',
+  };
 }

@@ -186,4 +186,24 @@ export class OneBotClient {
   async getFriendList() {
     return this.call('get_friend_list', {});
   }
+
+  async getRecord(file, outFormat = 'wav') {
+    return this.call('get_record', { file: String(file || ''), out_format: String(outFormat || 'wav') });
+  }
+
+  async getRecordText(messageId) {
+    return this.call('get_record_text', { message_id: Number(messageId) || String(messageId) });
+  }
+
+  async getPrivateFileUrl(userId, fileId, fileHash = '') {
+    const params = { user_id: Number(userId) || String(userId), file_id: String(fileId || '') };
+    if (fileHash) params.file_hash = String(fileHash);
+    return this.call('get_private_file_url', params);
+  }
+
+  async getGroupFileUrl(groupId, fileId, busid = undefined) {
+    const params = { group_id: Number(groupId) || String(groupId), file_id: String(fileId || '') };
+    if (busid !== undefined && busid !== '') params.busid = Number(busid) || busid;
+    return this.call('get_group_file_url', params);
+  }
 }

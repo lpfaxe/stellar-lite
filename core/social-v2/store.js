@@ -114,6 +114,7 @@ export class SocialV2Store {
       hasMedia: Boolean(msg.hasMedia),
       images: Array.isArray(msg.images) ? msg.images.slice(0, 6) : [],
       files: Array.isArray(msg.files) ? msg.files.slice(0, 6) : [],
+      records: Array.isArray(msg.records) ? msg.records.slice(0, 4) : [],
       forwardIds: Array.isArray(msg.forwardIds) ? msg.forwardIds.slice(0, 10) : [],
     };
     st.recentMessages.push(item);

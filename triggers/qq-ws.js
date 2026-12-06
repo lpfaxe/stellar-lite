@@ -1,6 +1,7 @@
 import { readOneBotTokens, snowLumaHomeCandidates } from '../tools/qq/snowluma-conn.js';
 import { shouldWakeConversation } from '../core/social-v2/index.js';
 import { ChatGuard } from '../core/social-v2/chat-guard.js';
+import { isAudioFileName } from '../tools/media/audio-transcribe.js';
 
 function decodeCqAttr(v) {
   return String(v || '')
@@ -10,30 +11,48 @@ function decodeCqAttr(v) {
     .replace(/&#44;/g, ',');
 }
 
-function parseOneBotMessage(rawMsg) {
+function parseCqAttrs(attrs) {
+  const rec = {};
+  for (const part of String(attrs || '').split(',')) {
+    const eq = part.indexOf('=');
+    if (eq > 0) rec[part.slice(0, eq).trim()] = decodeCqAttr(part.slice(eq + 1).trim());
+  }
+  return rec;
+}
+
+export function parseOneBotMessage(rawMsg) {
   if (typeof rawMsg === 'string') {
     const files = [];
-    const cleaned = rawMsg.replace(/\[CQ:file,([^\]]+)\]/gi, (_, attrs) => {
-      const rec = {};
-      for (const part of String(attrs).split(',')) {
-        const eq = part.indexOf('=');
-        if (eq > 0) rec[part.slice(0, eq).trim()] = decodeCqAttr(part.slice(eq + 1).trim());
-      }
+    const records = [];
+    let cleaned = rawMsg.replace(/\[CQ:file,([^\]]+)\]/gi, (_, attrs) => {
+      const rec = parseCqAttrs(attrs);
       const name = rec.name || rec.file || '未命名文件';
       files.push({
         name,
         size: Number(rec.size || rec.file_size || 0) || 0,
         fileId: String(rec.id || rec.file_id || ''),
-        url: String(rec.url || ''),
+        url: String(rec.url || rec.file_url || ''),
+        busid: rec.busid ?? '',
+        fileHash: String(rec.file_hash || ''),
       });
       return `[文件: ${name}]`;
     });
-    return { plain: cleaned, images: [], files, forwardIds: [], replyToMessageId: '', atTargets: [] };
+    cleaned = cleaned.replace(/\[CQ:record,([^\]]+)\]/gi, (_, attrs) => {
+      const rec = parseCqAttrs(attrs);
+      records.push({
+        file: String(rec.file || ''),
+        fileId: String(rec.id || rec.file_id || ''),
+        url: String(rec.url || rec.file_url || ''),
+      });
+      return '[语音]';
+    });
+    return { plain: cleaned, images: [], files, records, forwardIds: [], replyToMessageId: '', atTargets: [] };
   }
   const segs = Array.isArray(rawMsg) ? rawMsg : [];
   const textParts = [];
   const images = [];
   const files = [];
+  const records = [];
   const forwardIds = [];
   const atTargets = [];
   let replyToMessageId = '';
@@ -52,6 +71,13 @@ function parseOneBotMessage(rawMsg) {
     } else if (t === 'image') {
       textParts.push('[图片]');
       if (d.url || d.file) images.push(String(d.url || d.file));
+    } else if (t === 'record') {
+      textParts.push('[语音]');
+      records.push({
+        file: String(d.file || ''),
+        fileId: String(d.file_id || d.id || ''),
+        url: String(d.url || d.file_url || ''),
+      });
     } else if (t === 'file') {
       const name = String(d.name || d.file || '未命名文件');
       textParts.push(`[文件: ${name}]`);
@@ -59,7 +85,9 @@ function parseOneBotMessage(rawMsg) {
         name,
         size: Number(d.file_size || d.size || 0) || 0,
         fileId: String(d.file_id || d.id || ''),
-        url: String(d.url || ''),
+        url: String(d.url || d.file_url || ''),
+        busid: d.busid ?? '',
+        fileHash: String(d.file_hash || ''),
       });
     } else if (t === 'mface' || t === 'face') {
       textParts.push('[表情]');
@@ -72,6 +100,7 @@ function parseOneBotMessage(rawMsg) {
     plain: textParts.join('').trim(),
     images,
     files,
+    records,
     forwardIds,
     replyToMessageId,
     atTargets,
@@ -384,6 +413,7 @@ export class QqWsTrigger {
       plain: parsed.plain || String(ev.raw_message || ''),
       images: parsed.images,
       files: parsed.files,
+      records: parsed.records,
       forwardIds: parsed.forwardIds,
       replyToMessageId: parsed.replyToMessageId,
       isAtSelf,
@@ -397,7 +427,7 @@ export class QqWsTrigger {
     const { st, item } = this.socialStore.appendInbound(msg.key, {
       ...msg,
       isOwner,
-      hasMedia: Boolean(msg.images?.length || msg.files?.length),
+      hasMedia: Boolean(msg.images?.length || msg.files?.length || msg.records?.length),
     });
     this.waitQueue.notifyInbound(msg.key, item);
     this.memoryService?.appendMessage({
@@ -412,7 +442,7 @@ export class QqWsTrigger {
     const isPrivateOwner = msg.key === `private:${cfg.ownerQQ}`;
     const inbKind = msg.isPoke
       ? 'poke'
-      : (msg.images?.length ? 'image' : (msg.files?.length ? 'file' : 'msg'));
+      : (msg.records?.length ? 'voice' : (msg.images?.length ? 'image' : (msg.files?.length ? 'file' : 'msg')));
     const inbAudience = isPrivateOwner ? 'owner' : (msg.key.startsWith('group:') ? 'group' : 'private');
     const inbRes = this.inboxStore?.ingest({
       source: 'qq',
@@ -421,12 +451,13 @@ export class QqWsTrigger {
       dedupKey: msg.messageId ? `qq:${msg.messageId}` : '',
       senderId: msg.userId,
       senderName: msg.sender,
-      summary: msg.plain || (msg.images?.length ? '[图片]' : '[消息]'),
+      summary: msg.plain || (msg.records?.length ? '[语音]' : (msg.images?.length ? '[图片]' : '[消息]')),
       detail: msg.plain || '',
       ref: {
         messageId: msg.messageId || '',
         imageCount: msg.images?.length || 0,
         fileCount: msg.files?.length || 0,
+        recordCount: msg.records?.length || 0,
       },
       audience: inbAudience,
       priority: isPrivateOwner ? 'urgent' : 'normal',
@@ -435,14 +466,19 @@ export class QqWsTrigger {
     });
     const inbId = inbRes?.item?.id || '';
 
+    const hasAudioFile = Array.isArray(msg.files) && msg.files.some((f) => isAudioFileName(f?.name));
     const isMediaOnly = Boolean(
       (msg.images?.length && (!msg.plain || msg.plain === '[图片]' || msg.plain === '[表情]'))
+      || (msg.records?.length && (!msg.plain || msg.plain === '[语音]'))
       || (msg.files?.length && String(msg.plain || '').startsWith('[文件:')),
     );
     const senderLabel = (isOwner || msg.sender === msg.userId)
       ? String(msg.sender || msg.userId || '对方')
       : `${msg.sender}（${msg.userId}）`;
-    const line = `${senderLabel}发来消息：${msg.plain}`;
+    const audioHint = (msg.records?.length || hasAudioFile) && msg.messageId
+      ? `（含语音/音频，可调 qq(action="transcribe_audio", messageId="${msg.messageId}") 转写）`
+      : '';
+    const line = `${senderLabel}发来消息：${msg.plain}${audioHint}`;
     const baseDebounceMs = Math.max(0, Math.min(10000, Number(cfg.qq?.debounceMs ?? 2500) || 0));
     const effectiveDebounceMs = baseDebounceMs > 0 && isMediaOnly ? Math.max(baseDebounceMs, 5500) : baseDebounceMs;
 
