@@ -3,7 +3,9 @@ import path from 'node:path';
 import { assertPathInside } from '../../core/security/guards.js';
 import { safeFetch, safeFetchBuffer } from '../../core/security/safe-fetch.js';
 import { listCabinetNames, saveToCabinet, CABINET_INDEX } from './file-cabinet.js';
-import { extractDocument, inspectPdfBuffer } from './doc-extract.js';
+import { extractDocument, MAX_LARGE_INPUT_BYTES, inspectPdfBuffer } from './doc-extract.js';
+import { pdfOutline, pdfReadDeep, pdfExtractFigure } from './pdf-deep.js';
+import { preloadWebImages, pickWebImages } from './webimg-sheet.js';
 import { isAudioFileName, transcribeAudio } from './audio-transcribe.js';
 import { plotFunction } from './diagram/function-plot.js';
 import { plotCurve } from './diagram/curve-plot.js';
@@ -44,13 +46,16 @@ const OWNER_ONLY_MEDIA_ACTIONS = new Set([
   'doc_read',
   'pdf_read',
   'pdf_check',
+  'pdf_outline',
+  'pdf_figure',
+  'spill_read',
   'audio_transcribe',
   'image_save',
   'image_delete',
   'vlog_status',
 ]);
 
-export function createMediaTool({ paths, getConfig }) {
+export function createMediaTool({ paths, getConfig, spillStore = null }) {
   const images = getConfig ? createImageStore({ paths, getConfig }) : null;
   const webimgDir = path.join(paths.mediaDir, 'webimg');
   fs.mkdirSync(webimgDir, { recursive: true });
@@ -143,7 +148,15 @@ export function createMediaTool({ paths, getConfig }) {
       if (!q) throw new Error('webimg_search 需要 query');
       const url = `https://cn.bing.com/images/search?q=${encodeURIComponent(q)}&form=HDRSC2`;
       const page = await safeFetch(url, 300000);
-      const urls = extractBingImageUrls(page.body, Number(args.n) || 5);
+      const urls = extractBingImageUrls(page.body, args.preload === true ? Math.max(12, Math.min(24, Number(args.n) || 16)) : (Number(args.n) || 5));
+      if (args.preload === true) {
+        return await preloadWebImages({
+          query: q,
+          urls,
+          webimgDir,
+          maxItems: Math.min(16, Number(args.n) || 12),
+        });
+      }
       const downloaded = [];
       if (args.download === true && urls.length) {
         for (let i = 0; i < Math.min(2, urls.length); i += 1) {
@@ -159,13 +172,52 @@ export function createMediaTool({ paths, getConfig }) {
       return { query: q, candidates: urls, downloaded };
     }
 
+    if (act === 'webimg_preload') {
+      const q = String(args.query || '').trim();
+      let urls = Array.isArray(args.urls) ? args.urls : [];
+      if (!urls.length) {
+        if (!q) throw new Error('webimg_preload 需要提供 query 或 urls');
+        const url = `https://cn.bing.com/images/search?q=${encodeURIComponent(q)}&form=HDRSC2`;
+        const page = await safeFetch(url, 300000);
+        urls = extractBingImageUrls(page.body, Math.max(12, Math.min(24, Number(args.n) || 16)));
+      }
+      return await preloadWebImages({
+        query: q,
+        urls,
+        webimgDir,
+        maxItems: Math.min(16, Number(args.n) || 12),
+      });
+    }
+
+    if (act === 'webimg_pick') {
+      return pickWebImages({
+        batchId: String(args.batchId || ''),
+        indices: args.indices,
+        webimgDir,
+        images,
+        saveToImages: args.saveToImages === true,
+      });
+    }
+
+    if (act === 'spill_read') {
+      if (!spillStore) {
+        return { ok: false, code: 'spill_unavailable', error: '超长文本缓存区未启用' };
+      }
+      return spillStore.read({
+        id: args.id || args.spillId || '',
+        filePath: args.path || '',
+        offset: args.offset,
+        maxChars: args.maxChars,
+      });
+    }
+
     if (act === 'pdf_check') {
       const rawPath = String(args.path || (args.name ? path.join(paths.filesDir, path.basename(String(args.name))) : '')).trim();
       if (!rawPath) throw new Error('pdf_check 需要提供 path 或文件柜文件名 name');
       const file = assertPathInside(rawPath, [paths.filesDir, paths.mediaDir]);
       const stat = fs.statSync(file);
-      if (stat.size > 60 * 1024 * 1024) {
-        throw new Error(`文件过大（${(stat.size / 1048576).toFixed(1)} MB），超出 60 MB 上限`);
+      if (stat.size > MAX_LARGE_INPUT_BYTES) {
+        throw new Error(`文件过大（${(stat.size / 1048576).toFixed(1)} MB），超出 ${Math.round(MAX_LARGE_INPUT_BYTES / 1048576)} MB 上限`);
       }
       const buf = fs.readFileSync(file);
       const res = await inspectPdfBuffer(buf, {
@@ -176,10 +228,77 @@ export function createMediaTool({ paths, getConfig }) {
       return { file, ...res };
     }
 
+    if (act === 'pdf_outline') {
+      const rawPath = String(args.path || (args.name ? path.join(paths.filesDir, path.basename(String(args.name))) : '')).trim();
+      if (!rawPath) throw new Error('pdf_outline 需要提供 path 或文件柜文件名 name');
+      const file = assertPathInside(rawPath, [paths.filesDir, paths.mediaDir]);
+      const cfg = getConfig ? getConfig() : {};
+      const out = await pdfOutline(file, { paths, cfg, ocr: args.ocr || 'auto' });
+      return { file, ...out };
+    }
+
+    if (act === 'pdf_figure') {
+      const rawPath = String(args.path || (args.name ? path.join(paths.filesDir, path.basename(String(args.name))) : '')).trim();
+      if (!rawPath) throw new Error('pdf_figure 需要提供 path 或文件柜文件名 name');
+      const file = assertPathInside(rawPath, [paths.filesDir, paths.mediaDir]);
+      const cfg = getConfig ? getConfig() : {};
+      const res = await pdfExtractFigure(file, {
+        paths,
+        cfg,
+        chapter: args.chapter,
+        page: args.page,
+        figure: args.figure || '',
+        ocr: args.ocr || 'auto',
+      });
+      return { sourceFile: file, ...res };
+    }
+
     if (act === 'doc_read' || act === 'pdf_read') {
       const rawPath = String(args.path || (args.name ? path.join(paths.filesDir, path.basename(String(args.name))) : '')).trim();
       if (!rawPath) throw new Error(`${act} 需要提供 path 或文件柜文件名 name`);
       const file = assertPathInside(rawPath, [paths.filesDir, paths.mediaDir]);
+      const cfg = getConfig ? getConfig() : {};
+      const useDeepPdf = act === 'pdf_read' && (
+        args.chapter !== undefined
+        || Boolean(args.pages)
+        || (args.ocr !== undefined && args.ocr !== 'off')
+      );
+      if (useDeepPdf) {
+        const deep = await pdfReadDeep(file, {
+          paths,
+          cfg,
+          chapter: args.chapter,
+          pages: args.pages || '',
+          startPage: args.startPage,
+          endPage: args.endPage,
+          maxChars: Number(args.maxChars) || 12000,
+          ocr: args.ocr || 'auto',
+        });
+        if (deep.ok && deep.clipped && spillStore && deep.fullText) {
+          const sp = spillStore.write(deep.fullText, { tool: 'media', action: act, file: path.basename(file) });
+          return {
+            ok: true,
+            file,
+            kind: 'pdf',
+            totalPages: deep.totalPages,
+            startPage: deep.startPage,
+            endPage: deep.endPage,
+            ocrUsed: deep.ocrUsed,
+            ocrProvider: deep.ocrProvider,
+            chars: deep.chars,
+            clipped: true,
+            spillId: sp.id,
+            spillHint: `正文共 ${sp.totalChars} 字已落盘，调用 media(action="spill_read", id="${sp.id}", offset=${deep.text.length}, maxChars=8000) 可分段续读。`,
+            text: deep.text,
+          };
+        }
+        if (deep.ok) {
+          const { fullText: _ft, ...rest } = deep;
+          return { file, kind: 'pdf', ...rest };
+        }
+        return { file, kind: 'pdf', ...deep };
+      }
+
       const res = await extractDocument({
         filePath: file,
         maxChars: Number(args.maxChars) || 12000,
@@ -189,6 +308,20 @@ export function createMediaTool({ paths, getConfig }) {
         endPage: args.endPage,
       });
       if (!res.ok) {
+        if (res.suspectScan && act === 'pdf_read' && args.ocr !== 'off') {
+          const deep = await pdfReadDeep(file, {
+            paths,
+            cfg,
+            startPage: args.startPage,
+            endPage: args.endPage,
+            maxChars: Number(args.maxChars) || 12000,
+            ocr: args.ocr || 'auto',
+          });
+          if (deep.ok) {
+            const { fullText: _ft, ...rest } = deep;
+            return { file, kind: 'pdf', ...rest };
+          }
+        }
         if (res.suspectScan) {
           return {
             ok: false,
@@ -203,6 +336,14 @@ export function createMediaTool({ paths, getConfig }) {
         }
         throw new Error(res.error || '文档解析失败');
       }
+      let spillMeta = {};
+      if (res.clipped && spillStore && res.fullText) {
+        const sp = spillStore.write(res.fullText, { tool: 'media', action: act, file: path.basename(file) });
+        spillMeta = {
+          spillId: sp.id,
+          spillHint: `文档共 ${sp.totalChars} 字已落盘，调用 media(action="spill_read", id="${sp.id}", offset=${res.text.length}, maxChars=8000) 可分段续读。`,
+        };
+      }
       return {
         ok: true,
         file,
@@ -210,6 +351,7 @@ export function createMediaTool({ paths, getConfig }) {
         kindLabel: res.kindLabel,
         chars: res.chars,
         clipped: res.clipped,
+        ...spillMeta,
         meta: res.meta,
         ...(res.suspectScan ? { suspectScan: true, warning: res.warning, hint: res.hint } : {}),
         text: res.text,

@@ -5,12 +5,13 @@ import { buildStaticSystemPrompt, buildEventUserTurn } from './context-assembler
 import { prepareHistoryForModel } from './session-store.js';
 
 export class AgentLoop {
-  constructor({ paths, getConfig, memoryService, socialStore, inboxStore = null, sessionStore, usageLedger, turnTraceStore, registry, llmClient, logger, getBiliSelf, getQqSelf, isStopped, outboxPush }) {
+  constructor({ paths, getConfig, memoryService, socialStore, inboxStore = null, spillStore = null, sessionStore, usageLedger, turnTraceStore, registry, llmClient, logger, getBiliSelf, getQqSelf, isStopped, outboxPush }) {
     this.paths = paths;
     this.getConfig = getConfig;
     this.memoryService = memoryService;
     this.socialStore = socialStore;
     this.inboxStore = inboxStore;
+    this.spillStore = spillStore;
     this.sessionStore = sessionStore;
     this.usageLedger = usageLedger;
     this.turnTraceStore = turnTraceStore || null;
@@ -260,7 +261,7 @@ export class AgentLoop {
             }
             let res = rawRes;
             if (rawRes && typeof rawRes === 'object' && Array.isArray(rawRes.__visionImages) && rawRes.__visionImages.length) {
-              for (const vi of rawRes.__visionImages.slice(0, 3)) {
+              for (const vi of rawRes.__visionImages.slice(0, 4)) {
                 if (vi?.base64 && vi?.mime) pendingVisionImages.push(vi);
               }
               const { __visionImages: _stripped, ...rest } = rawRes;
@@ -280,7 +281,20 @@ export class AgentLoop {
           }
 
           const durationMs = Date.now() - startedAt;
-          let truncatedOutput = outputText.length > 24000 ? outputText.slice(0, 24000) + '\n…[truncated]' : outputText;
+          let truncatedOutput = outputText;
+          if (outputText.length > 18000 && this.spillStore) {
+            try {
+              const sp = this.spillStore.write(outputText, {
+                tool: toolName,
+                action: String(args?.action || ''),
+              });
+              truncatedOutput = `${outputText.slice(0, 12000)}\n…[完整结果共 ${sp.totalChars} 字已落盘，spillId="${sp.id}"；如需查看后续内容请调用 media(action="spill_read", id="${sp.id}", offset=12000, maxChars=8000)]`;
+            } catch {
+              truncatedOutput = outputText.slice(0, 24000) + '\n…[truncated]';
+            }
+          } else if (outputText.length > 24000) {
+            truncatedOutput = outputText.slice(0, 24000) + '\n…[truncated]';
+          }
           if (category === 'qq' && round === roundsCap - 2 && !qqReplied) {
             truncatedOutput += '\n[系统提示：即将到达本轮步数上限，请立即基于已有信息调用 qq(action="reply_and_finish") 回复对方，不要继续调用检索工具]';
           }

@@ -2,7 +2,7 @@ import { sendJson, readJsonBody } from '../http-util.js';
 import { localDayKey } from '../../core/brain/usage-ledger.js';
 
 export async function handleInboxRoutes({ req, res, url, app, auth }) {
-  const { inboxStore, getConfig, updateConfig, memoryService, scheduler, askDream, logger } = app;
+  const { inboxStore, approvalsStore, executeApprovedAction, answerAskOwner, registry, getConfig, updateConfig, memoryService, scheduler, askDream, logger } = app;
 
   if (url.pathname === '/api/inbox' && req.method === 'GET') {
     if (!inboxStore) return sendJson(res, 503, { ok: false, message: '收件箱模块未装配' });
@@ -112,6 +112,52 @@ export async function handleInboxRoutes({ req, res, url, app, auth }) {
     const next = updateConfig(patch);
     logger?.audit('inbox.config.save', patch.inbox);
     return sendJson(res, 200, { ok: true, inbox: next.inbox });
+  }
+
+  if (url.pathname === '/api/approvals' && req.method === 'GET') {
+    if (!approvalsStore) return sendJson(res, 503, { ok: false, message: '审批模块未装配' });
+    const status = String(url.searchParams.get('status') || '').trim();
+    return sendJson(res, 200, {
+      ok: true,
+      enabled: approvalsStore.isEnabled(),
+      items: approvalsStore.list({ status, limit: Number(url.searchParams.get('limit')) || 40 }),
+    });
+  }
+
+  if (url.pathname === '/api/approvals/decide' && req.method === 'POST') {
+    if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
+    if (!approvalsStore || !executeApprovedAction) return sendJson(res, 503, { ok: false, message: '审批模块未装配' });
+    const body = await readJsonBody(req);
+    const id = String(body.id || '').trim();
+    const decision = String(body.decision || 'approve').trim().toLowerCase();
+    if (!id) return sendJson(res, 400, { ok: false, message: '缺少审批单 id' });
+    const out = await executeApprovedAction(id, { decision, by: 'console', reason: String(body.reason || '') });
+    return sendJson(res, out.ok ? 200 : 400, out);
+  }
+
+  if (url.pathname === '/api/ask-owner' && req.method === 'GET') {
+    const status = String(url.searchParams.get('status') || '').trim();
+    try {
+      const r = await registry.execute('qq', { action: 'ask_owner', actionMode: 'list', status }, { isOwner: true, trusted: true });
+      return sendJson(res, 200, { ok: true, items: r.items || [] });
+    } catch (err) {
+      return sendJson(res, 500, { ok: false, message: err?.message ?? String(err) });
+    }
+  }
+
+  if (url.pathname === '/api/ask-owner/reply' && req.method === 'POST') {
+    if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
+    if (!answerAskOwner) return sendJson(res, 503, { ok: false, message: '请示回复模块未装配' });
+    const body = await readJsonBody(req);
+    const id = String(body.id || body.questionId || '').trim();
+    const answer = String(body.answer || '').trim();
+    if (!id || !answer) return sendJson(res, 400, { ok: false, message: '请提供请示编号 id 与答复内容' });
+    try {
+      const out = await answerAskOwner(id, answer);
+      return sendJson(res, 200, out);
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, message: err?.message ?? String(err) });
+    }
   }
 
   return false;

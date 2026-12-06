@@ -20,7 +20,11 @@ const BILI_WRITE_ACTIONS = new Set([
   'share_dynamic', 'share_to_qq', 'fav', 'triple', 'dm', 'danmaku', 'diary', 'report',
 ]);
 
-export function createBiliTool({ paths, getConfig, qqToolExec, memoryService, socialStore }) {
+const BILI_APPROVAL_ACTIONS = new Set([
+  'comment_post', 'dynamic_post', 'daily_dynamic', 'share_dynamic',
+]);
+
+export function createBiliTool({ paths, getConfig, qqToolExec, memoryService, socialStore, approvalsStore = null, inboxStore = null, notifyOwner = null }) {
   const stateFiles = {
     watchHistory: path.join(paths.biliDir, 'watch-history.json'),
     scores: path.join(paths.biliDir, 'scores.json'),
@@ -71,6 +75,47 @@ export function createBiliTool({ paths, getConfig, qqToolExec, memoryService, so
     }
     const act = String(args.action || '').trim().toLowerCase();
     if (BILI_WRITE_ACTIONS.has(act) && ctx && ctx.isOwner === false) {
+      if (BILI_APPROVAL_ACTIONS.has(act) && approvalsStore && approvalsStore.isEnabled()) {
+        if (args.go !== true) {
+          return {
+            ok: true,
+            dryRun: true,
+            needsApproval: true,
+            note: '非主人会话演练通过；若确定需要执行，请传 go: true 提交给主人审批。',
+          };
+        }
+        const rec = approvalsStore.submit({
+          tool: 'bili',
+          action: act,
+          args,
+          fromKey: ctx.conversationKey || ctx.sessionKey || '',
+          fromPeer: ctx.peerId || '',
+          summary: `B站 ${act}${args.text || args.message ? `：${String(args.text || args.message).slice(0, 60)}` : ''}`,
+        });
+        inboxStore?.ingest?.({
+          source: 'bili',
+          channelKey: 'bili:approval',
+          kind: 'approval',
+          dedupKey: `approval:${rec.id}`,
+          senderId: String(ctx.peerId || ''),
+          senderName: String(ctx.conversationKey || '非主人会话'),
+          summary: `[待审批 #${rec.id}] ${rec.summary}`,
+          detail: JSON.stringify(rec.args).slice(0, 500),
+          ref: { approvalId: rec.id, tool: 'bili', action: act },
+          audience: 'owner',
+          priority: 'urgent',
+          status: 'pending',
+        });
+        if (typeof notifyOwner === 'function') {
+          try { await notifyOwner(`[待审批 ${rec.id}] 来自 ${rec.fromKey || '会话'}：${rec.summary}\n回复「同意 ${rec.id}」或「拒绝 ${rec.id}」，也可在控制台审批。`); } catch {}
+        }
+        return {
+          ok: true,
+          pendingApproval: true,
+          approvalId: rec.id,
+          message: `已提交主人审批（${rec.id}），主人同意后将自动执行。`,
+        };
+      }
       throw new Error('仅在主人明确指令时允许执行 B站写操作');
     }
     const creds = readBiliCredentials(paths);

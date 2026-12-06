@@ -193,15 +193,18 @@ export async function renderChannels(host, { refreshStatusBar }) {
               </div>
             </div>`).join('') || '<p class="muted">暂无 QQ 会话状态</p>'}
         </div>
-        <div class="row" style="margin-bottom:8px">
-          <input id="todoText" placeholder="新增待办事项">
+        <div class="row" style="margin-bottom:8px;flex-wrap:wrap">
+          <input id="todoText" placeholder="新增待办事项" style="flex:2;min-width:140px">
+          <input id="todoDueAt" placeholder="提醒时间（可选，如 明天 09:00）" style="flex:1;min-width:150px">
           <button id="todoAdd" class="btn sm" style="flex-shrink:0">添加待办</button>
         </div>
         <div class="list">
           ${(qq.todos || []).slice(0, 8).map((t) => `
             <div class="list-item">
-              <span>${esc(t.text)} <small class="muted">(${esc(t.status)})</small></span>
-              ${t.status !== 'done' ? `<button class="btn ghost sm js-todo-done" data-id="${esc(t.id)}">完成</button>` : '<span class="tag">已完成</span>'}
+              <span>${esc(t.text)} <small class="muted">(${esc(t.status)}${t.dueLabel || t.dueAt ? ` · ${esc(t.dueLabel || t.dueAt)}` : ''})</small></span>
+              <div class="row">
+                ${t.status === 'pending' || t.status === 'reminded' ? `<button class="btn ghost sm js-todo-done" data-id="${esc(t.id)}">完成</button><button class="btn ghost sm js-todo-cancel" data-id="${esc(t.id)}">取消</button>` : `<span class="tag">${t.status === 'cancelled' ? '已取消' : '已完成'}</span>`}
+              </div>
             </div>`).join('')}
         </div>
       </div>
@@ -461,16 +464,27 @@ export async function renderChannels(host, { refreshStatusBar }) {
 
   document.getElementById('todoAdd')?.addEventListener('click', async () => {
     const text = document.getElementById('todoText').value.trim();
+    const dueAt = document.getElementById('todoDueAt')?.value.trim() || '';
     if (!text) return;
-    await api.post('/api/qq/todo-add', { text });
-    toast('已添加待办');
-    await renderChannels(host, { refreshStatusBar });
+    try {
+      await api.post('/api/qq/todo-add', { text, dueAt });
+      toast('已添加待办');
+      await renderChannels(host, { refreshStatusBar });
+    } catch (err) { toast(err.message, true); }
   });
 
   host.querySelectorAll('.js-todo-done').forEach((btn) => {
     btn.addEventListener('click', async () => {
       await api.post('/api/qq/todo-done', { id: btn.dataset.id });
       toast('待办已标为完成');
+      await renderChannels(host, { refreshStatusBar });
+    });
+  });
+
+  host.querySelectorAll('.js-todo-cancel').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      await api.post('/api/qq/todo-cancel', { id: btn.dataset.id });
+      toast('待办已取消');
       await renderChannels(host, { refreshStatusBar });
     });
   });
