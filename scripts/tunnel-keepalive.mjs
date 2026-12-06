@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 /**
- * 隧道守护：家里没人盯着时也要把 3002/3003 反穿到云服务器。
- *
- * 做法：起一个子进程跑 scripts/tunnel.mjs；子进程退出就记日志、等 10 秒再起。
- * 单实例：data/state/tunnel-keepalive.pid 里记自己的 pid，发现已有存活的守护就直接退出。
- * 日志：data/logs/tunnel.log（追加）。
+ * 隧道守护 + 云端记忆回传守护：
+ *  1) 家里没人盯着时保持 3002/3003 反穿与 3401 控制台映射，子进程退出 10 秒后重拉；
+ *  2) 启动 15 秒后及每 15 分钟自动检查云端记忆与核心数据变化，有更新时通过 WAL 热快照回传本地 data/backups/cloud-sync/；
+ *     可通过 STELLAR_CLOUD_BACKUP_INTERVAL_MS=0 禁用定时回传。
+ *  3) 单实例：data/state/tunnel-keepalive.pid；日志：data/logs/tunnel.log。
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -22,6 +22,14 @@ fs.mkdirSync(stateDir, { recursive: true });
 const logFile = path.join(logDir, 'tunnel.log');
 const pidFile = path.join(stateDir, 'tunnel-keepalive.pid');
 const tunnelScript = path.join(here, 'tunnel.mjs');
+const backupScript = path.join(here, 'cloud-backup.mjs');
+
+const BACKUP_INTERVAL_MS = (() => {
+  const raw = process.env.STELLAR_CLOUD_BACKUP_INTERVAL_MS;
+  if (raw === undefined || raw === '') return 15 * 60 * 1000;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? n : 15 * 60 * 1000;
+})();
 
 function log(...args) {
   const line = new Date().toISOString() + ' ' + args.map((a) => String(a)).join(' ');
@@ -50,7 +58,22 @@ try {
 fs.writeFileSync(pidFile, String(process.pid));
 
 let child = null;
+let backupChild = null;
+let backupRunning = false;
+let initBackupTimer = null;
+let backupIntervalTimer = null;
 let stopping = false;
+
+function pipeLines(stream, tag) {
+  stream.setEncoding('utf8');
+  let buf = '';
+  stream.on('data', (chunk) => {
+    buf += chunk;
+    const lines = buf.split('\n');
+    buf = lines.pop();
+    for (const l of lines) if (l.trim()) log(tag + l);
+  });
+}
 
 function start() {
   if (stopping) return;
@@ -60,18 +83,8 @@ function start() {
     stdio: ['ignore', 'pipe', 'pipe'],
     windowsHide: true,
   });
-  const pipe = (stream, tag) => {
-    stream.setEncoding('utf8');
-    let buf = '';
-    stream.on('data', (chunk) => {
-      buf += chunk;
-      const lines = buf.split('\n');
-      buf = lines.pop();
-      for (const l of lines) if (l.trim()) log(tag + l);
-    });
-  };
-  pipe(child.stdout, '');
-  pipe(child.stderr, '[err] ');
+  pipeLines(child.stdout, '');
+  pipeLines(child.stderr, '[err] ');
   child.on('exit', (code, signal) => {
     log('[keepalive] 隧道退出 code=' + code + ' signal=' + signal + '，10 秒后重启');
     child = null;
@@ -80,10 +93,43 @@ function start() {
   child.on('error', (e) => log('[keepalive] 启动失败：' + e.message));
 }
 
+function triggerCloudBackup() {
+  if (stopping || BACKUP_INTERVAL_MS <= 0 || !fs.existsSync(backupScript)) return;
+  if (backupRunning) {
+    log('[backup] 上一轮云端回传尚未结束，跳过本轮触发');
+    return;
+  }
+  backupRunning = true;
+  backupChild = spawn(process.execPath, [backupScript], {
+    cwd: path.dirname(here),
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+  // stderr 记精简进度/错误；stdout 的完整 JSON 仅在失败或排障时按需查看，避免日志刷屏
+  pipeLines(backupChild.stderr, '');
+  backupChild.on('exit', (code, signal) => {
+    backupRunning = false;
+    backupChild = null;
+    if (code !== 0 && !stopping) {
+      log('[backup] 云端回传异常退出 code=' + code + ' signal=' + signal + '（不影响隧道，将在下周期重试）');
+    }
+  });
+  backupChild.on('error', (e) => {
+    backupRunning = false;
+    backupChild = null;
+    log('[backup] 启动回传脚本失败：' + e.message);
+  });
+}
+
 function stop() {
   stopping = true;
+  if (initBackupTimer) clearTimeout(initBackupTimer);
+  if (backupIntervalTimer) clearInterval(backupIntervalTimer);
   try {
     if (child) child.kill();
+  } catch {}
+  try {
+    if (backupChild) backupChild.kill();
   } catch {}
   setTimeout(() => process.exit(0), 200);
 }
@@ -92,3 +138,9 @@ process.on('SIGINT', stop);
 process.on('SIGTERM', stop);
 
 start();
+
+if (BACKUP_INTERVAL_MS > 0 && fs.existsSync(backupScript)) {
+  initBackupTimer = setTimeout(triggerCloudBackup, 15_000);
+  backupIntervalTimer = setInterval(triggerCloudBackup, BACKUP_INTERVAL_MS);
+  log('[backup] 已开启云端记忆增量回传（间隔 ' + Math.round(BACKUP_INTERVAL_MS / 60000) + ' 分钟）');
+}

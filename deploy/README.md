@@ -97,3 +97,14 @@ cat data/state/tunnel-keepalive.pid
 3. **（可选）放行 Tailnet 私网设备写入权限**：
    控制台对非本机回环来源默认只读；若需通过 Tailscale 在手机/外网修改配置，可在登录控制台「安全与访问控制」或通过本机接口将 `["100.", "fd7a:115c:a1e0:"]` 写入 `/var/lib/stellar-lite/state/remote-allow.json`。
 4. **访问方式**：使用 `http://stellar-lite.<你的tailnet>.ts.net`（或开启 HTTPS 后的 `https://` 地址）访问；`tailscale serve` 按域名路由，直接访问裸 IP 会返回 `404`。
+
+## 8. 云端记忆与核心数据自动回传本地备份
+
+- **自动调度**：`scripts/tunnel-keepalive.mjs` 在启动 15 秒后及每 15 分钟自动执行 `scripts/cloud-backup.mjs`（设 `STELLAR_CLOUD_BACKUP_INTERVAL_MS=0` 可关闭）。
+- **手动触发**：`npm run cloud:backup`（需先传 `--host`、设 `ECS_HOST` 或配好 `memory.remoteMaintenance.sshTarget`；无更新秒跳过）或 `npm run cloud:backup:force`。
+- **一致性与安全边界**：
+  - 在云端以 `stellar` 身份执行 `SQLite VACUUM INTO` + `PRAGMA integrity_check`，不影响云端在线写入，也不污染文件属主。
+  - 仅拉回记忆库（`characters/*/memory/memory.db`）、人设卡、`images`、`inbox`、`sessions`、`notepad`、`safety-boundary.md` 及非密钥 `state/` 文件；严密排除 `config.json`、`console-token`、`panel-token.txt`、`bili-credentials.json` 等所有密钥。
+- **本地落盘位置**：
+  - 最新完整镜像：`data/backups/cloud-sync/latest/`
+  - 历史快照压缩包（默认滚动保留最新 14 份）：`data/backups/cloud-sync/snapshots/cloud-backup-*.tar.gz`

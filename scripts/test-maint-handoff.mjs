@@ -317,6 +317,77 @@ await testCase('12. push 之后本地库又变了 → pull 作废并清掉 pendi
   assert.equal(after.pending, null, '作废后必须清掉 pending，否则每次启动都白试一次');
 });
 
+await testCase('13. 云端备份路径白名单与指纹变更灵敏度', async () => {
+  const { isAllowedBackupRelPath, computeManifestFingerprint } = await import('./cloud-backup.mjs');
+  for (const okPath of [
+    'characters/cetus/memory/memory.db',
+    'characters/cetus/persona.md',
+    'characters/cetus/images/photo.png',
+    'inbox/2026-12-06.jsonl',
+    'sessions/owner-1.json',
+    'notepad/notes.md',
+    'safety-boundary.md',
+    'state/contacts.json',
+    'state/token-usage-2026-12.jsonl',
+  ]) {
+    assert.equal(isAllowedBackupRelPath(okPath), true, `应当放行备份路径: ${okPath}`);
+  }
+  assert.equal(isAllowedBackupRelPath('characters/cetus/memory/memory.db-wal', { includeWalInFingerprint: true }), true);
+  assert.equal(isAllowedBackupRelPath('characters/cetus/memory/memory.db-wal', { includeWalInFingerprint: false }), false);
+
+  for (const badPath of [
+    'config.json',
+    'state/panel-token.txt',
+    'state/console-token',
+    'state/panel-sessions.json',
+    'state/panel-login-codes.json',
+    'state/bili-credentials.json',
+    'state/snowluma-webui.pass',
+    'state/remote-allow.json',
+    'characters/cetus/memory/memory-trash/2026-12-06.jsonl',
+    'logs/brain.jsonl',
+    '../etc/passwd',
+    'characters/../config.json',
+  ]) {
+    assert.equal(isAllowedBackupRelPath(badPath, { includeWalInFingerprint: true }), false, `必须拦截敏感或越权路径: ${badPath}`);
+  }
+
+  const f1 = computeManifestFingerprint([
+    { path: 'b.txt', size: 20, mtimeMs: 200 },
+    { path: 'a.txt', size: 10, mtimeMs: 100 },
+  ]);
+  const f2 = computeManifestFingerprint([
+    { path: 'a.txt', size: 10, mtimeMs: 100 },
+    { path: 'b.txt', size: 20, mtimeMs: 200 },
+  ]);
+  const f3 = computeManifestFingerprint([
+    { path: 'a.txt', size: 11, mtimeMs: 100 },
+    { path: 'b.txt', size: 20, mtimeMs: 200 },
+  ]);
+  assert.equal(f1, f2, '不同顺序同一清单应得到同一指纹');
+  assert.notEqual(f1, f3, '文件大小或时间变化必须改变指纹');
+});
+
+await testCase('14. 云端快照滚动轮转只保留最新 N 份', async () => {
+  const { pruneOldSnapshots } = await import('./cloud-backup.mjs');
+  const snapDir = dirOf('cloud-prune');
+  const names = [
+    'cloud-backup-20261201-010000.tar.gz',
+    'cloud-backup-20261202-010000.tar.gz',
+    'cloud-backup-20261203-010000.tar.gz',
+    'cloud-backup-20261204-010000.tar.gz',
+  ];
+  for (const n of names) fs.writeFileSync(path.join(snapDir, n), 'x', 'utf8');
+  fs.writeFileSync(path.join(snapDir, 'unrelated.txt'), 'keep', 'utf8');
+
+  const res = pruneOldSnapshots(snapDir, 2);
+  assert.equal(res.kept, 2);
+  assert.deepEqual(res.removed, ['cloud-backup-20261202-010000.tar.gz', 'cloud-backup-20261201-010000.tar.gz']);
+  assert.equal(fs.existsSync(path.join(snapDir, 'cloud-backup-20261204-010000.tar.gz')), true);
+  assert.equal(fs.existsSync(path.join(snapDir, 'cloud-backup-20261203-010000.tar.gz')), true);
+  assert.equal(fs.existsSync(path.join(snapDir, 'unrelated.txt')), true);
+});
+
 const failed = results.filter((r) => !r.ok);
 console.log('');
 console.log('结果：' + (results.length - failed.length) + '/' + results.length + ' 通过');

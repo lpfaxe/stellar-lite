@@ -30,7 +30,9 @@
     "maint:run": "node scripts/maint/sync.mjs pre-start",
     "maint:push": "node scripts/maint/sync.mjs push",
     "maint:pull": "node scripts/maint/sync.mjs pull",
-    "maint:deploy": "node scripts/maint/deploy-server.mjs"
+    "maint:deploy": "node scripts/maint/deploy-server.mjs",
+    "cloud:backup": "node scripts/cloud-backup.mjs",
+    "cloud:backup:force": "node scripts/cloud-backup.mjs --force"
   },
   "dependencies": {
     "ssh2": "^1.17.0"
