@@ -108,3 +108,20 @@ cat data/state/tunnel-keepalive.pid
 - **本地落盘位置**：
   - 最新完整镜像：`data/backups/cloud-sync/latest/`
   - 历史快照压缩包（默认滚动保留最新 14 份）：`data/backups/cloud-sync/snapshots/cloud-backup-*.tar.gz`
+
+## 9. 云端常见稳定性坑位与快捷启动
+
+1. **Tailscale 与 `systemd-resolved` DNS 超时防护（云服务器必查）**：
+   - 启动 Tailscale 时务必保持 `--accept-dns=false`，避免覆盖宿主 DNS 路由。
+   - 若云主机默认仅依赖 DHCP 内网 DNS 并间歇出现 `DNS 超时` / `fetch failed`，可在 `/etc/systemd/resolved.conf` 设置全局 `DNS=223.5.5.5 223.6.6.6` 与 `FallbackDNS=119.29.29.29 8.8.8.8` 后执行 `systemctl restart systemd-resolved`，确认 `resolvectl query api.deepseek.com` 秒级返回。
+2. **SSH 断线重连后反向端口 `3002/3003` 被僵尸 `sshd` 占住**：
+   - 默认 `sshd` 启用 `ClientAliveInterval 0` 时，家用宽带瞬断会让云端僵尸 `sshd` 长期占住 `127.0.0.1:3002/3003`，新隧道会报错 `Unable to bind`。
+   - 建议在云端新增 `/etc/ssh/sshd_config.d/99-keepalive.conf`：
+     ```ini
+     ClientAliveInterval 15
+     ClientAliveCountMax 2
+     TCPKeepAlive yes
+     ```
+     随后执行 `sshd -t && systemctl reload ssh`，约 30 秒内即可自动释放失活连接并恢复反向隧道。
+3. **云端快捷启动脚本（防误拉本地 `3400` 抢 WS）**：
+   - 可使用 `scripts/open-cloud-console.mjs`（Windows 可用桌面快捷方式指向 `wscript.exe "...\scripts\open-cloud-console.vbs"`），按 `127.0.0.1:3401` → 拉起 `scripts/start-tunnel.vbs` → `console.remoteUrl` → 已在运行的本机 `3400` 顺序打开控制台，不会在云端主跑模式下误起第二套本地服务。
