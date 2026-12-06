@@ -4,6 +4,15 @@ import { pathToFileURL } from 'node:url';
 import { assertOutboundSafe, checkPermission, assertPathInside } from '../../core/security/guards.js';
 import { validateFetchUrl, safeFetchBuffer, looksLikeImageBuffer } from '../../core/security/safe-fetch.js';
 import { extractDocument } from '../media/doc-extract.js';
+import {
+  DEFAULT_VOICE_MAX_BYTES,
+  audioExtOf,
+  extractRecordTextResult,
+  isAudioFileName,
+  saveVoiceBuffer,
+  transcribeAudio,
+  voiceGatewayCandidates,
+} from '../media/audio-transcribe.js';
 
 function detectImageMime(buf) {
   if (!buf || buf.length < 12) return 'image/jpeg';
@@ -183,9 +192,10 @@ export function createQqTool({ paths, getConfig, socialStore, waitQueue, sticker
         userId: m.userId || '',
         plain: String(m.plain || m.text || '').slice(0, 260),
         isSelf: Boolean(m.isSelf),
-        hasMedia: Boolean(m.hasMedia || m.images?.length || m.files?.length),
+        hasMedia: Boolean(m.hasMedia || m.images?.length || m.files?.length || m.records?.length),
         imageCount: Array.isArray(m.images) ? m.images.length : 0,
         fileCount: Array.isArray(m.files) ? m.files.length : 0,
+        recordCount: Array.isArray(m.records) ? m.records.length : 0,
         ...(Array.isArray(m.files) && m.files.length ? { files: m.files.map((f) => ({ name: f.name, size: f.size })) } : {}),
         ...(m.replyToMessageId ? { replyToMessageId: m.replyToMessageId } : {}),
       });
@@ -447,7 +457,9 @@ export function createQqTool({ paths, getConfig, socialStore, waitQueue, sticker
                 name: String(seg.data.name || seg.data.file || '未命名文件'),
                 size: Number(seg.data.file_size || seg.data.size || 0) || 0,
                 fileId: String(seg.data.file_id || seg.data.id || ''),
-                url: String(seg.data.url || ''),
+                url: String(seg.data.url || seg.data.file_url || ''),
+                busid: seg.data.busid ?? '',
+                fileHash: String(seg.data.file_hash || ''),
               });
             }
           }
@@ -465,15 +477,15 @@ export function createQqTool({ paths, getConfig, socialStore, waitQueue, sticker
       let fileUrl = String(f.url || '').trim();
       if (!fileUrl && f.fileId && cfg.snowluma?.enabled) {
         const isGroup = key.startsWith('group:');
-        const actionName = isGroup ? 'get_group_file_url' : 'get_private_file_url';
-        const params = isGroup
-          ? { group_id: Number(key.replace('group:', '')), file_id: f.fileId }
-          : { user_id: Number(key.replace('private:', '')), file_id: f.fileId };
-        const urlRes = await onebot.call(actionName, params).catch(() => null);
+        const urlRes = isGroup
+          ? await onebot.getGroupFileUrl(key.replace('group:', ''), f.fileId, f.busid).catch(() => null)
+          : await onebot.getPrivateFileUrl(key.replace('private:', ''), f.fileId, f.fileHash).catch(() => null);
         if (urlRes?.url) fileUrl = String(urlRes.url);
       }
       let docBuf;
-      if (/^https?:\/\//i.test(fileUrl)) {
+      if (/^base64:\/\//i.test(fileUrl)) {
+        docBuf = Buffer.from(fileUrl.slice(9), 'base64');
+      } else if (/^https?:\/\//i.test(fileUrl)) {
         const dl = await safeFetchBuffer(fileUrl, 32 * 1024 * 1024, { allowNonImage: true, timeoutMs: 25000 });
         docBuf = dl.buffer;
       } else if (fileUrl) {
@@ -482,14 +494,54 @@ export function createQqTool({ paths, getConfig, socialStore, waitQueue, sticker
       } else {
         throw new Error(`找不到文件「${f.name}」的下载地址`);
       }
+      if (isAudioFileName(f.name)) {
+        const maxBytes = Number(cfg.audio?.maxBytes) || DEFAULT_VOICE_MAX_BYTES;
+        const maxKeep = Number(cfg.audio?.maxKeepFiles) || 80;
+        const ext = audioExtOf(f.name) || '.mp3';
+        const saved = saveVoiceBuffer(paths, docBuf, { prefix: 'file', ext, maxBytes, maxKeep });
+        const tr = await transcribeAudio({
+          buffer: docBuf,
+          filePath: saved.file,
+          fileName: f.name,
+          cfg,
+          paths,
+          language: args.language || '',
+        });
+        return {
+          ...tr,
+          messageId: mid,
+          sourceKind: 'audio_file',
+          fileName: f.name,
+          kind: 'audio',
+          kindLabel: `音频文件（${ext.slice(1)}）`,
+          note: '不要把内部文件路径发给对方',
+        };
+      }
       const parsed = await extractDocument({
         buffer: docBuf,
         fileName: f.name,
         maxChars: Number(args.maxChars) || 12000,
         maxPages: Number(args.maxPages) || 15,
         maxRows: Number(args.maxRows) || 250,
+        startPage: args.startPage,
+        endPage: args.endPage,
       });
-      if (!parsed.ok) throw new Error(parsed.error || `无法解析文件 ${f.name}`);
+      if (!parsed.ok) {
+        if (parsed.suspectScan) {
+          return {
+            ok: false,
+            messageId: mid,
+            fileName: f.name,
+            kind: parsed.kind,
+            kindLabel: parsed.kindLabel,
+            suspectScan: true,
+            meta: parsed.meta,
+            error: parsed.error,
+            hint: parsed.hint,
+          };
+        }
+        throw new Error(parsed.error || `无法解析文件 ${f.name}`);
+      }
       return {
         ok: true,
         messageId: mid,
@@ -499,7 +551,223 @@ export function createQqTool({ paths, getConfig, socialStore, waitQueue, sticker
         chars: parsed.chars,
         clipped: parsed.clipped,
         meta: parsed.meta,
+        ...(parsed.suspectScan ? { suspectScan: true, warning: parsed.warning, hint: parsed.hint } : {}),
         text: parsed.text,
+      };
+    }
+
+    if (act === 'transcribe_audio') {
+      const extractRecords = (m) => {
+        const out = [];
+        if (Array.isArray(m?.records)) out.push(...m.records);
+        if (Array.isArray(m?.message)) {
+          for (const seg of m.message) {
+            if (seg?.type === 'record' && seg.data) {
+              out.push({
+                file: String(seg.data.file || ''),
+                fileId: String(seg.data.file_id || seg.data.id || ''),
+                url: String(seg.data.url || seg.data.file_url || ''),
+              });
+            }
+          }
+        }
+        return out;
+      };
+      const extractAudioFiles = (m) => {
+        const out = [];
+        if (Array.isArray(m?.files)) {
+          for (const f of m.files) {
+            if (isAudioFileName(f?.name)) out.push(f);
+          }
+        }
+        if (Array.isArray(m?.message)) {
+          for (const seg of m.message) {
+            if (seg?.type === 'file' && seg.data) {
+              const name = String(seg.data.name || seg.data.file || '');
+              if (isAudioFileName(name)) {
+                out.push({
+                  name,
+                  size: Number(seg.data.file_size || seg.data.size || 0) || 0,
+                  fileId: String(seg.data.file_id || seg.data.id || ''),
+                  url: String(seg.data.url || seg.data.file_url || ''),
+                  busid: seg.data.busid ?? '',
+                  fileHash: String(seg.data.file_hash || ''),
+                });
+              }
+            }
+          }
+        }
+        return out;
+      };
+
+      let mid = String(args.messageId || '').trim();
+      let target = mid ? (st.recentMessages || []).find((m) => String(m.messageId) === mid) : null;
+      if (!target && !mid) {
+        target = [...(st.recentMessages || [])].slice(-5).reverse().find((m) => (
+          !m.isSelf && ((Array.isArray(m.records) && m.records.length > 0) || extractAudioFiles(m).length > 0)
+        )) || null;
+        if (target?.messageId) mid = String(target.messageId);
+      }
+      if (!target && cfg.snowluma?.enabled && mid) {
+        target = await onebot.getMsg(mid).catch(() => null);
+      }
+      if (!target && !mid) {
+        throw new Error('未找到包含语音或音频文件的消息');
+      }
+
+      let records = extractRecords(target);
+      let audioFiles = extractAudioFiles(target);
+      if (!records.length && !audioFiles.length && cfg.snowluma?.enabled && mid) {
+        const fresh = await onebot.getMsg(mid).catch(() => null);
+        records = extractRecords(fresh);
+        audioFiles = extractAudioFiles(fresh);
+      }
+
+      const maxBytes = Number(cfg.audio?.maxBytes) || DEFAULT_VOICE_MAX_BYTES;
+      const maxKeep = Number(cfg.audio?.maxKeepFiles) || 80;
+
+      // QQ 语音段：优先请 SnowLuma 服务端直接转写（get_record_text），再尝试网关 WAV + HTTP ASR
+      if (records.length || (!audioFiles.length && mid)) {
+        if (cfg.snowluma?.enabled && mid) {
+          try {
+            const rt = await onebot.getRecordText(mid);
+            const txt = extractRecordTextResult(rt);
+            if (txt) {
+              return {
+                ok: true,
+                messageId: mid,
+                sourceKind: 'voice',
+                provider: 'snowluma:get_record_text',
+                text: txt,
+                note: '不要把内部文件路径发给对方',
+              };
+            }
+          } catch {}
+        }
+
+        const rec = records[0] || {};
+        const candidates = voiceGatewayCandidates(rec);
+        let buf = null;
+        let resolvedName = 'qq.wav';
+        let ext = '.wav';
+
+        if (cfg.snowluma?.enabled && candidates.length) {
+          for (const cand of candidates) {
+            try {
+              const gw = await onebot.getRecord(cand, 'wav');
+              const b64 = String(gw?.base64 || gw?.data?.base64 || '').trim();
+              if (b64) {
+                buf = Buffer.from(b64.replace(/^data:[^,]+,/, ''), 'base64');
+                resolvedName = `${cand}.wav`;
+                ext = '.wav';
+                break;
+              }
+            } catch {}
+          }
+        }
+        if (!buf) {
+          const url = String(rec.url || '').trim();
+          const fileSpec = String(rec.file || '').trim();
+          if (/^https?:\/\//i.test(url)) {
+            const dl = await safeFetchBuffer(url, maxBytes, { allowNonImage: true, timeoutMs: 25000 });
+            buf = dl.buffer;
+            ext = audioExtOf(url) || '.amr';
+            resolvedName = `qq${ext}`;
+          } else if (/^https?:\/\//i.test(fileSpec)) {
+            const dl = await safeFetchBuffer(fileSpec, maxBytes, { allowNonImage: true, timeoutMs: 25000 });
+            buf = dl.buffer;
+            ext = audioExtOf(fileSpec) || '.amr';
+            resolvedName = `qq${ext}`;
+          } else if (fileSpec.startsWith('base64://')) {
+            buf = Buffer.from(fileSpec.slice(9), 'base64');
+            ext = '.amr';
+            resolvedName = 'qq.amr';
+          }
+        }
+        if (!buf || !buf.length) {
+          return {
+            ok: false,
+            messageId: mid,
+            sourceKind: 'voice',
+            code: 'audio.voice_fetch_failed',
+            error: '没能取到可转写的语音数据',
+            hint: '可以让对方重发一条语音，或直接打字说明。',
+          };
+        }
+        const saved = saveVoiceBuffer(paths, buf, { prefix: 'qq', ext, maxBytes, maxKeep });
+        const tr = await transcribeAudio({
+          buffer: buf,
+          filePath: saved.file,
+          fileName: resolvedName,
+          cfg,
+          paths,
+          language: args.language || '',
+          onebot: cfg.snowluma?.enabled ? onebot : null,
+          messageId: mid,
+          isRecord: true,
+          voiceCandidates: candidates,
+        });
+        return {
+          ...tr,
+          messageId: mid,
+          sourceKind: 'voice',
+          note: '不要把内部文件路径发给对方',
+        };
+      }
+
+      if (!audioFiles.length) {
+        throw new Error('未找到可转写的语音或音频文件');
+      }
+
+      const af = audioFiles[0];
+      let audioUrl = String(af.url || '').trim();
+      if (!audioUrl && af.fileId && cfg.snowluma?.enabled) {
+        const isGroup = key.startsWith('group:');
+        const urlRes = isGroup
+          ? await onebot.getGroupFileUrl(key.replace('group:', ''), af.fileId, af.busid).catch(() => null)
+          : await onebot.getPrivateFileUrl(key.replace('private:', ''), af.fileId, af.fileHash).catch(() => null);
+        if (urlRes?.url) audioUrl = String(urlRes.url);
+      }
+      if (!audioUrl && /^https?:\/\//i.test(String(af.file || ''))) {
+        audioUrl = String(af.file).trim();
+      }
+      let audioBuf = null;
+      if (/^base64:\/\//i.test(audioUrl)) {
+        audioBuf = Buffer.from(audioUrl.slice(9), 'base64');
+      } else if (/^https?:\/\//i.test(audioUrl)) {
+        const dl = await safeFetchBuffer(audioUrl, maxBytes, { allowNonImage: true, timeoutMs: 25000 });
+        audioBuf = dl.buffer;
+      } else if (audioUrl) {
+        const safePath = assertPathInside(audioUrl, [paths.mediaDir, paths.filesDir]);
+        audioBuf = fs.readFileSync(safePath);
+      }
+      if (!audioBuf || !audioBuf.length) {
+        return {
+          ok: false,
+          messageId: mid,
+          sourceKind: 'audio_file',
+          fileName: af.name,
+          code: 'audio.file_fetch_failed',
+          error: `没能取到音频文件「${af.name}」的内容`,
+          hint: '确认文件未过期，或请对方重新发送一次。',
+        };
+      }
+      const ext = audioExtOf(af.name) || '.mp3';
+      const saved = saveVoiceBuffer(paths, audioBuf, { prefix: 'file', ext, maxBytes, maxKeep });
+      const tr = await transcribeAudio({
+        buffer: audioBuf,
+        filePath: saved.file,
+        fileName: af.name,
+        cfg,
+        paths,
+        language: args.language || '',
+      });
+      return {
+        ...tr,
+        messageId: mid,
+        sourceKind: 'audio_file',
+        fileName: af.name,
+        note: '不要把内部文件路径发给对方',
       };
     }
 

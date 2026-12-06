@@ -253,7 +253,9 @@ export class AgentLoop {
               peerId,
             };
             const rawRes = await this.registry.execute(toolName, args, ctx);
-            if (toolName === 'qq' && ['send', 'reply_and_finish', 'send_image', 'sticker_send'].includes(String(args?.action || '').toLowerCase())) {
+            const effectiveTool = toolName === 'tool_use' ? String(args?.tool || '').trim() : toolName;
+            const effectiveAction = String(args?.action || args?.params?.action || '').toLowerCase();
+            if (effectiveTool === 'qq' && ['send', 'reply_and_finish', 'send_image', 'sticker_send'].includes(effectiveAction)) {
               qqReplied = true;
             }
             let res = rawRes;
@@ -266,9 +268,9 @@ export class AgentLoop {
             }
 
             let rulePrefix = '';
-            if (toolName !== 'tool_help' && !sessionSeenTools.has(toolName)) {
-              sessionSeenTools.add(toolName);
-              const tip = this.registry.firstUseNotice(toolName);
+            if (effectiveTool && effectiveTool !== 'tool_help' && !sessionSeenTools.has(effectiveTool)) {
+              sessionSeenTools.add(effectiveTool);
+              const tip = this.registry.firstUseNotice(effectiveTool);
               if (tip) rulePrefix = `${tip}\n---\n`;
             }
             outputText = rulePrefix + (typeof res === 'string' ? res : JSON.stringify(res, null, 2));

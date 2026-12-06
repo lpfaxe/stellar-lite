@@ -1,21 +1,32 @@
 const HELP_TOPICS = {
-  qq: `【QQ 工具（tool: qq）】
-常用动作 action：
+  tool_use: `【全量扩展工具调用器（tool: tool_use，工具数不设上限）】
+用法：当某个扩展工具未固定在「常用工具列」时，先用 tool_help(topic="<工具名>") 查动作与参数，再调：
+tool_use({ "tool": "<工具名>", "action": "<动作名>", "params": { ... } })
+示例：
+- 发 QQ 空间说说：tool_use({ "tool": "qzone", "action": "post", "params": { "text": "今日份散步", "right": 4, "go": false } })
+  （或直接通过 QQ 大类转调：qq({ "action": "qzone_post", "text": "今日份散步", "right": 4, "go": false })）
+- 查主人记事本：tool_use({ "tool": "notepad", "action": "list", "params": {} })
+- 抓 RSS 新条：tool_use({ "tool": "rss", "action": "fetch", "params": {} })`,
+
+  qq: `【QQ 工具大类（含聊天/媒体 qq + 空间说说 qzone）】
+一、QQ 聊天与媒体（qq）：
 - send: 发送 QQ 消息（参数 key, token, messages: string|string[], replyToMessageId?, atUserId?, stickerId?, throughSeq?, close?）。7成回复用1条（messages:["一句"]），3成在有转折/补充时用2条，自然交错；私聊回最新一句不传 replyToMessageId。
 - reply_and_finish: 回最后一句并同时自然结束本段对话（参数 key, token, messages, summary?, nextOpening?），比先 send 再 close 省一轮上下文。
-- snapshot / unread / detail / images / read_file / active_members: 补查未读/消息详情/看图（images 传 messageId）/读群或私聊文件附件（read_file 支持 xlsx/docx/pptx/pdf/csv/txt）/活跃成员。
+- snapshot / unread / detail / images / read_file / transcribe_audio / active_members: 补查未读/消息详情/看图（images 传 messageId）/读群或私聊文件附件（read_file 支持 xlsx/docx/pptx/pdf/csv/txt，音频自动转写）/听语音或音频文件（transcribe_audio 传 messageId，禁止把内部路径发给对方）/活跃成员。
 - wait: 二代仿真等待/观察（参数 key, token, purpose="reply"|"messages", timeoutMs?, quietMs?）。决定潜水前（非明确告别）先等 300000ms 沉睡观察。
 - mark_read / close / wake_config: 提交已读水位 throughSeq、自然收尾或修改唤醒配置（config: {mode, infinite, triggers}）。
 - poke / forward / send_image / list_groups / status: 拍一拍、拆合并转发、发送本地媒体图（filePath）、主人查群列表、查登录态。
 - stickers_list / sticker_image / sticker_send / sticker_collect: 查收藏表情、先看某张表情长啥样、发送表情（stickerId="#01"）或直接用 messageId 一步收藏对方发的图/表情。
-- slang_query / slang_submit / contacts / ask_owner / todo: 黑话、通讯录、替人问主人、待办提醒（actionMode="list"|"add"|"done"）。`,
+- slang_query / slang_submit / contacts / ask_owner / todo: 黑话、通讯录、替人问主人、待办提醒（actionMode="list"|"add"|"done"）。
+二、QQ 空间说说（归属 QQ 工具大类 · qzone）：
+- 可直接调 qq(action="qzone_profile" | "qzone_list" | "qzone_post" | "qzone_delete" | "qzone_react", ...) 或 tool_use(tool="qzone", action=..., params=...)，详细规则见 tool_help(topic="qzone")。`,
 
   bili: `【B站工具（tool: bili，无 shell 直连）】
 说明：已关闭一切主动巡航与任务要求，仅在主人明确要求时才调用写动作，不主动发评论/动态/私信/三连。
 只读动作 action：
 - status: 今日进度/本周观看额度/冷却/日记末尾汇总。
 - feed / focus: 选题器与前沿选题（n? / refresh?）。
-- debrief / subtitles / find: 看懂一条视频（简介+字幕摘要+热评，传 withCover:true 可直接看封面图；subtitles/find 按关键词或时间戳查字幕段落，参数 bvid, query?, atSec?）。
+- debrief / subtitles / find / video_index / video_query: 看懂一条视频（简介+字幕摘要+热评，传 withCover:true 可直接看封面图；subtitles 同步落盘 .srt；find 按关键词或时间戳查字幕段落；video_index 为单条视频建立字幕+故事板画面索引，video_query(bvid, query?, atSec?, mode="auto"|"text"|"visual") 可连续追问并附带故事板画面）。
 - search / comments / comment_digest / likes / watch_history / my / quota / fish_guard / diary / report / link。
 写动作 action（仅主人明确要求时可执行，需传 go: true）：
 - score: 给视频记分（bvid, score: 0..20）。
@@ -51,7 +62,8 @@ const HELP_TOPICS = {
 动作 action：
 - files_list / files_read / files_save: 读写主人文件柜（自动禁止读取 index.jsonl 与密钥文件）。
 - diagram_function / diagram_curve / diagram_mindmap: 本地精准绘制函数图/极坐标曲线/思维导图 PNG。
-- doc_read / pdf_read: 读取本地文件柜/媒体目录内 xlsx/docx/pptx/pdf/csv/txt 等文档正文（path 或 name）。
+- pdf_check / doc_read / pdf_read: 先用 pdf_check 快速体检 PDF（区分文本层与疑似扫描件 <20 字/页，小文件直接返回正文）；再用 doc_read / pdf_read 传 startPage/endPage 分段读取本地文件柜/媒体目录内 pdf/xlsx/docx/pptx/csv/txt（path 或 name）。
+- audio_transcribe / audio_status: 转写文件柜或媒体目录内的 mp3/wav/m4a/amr 等音频文件，或查看音频转写配置状态。
 - webimg_search / webimg_list: 搜索或列出网页配图资源。
 - douyin_read / vlog_status: 解析抖音公开分享文本（域名白名单+SSRF校验）或查看 vlog 队列状态。`,
 
@@ -89,16 +101,51 @@ export function helpTopicsOverview() {
   return Object.keys(HELP_TOPICS).join(' / ');
 }
 
-export function getHelpText(topic = '') {
+export function getHelpText(topic = '', catalog = null) {
   const key = String(topic || '').trim().toLowerCase();
   if (!key || key === 'list' || key === 'all') {
+    if (catalog && Array.isArray(catalog.categories)) {
+      const lines = [
+        `全量分层工具目录（共 ${catalog.totalTools} 个工具，不设总数上限；其中 ${catalog.frequentCount} 个固定在常用工具列，其余用 tool_use 调用）：`,
+      ];
+      for (const cat of catalog.categories) {
+        lines.push(`\n◆ ${cat.label}（${cat.id}）— ${cat.desc || ''}`);
+        for (const t of cat.tools || []) {
+          const slot = t.frequent ? '常用工具列' : '扩展 · tool_use';
+          const state = t.enabled ? '' : ' [已停用]';
+          lines.push(`  - [${t.subLabel || t.name}] ${t.name} (${slot}${state}): ${t.overview}`);
+        }
+      }
+      lines.push('\n示例：tool_help(topic="qzone") 或 tool_use(tool="qzone", action="profile", params={})');
+      return lines.join('\n');
+    }
     return [
       '可用工具说明书专题（按需传入 topic 查询详细参数与边界）：',
       ...Object.keys(HELP_TOPICS).map((k) => `- ${k}: ${HELP_TOPICS[k].split('\n')[0]}`),
       '',
-      '示例：tool_help(topic="qq") 或 tool_help(topic="bili")',
+      '示例：tool_help(topic="qq") 或 tool_help(topic="qzone")',
     ].join('\n');
   }
   if (HELP_TOPICS[key]) return HELP_TOPICS[key];
+  if (catalog && Array.isArray(catalog.categories)) {
+    for (const cat of catalog.categories) {
+      if (cat.id.toLowerCase() === key) {
+        return [
+          `【大类：${cat.label}（${cat.id}）】${cat.desc || ''}`,
+          ...(cat.tools || []).map((t) => `- ${t.name} [${t.subLabel || t.name}] (${t.frequent ? '常用列' : 'tool_use'}): actions=${(t.actions || []).join(', ')}${t.example ? ` | 示例: ${t.example}` : ''}`),
+        ].join('\n');
+      }
+      const hit = (cat.tools || []).find((t) => t.name.toLowerCase() === key);
+      if (hit) {
+        return [
+          `【${hit.name}（归属大类：${cat.label} / ${hit.subLabel || hit.name}）】`,
+          hit.description || hit.overview,
+          hit.actions?.length ? `可用 action: ${hit.actions.join(', ')}` : '',
+          hit.example ? `示例参数: ${hit.example}` : '',
+          hit.frequent ? '调用方式：直接调用或 tool_use' : `调用方式：tool_use(tool="${hit.name}", action="...", params={...})`,
+        ].filter(Boolean).join('\n');
+      }
+    }
+  }
   return `未找到专题「${key}」。可选专题：${helpTopicsOverview()}`;
 }

@@ -1,7 +1,10 @@
 import { api } from './api.js';
 import { initTheme } from './theme.js';
-import { esc, toast } from './ui.js';
+import { confirmDialog, esc, toast } from './ui.js';
 import { renderOverview } from './pages/overview.js';
+import { renderChat } from './pages/chat.js';
+import { renderConnect } from './pages/connect.js';
+import { renderTools } from './pages/tools.js';
 import { renderBrain } from './pages/brain.js';
 import { renderChannels } from './pages/channels.js';
 import { renderMemory } from './pages/memory.js';
@@ -12,20 +15,49 @@ import { renderMedia } from './pages/media.js';
 import { renderInbox } from './pages/inbox.js';
 
 const PAGES = {
-  overview: { title: '总览与运行', sub: '服务健康、今日花费、运行模式与生物钟计划', render: renderOverview },
-  inbox: { title: '全端收件箱', sub: 'QQ / B站 / QQ 空间 / 鱼缸小镇统一入箱、10 分钟快照与夜间归档', render: renderInbox },
-  brain: { title: '大脑与四件套', sub: '角色卡、安全边界、工具表与轻记忆索引预览', render: renderBrain },
-  channels: { title: '通道与工具能力', sub: 'QQ / B站 / QQ 空间 / 鱼缸小镇 / 文件柜与能力开关', render: renderChannels },
-  town: { title: '鱼缸小镇', sub: '真实接口状态、只读查询、动作提交与调用日志', render: renderTown },
-  media: { title: '图片夹', sub: '图片目录用量、原图预览与清理（默认上限 256MB）', render: renderMedia },
-  memory: { title: '记忆与记事本', sub: 'SQLite 分层记忆库、重要事实、人物侧写与主人记事本', render: renderMemory },
-  ops: { title: '日志、备份与导入', sub: '结构化运行日志、快照回滚与旧版数据只读导入', render: renderOps },
-  access: { title: '安全与访问控制', sub: '访问口令、一次性远控链接与可写 IP 白名单', render: renderAccess },
+  overview: { title: '首页', sub: 'Cetus 状态、今日概况与快捷互动', render: renderOverview },
+  chat: { title: '对话', sub: '与 Cetus 直接对话（独立沙箱或主人私聊视角）', render: renderChat },
+  inbox: { title: '收件箱', sub: 'QQ / B站 / QQ 空间 / 鱼缸小镇统一消息流与待办核对', render: renderInbox },
+  memory: { title: '记忆与人设', sub: '分层记忆检索、重要事实、人物侧写与主人记事本', render: renderMemory },
+  connect: { title: '连接与能力', sub: 'QQ / B站 / 小镇连接状态、能力分层与思考深度偏好', render: renderConnect },
+  media: { title: '图片夹', sub: '图片预览、目录用量与清理（默认上限 256MB）', render: renderMedia },
+  tools: { title: '分层工具中心', sub: '工具数不设上限 · 常用工具列固定管理与大类分级测试台', dev: true, render: renderTools },
+  channels: { title: '高级通道与策略', sub: '全量防误触开关面板、OneBot 连接与白名单底层配置', dev: true, render: renderChannels },
+  brain: { title: '大脑与四件套', sub: '角色卡、安全边界、上下文 Token 构成、模型参数与 Traces', dev: true, render: renderBrain },
+  town: { title: '鱼缸小镇调试', sub: '真实接口状态、只读查询、动作提交与调用日志', dev: true, render: renderTown },
+  ops: { title: '日志、备份与导入', sub: '结构化运行日志、快照回滚与旧版数据只读导入', dev: true, render: renderOps },
+  access: { title: '安全与访问控制', sub: '访问口令、一次性远控链接与可写 IP 白名单', dev: true, render: renderAccess },
 };
 
-const PRIMARY_MOBILE_PAGES = new Set(['overview', 'inbox', 'channels', 'memory']);
+const PRIMARY_MOBILE_PAGES = new Set(['overview', 'chat', 'inbox', 'memory']);
 
 let currentPage = 'overview';
+let devMode = false;
+
+try {
+  devMode = localStorage.getItem('sl_ui_mode') === 'dev';
+} catch {}
+
+function applyDevModeUi() {
+  document.body.classList.toggle('dev-mode', devMode);
+  const sub = document.getElementById('brandSubtitle');
+  if (sub) sub.textContent = devMode ? 'Cetus 开发者面板' : 'Cetus 陪伴台';
+  document.querySelectorAll('.js-dev-toggle').forEach((btn) => {
+    btn.textContent = devMode ? '返回简洁模式' : '开发者面板';
+    btn.classList.toggle('is-dev-on', devMode);
+  });
+}
+
+function setDevMode(next, { navigateIfNeeded = true } = {}) {
+  devMode = Boolean(next);
+  try { localStorage.setItem('sl_ui_mode', devMode ? 'dev' : 'user'); } catch {}
+  applyDevModeUi();
+  if (!devMode && PAGES[currentPage]?.dev && navigateIfNeeded) {
+    openPage('overview');
+  } else {
+    openPage(currentPage);
+  }
+}
 
 function setDrawerOpen(open) {
   const drawer = document.getElementById('mobileDrawer');
@@ -79,11 +111,11 @@ async function refreshStatusBar() {
     const qqPill = (() => {
       const qq = s.qq || {};
       if (!qq.snowlumaEnabled || !qq.enabled) return `<span class="pill"><i></i>QQ 未启用</span>`;
-      const who = qq.nickname ? `${esc(qq.nickname)}(${esc(qq.selfId || '')})` : esc(qq.selfId || qq.targetUin || '');
+      const who = qq.nickname ? `${esc(qq.nickname)}` : esc(qq.selfId || qq.targetUin || '');
       if (qq.stale) return `<span class="pill err"><i></i>QQ 心跳超时</span>`;
       if (qq.loggedIn && qq.wsConnected) return `<span class="pill ok"><i></i>QQ 在线 · ${who}</span>`;
-      if (qq.loggedIn && !qq.wsConnected) return `<span class="pill err"><i></i>QQ WS断线 · 重连${esc(qq.reconnects || 0)}</span>`;
-      if (qq.wsConnected) return `<span class="pill warn"><i></i>QQ WS在连 · 待核验</span>`;
+      if (qq.loggedIn && !qq.wsConnected) return `<span class="pill err"><i></i>QQ WS断线</span>`;
+      if (qq.wsConnected) return `<span class="pill warn"><i></i>QQ WS在连</span>`;
       return `<span class="pill err"><i></i>QQ 离线</span>`;
     })();
 
@@ -91,14 +123,14 @@ async function refreshStatusBar() {
 
     const list = [
       s.lastFailure
-        ? `<span class="pill err" title="${esc(statusFailureTitle(s.lastFailure))}"><i></i>最近回合失败</span>`
+        ? `<span class="pill err" title="${esc(String(s.lastFailure?.error || ''))}"><i></i>最近回合失败</span>`
         : `<span class="pill ${s.model?.apiKeySet ? 'ok' : 'warn'}"><i></i>${esc(s.model?.model || 'dsv4.1')}${effortTag}</span>`,
       qqPill,
       `<span class="pill ${s.bili?.enabled ? 'ok' : ''}"><i></i>B站 ${s.bili?.enabled ? '就绪' : '关闭'}</span>`,
       ...(s.inbox?.needsReview > 0
         ? [`<span class="pill err"><i></i>收件箱 复核${esc(s.inbox.needsReview)}</span>`]
-        : (s.inbox?.pending > 0 ? [`<span class="pill warn"><i></i>收件箱 待处理${esc(s.inbox.pending)}</span>`] : [])),
-      `<span class="pill ${s.peak ? 'warn' : 'ok'}"><i></i>今日 ¥${Number(s.costTodayCny || 0).toFixed(3)} ${s.peak ? '峰时×2' : '谷期×1'}</span>`,
+        : (s.inbox?.pending > 0 ? [`<span class="pill warn"><i></i>收件箱 ${esc(s.inbox.pending)}</span>`] : [])),
+      `<span class="pill ${s.peak ? 'warn' : 'ok'}"><i></i>今日 ¥${Number(s.costTodayCny || 0).toFixed(3)}</span>`,
     ];
     pills.innerHTML = list.join('');
     return s;
@@ -107,12 +139,13 @@ async function refreshStatusBar() {
   }
 }
 
-function statusFailureTitle(lastFailure) {
-  return String(lastFailure?.error || '');
-}
-
 async function openPage(pageId) {
   if (!PAGES[pageId]) pageId = 'overview';
+  if (PAGES[pageId].dev && !devMode) {
+    devMode = true;
+    try { localStorage.setItem('sl_ui_mode', 'dev'); } catch {}
+    applyDevModeUi();
+  }
   currentPage = pageId;
   setDrawerOpen(false);
   syncNavActive(pageId);
@@ -126,16 +159,29 @@ async function openPage(pageId) {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }
   try {
-    await meta.render(host, { refreshStatusBar });
+    await meta.render(host, {
+      refreshStatusBar,
+      openPage,
+      isDevMode: () => devMode,
+      setDevMode: (v) => setDevMode(v),
+    });
   } catch (err) {
     host.innerHTML = `<div class="card"><h3>加载失败</h3><p class="muted">${esc(err?.message || String(err))}</p></div>`;
   }
 }
 
 initTheme(document.getElementById('themeToggle'));
+applyDevModeUi();
 
 document.querySelectorAll('[data-page]').forEach((btn) => {
   btn.addEventListener('click', () => openPage(btn.dataset.page));
+});
+
+document.querySelectorAll('.js-dev-toggle').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    setDevMode(!devMode);
+    toast(devMode ? '已打开开发者面板' : '已切换回简洁模式');
+  });
 });
 
 document.getElementById('mobileMenuBtn')?.addEventListener('click', () => {
@@ -157,8 +203,15 @@ document.addEventListener('keydown', (e) => {
 
 document.querySelectorAll('.js-btn-stop').forEach((btn) => {
   btn.addEventListener('click', async () => {
+    const ok = await confirmDialog({
+      title: '确认紧急停止？',
+      message: '启用紧急停止后，Cetus 将暂停响应一切 QQ 消息、定时任务与主动唤醒，直到你手动点击「恢复运行」。',
+      confirmText: '确认停止',
+      danger: true,
+    });
+    if (!ok) return;
     try {
-      await api.post('/api/stop', { reason: '管理员在顶栏触发紧急停止' });
+      await api.post('/api/stop', { reason: '管理员在开发者面板触发紧急停止' });
       toast('已紧急停止全部运行');
       setDrawerOpen(false);
       await refreshStatusBar();

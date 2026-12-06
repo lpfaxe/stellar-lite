@@ -1,6 +1,6 @@
 // 聊天限制（qq.chatGuard）的纯逻辑 + 进程内计数器。
 //
-// 背景（2026-12-05）：主人临时把原版 Stellar 的 Vela（2601728971）放进白名单做测试，
+// 背景：曾出现将另一个 AI 账号放进白名单后双方互回触发死循环，
 // 两个 AI 开始互相秒回，30 条消息每条几秒内回一条，直到主人手动停用。
 // 本项目的 wake-engine 对每条私聊都返回 wake=true，没有会话级上限；
 // 这条会话级限速补上「AI 账号每小时最多几次、两次之间至少隔多久」，
@@ -35,7 +35,7 @@ export function normalizeChatGuard(raw) {
     enabled: boolOr(source.enabled, DEFAULT_CHAT_GUARD.enabled),
     maxRepliesPerHour: clampInt(source.maxRepliesPerHour, DEFAULT_CHAT_GUARD.maxRepliesPerHour, 1, 1000),
     maxRepliesPerDay: clampInt(source.maxRepliesPerDay, DEFAULT_CHAT_GUARD.maxRepliesPerDay, 1, 10000),
-    // QQ 号按字符串比，避免 2601728971 与 "2601728971" 被当成两个账号。
+    // QQ 号按字符串比，避免 1000000002 与 "1000000002" 被当成两个账号。
     botPeers: peers.map((v) => String(v || '').trim()).filter(Boolean),
     botMaxRepliesPerHour: clampInt(source.botMaxRepliesPerHour, DEFAULT_CHAT_GUARD.botMaxRepliesPerHour, 1, 100),
     botMinGapMs: clampInt(source.botMinGapMs, DEFAULT_CHAT_GUARD.botMinGapMs, 0, 3600000),
@@ -132,9 +132,10 @@ export class ChatGuard {
     return normalizeChatGuard(cfg.qq?.chatGuard);
   }
 
-  times(key) {
+  times(key, refNow = Date.now()) {
     const list = this.history.get(key) || [];
-    const cutoff = Date.now() - 86400000;
+    const base = Number(refNow) || Date.now();
+    const cutoff = base - 86400000;
     return list.filter((t) => t >= cutoff);
   }
 
@@ -143,7 +144,7 @@ export class ChatGuard {
     const verdict = evaluateChatGuard({
       key,
       uin: userId,
-      times: this.times(key),
+      times: this.times(key, now),
       now,
       guard: this.config(),
       exempt: isOwner,
@@ -153,13 +154,14 @@ export class ChatGuard {
 
   /** 记一次真正入队的唤醒。 */
   note(key, now = Date.now()) {
-    const list = this.times(key);
-    list.push(Number(now) || Date.now());
+    const ts = Number(now) || Date.now();
+    const list = this.times(key, ts);
+    list.push(ts);
     this.history.set(key, list.slice(-500));
   }
 
   status(key, now = Date.now()) {
-    const times = this.times(key);
+    const times = this.times(key, now);
     return { key, hourCount: times.filter((t) => t > now - 3600000).length, dayCount: times.filter((t) => t >= localDayStart(now)).length };
   }
 }

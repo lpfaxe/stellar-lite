@@ -92,6 +92,30 @@ export async function handleBrainRoutes({ req, res, url, app, auth }) {
     return sendJson(res, 200, { ok: true, content: saved.content });
   }
 
+  if (url.pathname === '/api/brain/tools' && req.method === 'GET') {
+    return sendJson(res, 200, { ok: true, ...registry.catalog() });
+  }
+
+  if (url.pathname === '/api/brain/tools/frequent' && req.method === 'POST') {
+    if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
+    const body = await readJsonBody(req);
+    if (!Array.isArray(body.frequent)) {
+      return sendJson(res, 400, { ok: false, message: 'frequent 必须为工具名数组' });
+    }
+    const valid = new Set(registry.allToolNames());
+    const nextFreq = [];
+    for (const pinned of ['tool_help', 'tool_use']) {
+      if (valid.has(pinned)) nextFreq.push(pinned);
+    }
+    for (const raw of body.frequent) {
+      const name = String(raw || '').trim();
+      if (valid.has(name) && !nextFreq.includes(name)) nextFreq.push(name);
+    }
+    updateConfig({ tools: { frequent: nextFreq } });
+    app.logger.audit('tools.frequent.save', { frequent: nextFreq });
+    return sendJson(res, 200, { ok: true, ...registry.catalog() });
+  }
+
   if (url.pathname === '/api/brain/config' && req.method === 'GET') {
     return sendJson(res, 200, { ok: true, config: redactConfig(getConfig()) });
   }

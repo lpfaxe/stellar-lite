@@ -72,6 +72,24 @@ export function readConfig(paths = createPaths()) {
   if (envKey && !merged.model.apiKey) {
     merged.model.apiKey = envKey;
   }
+  const envAsrBase = String(process.env.STELLAR_ASR_BASE_URL || '').trim();
+  const envAsrKey = String(process.env.STELLAR_ASR_API_KEY || '').trim();
+  const envAsrModel = String(process.env.STELLAR_ASR_MODEL || '').trim();
+  if (envAsrBase && !merged.audio?.asr?.baseUrl) {
+    merged.audio = merged.audio || {};
+    merged.audio.asr = merged.audio.asr || {};
+    merged.audio.asr.baseUrl = envAsrBase;
+  }
+  if (envAsrKey && !merged.audio?.asr?.apiKey) {
+    merged.audio = merged.audio || {};
+    merged.audio.asr = merged.audio.asr || {};
+    merged.audio.asr.apiKey = envAsrKey;
+  }
+  if (envAsrModel && !merged.audio?.asr?.model) {
+    merged.audio = merged.audio || {};
+    merged.audio.asr = merged.audio.asr || {};
+    merged.audio.asr.model = envAsrModel;
+  }
   if (process.env.STELLAR_LITE_PORT) {
     const p = Number(process.env.STELLAR_LITE_PORT);
     if (Number.isInteger(p) && p >= 1 && p <= 65535) merged.console.port = p;
@@ -85,6 +103,7 @@ const SECRET_FIELD_PATHS = [
   ['snowluma', 'httpToken'],
   ['snowluma', 'wsToken'],
   ['town', 'bridge', 'code'],
+  ['audio', 'asr', 'apiKey'],
 ];
 
 function getNestedParent(obj, pathParts) {

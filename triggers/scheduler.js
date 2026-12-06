@@ -42,11 +42,15 @@ export class LiteScheduler {
     this.lastProfileDay = '';
     this.pendingDream = false;
     this.pendingProfile = false;
+    this.maintNextRetryAt = 0;
+    this.maintBackoffMs = 0;
     this.lastCommentWatchAt = 0;
     this.lastQzoneWatchAt = 0;
     this.lastInboxTriageAt = 0;
     this.lastInboxArchiveDay = '';
     this.pendingInboxArchive = false;
+    this.archiveNextRetryAt = 0;
+    this.archiveBackoffMs = 0;
     this.lastRssPollAt = 0;
     this.ticking = false;
     this.lastErrors = {};
@@ -57,10 +61,12 @@ export class LiteScheduler {
       ticking: this.ticking,
       pendingDream: this.pendingDream,
       pendingProfile: this.pendingProfile,
+      maintNextRetryAt: this.maintNextRetryAt,
       lastDreamDay: this.lastDreamDay,
       lastProfileDay: this.lastProfileDay,
       lastInboxArchiveDay: this.lastInboxArchiveDay,
       pendingInboxArchive: this.pendingInboxArchive,
+      archiveNextRetryAt: this.archiveNextRetryAt,
       inbox: this.inboxStore ? this.inboxStore.stats() : null,
       lastErrors: { ...this.lastErrors },
     };
@@ -535,8 +541,10 @@ export class LiteScheduler {
         }
       }
 
-      // 记忆库定期切分与情景维护（每 15 分钟）+ 每日谷期做梦/复核/侧写（内部整理，不主动外发）
-      if (cfg.memory?.worker !== false && (now - this.lastMaintAt > 15 * 60_000 || this.pendingDream || this.pendingProfile)) {
+      // 记忆库定期切分与情景维护（每 15 分钟）+ 每日谷期做梦/复核/侧写（失败指数退避 2m→30m，防止上游故障时每 30s 风暴重试）
+      const dueScheduled = now - this.lastMaintAt > 15 * 60_000;
+      const duePending = (this.pendingDream || this.pendingProfile) && now >= this.maintNextRetryAt;
+      if (cfg.memory?.worker !== false && (dueScheduled || duePending)) {
         const winCfg = cfg.memory?.window || {};
         const profCfg = cfg.memory?.profile || {};
         const winHour = Number.isFinite(Number(winCfg.hour)) ? Number(winCfg.hour) : 6;
@@ -544,8 +552,8 @@ export class LiteScheduler {
         const profHour = Number.isFinite(Number(profCfg.hour)) ? Number(profCfg.hour) : 7;
         const profMin = Number.isFinite(Number(profCfg.minute)) ? Number(profCfg.minute) : 0;
         const modelAllowed = Boolean(this.askDream && cfg.memory?.model !== false);
-        const shouldDreamNow = modelAllowed && ((this.lastDreamDay !== today && curMin >= winHour * 60 + winMin) || this.pendingDream);
-        const shouldProfileNow = modelAllowed && ((this.lastProfileDay !== today && curMin >= profHour * 60 + profMin) || this.pendingProfile);
+        const shouldDreamNow = modelAllowed && ((this.lastDreamDay !== today && curMin >= winHour * 60 + winMin) || (this.pendingDream && now >= this.maintNextRetryAt));
+        const shouldProfileNow = modelAllowed && ((this.lastProfileDay !== today && curMin >= profHour * 60 + profMin) || (this.pendingProfile && now >= this.maintNextRetryAt));
         try {
           const maintRes = await this.memoryService.runMaintenance({
             runDreamJob: shouldDreamNow,
@@ -557,9 +565,11 @@ export class LiteScheduler {
             now,
           });
           this.lastMaintAt = now;
+          let failedPending = false;
           if (shouldDreamNow) {
             if (maintRes?.dream?.ok === false) {
               this.pendingDream = true;
+              failedPending = true;
             } else {
               this.lastDreamDay = today;
               this.pendingDream = false;
@@ -568,26 +578,39 @@ export class LiteScheduler {
           if (shouldProfileNow) {
             if (maintRes?.profile?.ok === false) {
               this.pendingProfile = true;
+              failedPending = true;
             } else {
               this.lastProfileDay = today;
               this.pendingProfile = false;
             }
+          }
+          if (failedPending) {
+            this.maintBackoffMs = this.maintBackoffMs ? Math.min(30 * 60_000, this.maintBackoffMs * 2) : 2 * 60_000;
+            this.maintNextRetryAt = now + this.maintBackoffMs;
+          } else if (!this.pendingDream && !this.pendingProfile) {
+            this.maintBackoffMs = 0;
+            this.maintNextRetryAt = 0;
           }
           delete this.lastErrors.memoryMaint;
         } catch (err) {
           const msg = err?.message ?? String(err);
           if (shouldDreamNow) this.pendingDream = true;
           if (shouldProfileNow) this.pendingProfile = true;
+          this.lastMaintAt = now;
+          if (this.pendingDream || this.pendingProfile) {
+            this.maintBackoffMs = this.maintBackoffMs ? Math.min(30 * 60_000, this.maintBackoffMs * 2) : 2 * 60_000;
+            this.maintNextRetryAt = now + this.maintBackoffMs;
+          }
           this.lastErrors.memoryMaint = { at: now, error: msg };
           this.logger?.warn('triggers', 'scheduler.memory_maint.error', { error: msg });
         }
       }
 
-      // 夜间收件箱统一投入记忆池（默认 23:30，成功才置位；保留期内自动清理旧文件）
+      // 夜间收件箱统一投入记忆池（默认 23:30，成功才置位；失败指数退避 2m→30m；保留期内自动清理旧文件）
       if (this.inboxStore && cfg.inbox?.enabled !== false && cfg.memory?.worker !== false) {
         const archHour = Number.isFinite(Number(cfg.inbox?.archiveHour)) ? Number(cfg.inbox.archiveHour) : 23;
         const archMin = Number.isFinite(Number(cfg.inbox?.archiveMinute)) ? Number(cfg.inbox.archiveMinute) : 30;
-        const shouldArchive = (this.lastInboxArchiveDay !== today && curMin >= archHour * 60 + archMin) || this.pendingInboxArchive;
+        const shouldArchive = (this.lastInboxArchiveDay !== today && curMin >= archHour * 60 + archMin) || (this.pendingInboxArchive && now >= this.archiveNextRetryAt);
         if (shouldArchive) {
           try {
             const yest = localDayKey(now - 86_400_000);
@@ -600,13 +623,19 @@ export class LiteScheduler {
             this.inboxStore.pruneOldFiles({ now, keepDays: Number(cfg.inbox?.retentionDays) || 30 });
             if (archRes?.ok === false) {
               this.pendingInboxArchive = true;
+              this.archiveBackoffMs = this.archiveBackoffMs ? Math.min(30 * 60_000, this.archiveBackoffMs * 2) : 2 * 60_000;
+              this.archiveNextRetryAt = now + this.archiveBackoffMs;
             } else {
               this.lastInboxArchiveDay = today;
               this.pendingInboxArchive = false;
+              this.archiveBackoffMs = 0;
+              this.archiveNextRetryAt = 0;
             }
             delete this.lastErrors.inboxArchive;
           } catch (err) {
             this.pendingInboxArchive = true;
+            this.archiveBackoffMs = this.archiveBackoffMs ? Math.min(30 * 60_000, this.archiveBackoffMs * 2) : 2 * 60_000;
+            this.archiveNextRetryAt = now + this.archiveBackoffMs;
             const msg = err?.message ?? String(err);
             this.lastErrors.inboxArchive = { at: now, error: msg };
             this.logger?.warn('triggers', 'scheduler.inbox_archive.error', { error: msg });
