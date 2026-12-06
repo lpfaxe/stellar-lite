@@ -5,6 +5,18 @@ All notable changes to **Stellar Lite** will be documented in this file.
 ## [未发布]
 
 ### Added
+- **全渠道统一收件箱（`core/inbox`）与控制台收件箱页**：统一汇集 QQ、B 站评论、QQ 空间互动与鱼缸小镇消息，内置幂等去重与同帖点赞聚合、10 分钟隐私隔离快照、防注入批处理与夜间归档入记忆池。
+- **鱼缸小镇桥接与真实接口调用**：支持小镇回合长轮询作答（`AgentLoop` 不挂外发工具防串台）、真实读写分派与花钱动作二次确认、以及缺省/别名/非法 `topic` 可行动提示。
+- **256MB 图片夹与文件管理**：新增 `core/media/image-store.js`、控制台图片夹页面与配额/魔数校验。
+- **手机端原生化适配与控制台视觉重构**：基于 [`heydamir/unslop`](https://github.com/heydamir/unslop)（Damir Sokolovsky, CC BY 4.0）设计准则与中文排版规范重构登录页与主控制台，新增手机端 5 格安全区底栏、上滑抽屉全菜单、2×2 KPI 卡片、单行横滑状态条与 `HTTPS Secure` Cookie 支持。
+
+### Security & Fixes
+- **全栈安全加固**：收紧 `FILE_READ_DENY_RE` 与祖先符号链接真实路径校验、修复 `memory` 工具 `read_topic` 嵌套权限判定漏洞并强化非主人隔离、限制 `town.bridge.pluginLib` 不可指向 `dataDir`、`bili` 字幕改走 `safeFetch`、补全嵌套配置密钥与日志 Cookie 脱敏、限制 `snowluma.webuiUrl` 仅允许本机回环、加固控制台 `timingSafeEqual` 与畸形请求处理。
+- **WS 断线自愈与稳定性修复**：修复 `triggers/qq-ws.js` 重连定时器未及时置空导致看门狗 `_ensureConnected()` 被跳过的问题；修复 `ChatGuard.status()` 时间基准注入测试问题。
+
+## [0.2.0] - 2026-12-05
+
+### Added
 - **控制台思考强度（`reasoningEffort`）热切换**：`LlmClient` 支持 `none` / `low` / `medium` / `high` / `max` 归一化与透传，控制台概览页与大脑页可即时切换；`askDream` 兼容 `{ system, user, maxTokens, reasoningEffort }` 对象入参。
 - **模型调用有限重试与失败可见**：对 429 / 5xx / 超时 / 网络异常重试 2 次（尊重 `Retry-After`，上限 5s），失败写入 `data/state/last-turn-failure.json`，`/api/status`、控制台顶栏与概览页展示，QQ 会话自动追加一条 Outbox 兜底提示。
 - **回合分段落盘**：`AgentLoop` 在入口与每轮工具调用后增量持久化，异常中断不再丢失整轮对话。

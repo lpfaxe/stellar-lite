@@ -1,11 +1,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-const SECRET_VALUE_RE = /(sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|Bearer\s+[A-Za-z0-9._-]{12,})/gi;
+const SECRET_VALUE_RE = /(sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|Bearer\s+[A-Za-z0-9._-]{12,}|SESSDATA=[A-Za-z0-9%,._-]{10,}|bili_jct=[A-Za-z0-9]{10,}|fbo_[A-Za-z0-9_-]{8,})/gi;
 
 export function redactSecrets(text) {
   return String(text ?? '').replace(SECRET_VALUE_RE, (m) => {
-    if (m.toLowerCase().startsWith('bearer ')) return 'Bearer ***REDACTED***';
+    const low = m.toLowerCase();
+    if (low.startsWith('bearer ')) return 'Bearer ***REDACTED***';
+    if (low.startsWith('sessdata=')) return 'SESSDATA=***REDACTED***';
+    if (low.startsWith('bili_jct=')) return 'bili_jct=***REDACTED***';
     return `${m.slice(0, 4)}***REDACTED***`;
   });
 }

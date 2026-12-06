@@ -4,7 +4,7 @@ import { localDayKey } from '../../core/brain/usage-ledger.js';
 import { normalizeReasoningEffort } from '../../core/brain/llm-client.js';
 
 export async function handleOverviewRoutes({ req, res, url, app, auth }) {
-  const { getConfig, updateConfig, usageLedger, eventBus, qqWs, onebot, scheduler, outbox, memoryService, agentLoop } = app;
+  const { getConfig, updateConfig, usageLedger, eventBus, qqWs, onebot, scheduler, outbox, memoryService, inboxStore, agentLoop, townBridge } = app;
 
   if (url.pathname === '/api/status' && req.method === 'GET') {
     const cfg = getConfig();
@@ -23,6 +23,7 @@ export async function handleOverviewRoutes({ req, res, url, app, auth }) {
     const busStat = eventBus.status();
     const outboxStat = outbox.status ? outbox.status() : { pending: outbox.list().length };
     const schedStat = scheduler.status ? scheduler.status() : {};
+    const townStat = townBridge?.status ? townBridge.status() : null;
     const lastFailure = agentLoop?.getLastFailure ? agentLoop.getLastFailure() : null;
     const cost = usageLedger.todaySummary();
     return sendJson(res, 200, {
@@ -32,6 +33,7 @@ export async function handleOverviewRoutes({ req, res, url, app, auth }) {
       day: localDayKey(),
       runMode: cfg.runMode || 'normal',
       stop: busStat.stop,
+      town: townStat,
       activeSessions: busStat.activeSessions,
       lastActivity: busStat.lastActivity,
       lastFailure,
@@ -73,6 +75,7 @@ export async function handleOverviewRoutes({ req, res, url, app, auth }) {
         enabled: cfg.bili?.enabled !== false,
       },
       memory: memStats,
+      inbox: inboxStore ? inboxStore.stats() : null,
       outboxPending: outbox.list().length,
       costTodayCny: cost.totalCostCny,
       dailyLimitCny: cost.dailyLimitCny,

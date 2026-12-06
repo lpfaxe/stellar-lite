@@ -4,12 +4,13 @@ function isAllowedForNonOwner(item) {
   return item && String(item.privacy || 'normal') === 'normal';
 }
 
-export function createMemoryTool({ memoryService, getConfig }) {
+export function createMemoryTool({ memoryService, getConfig, inboxStore = null }) {
   return async function executeMemory(args = {}, ctx = {}) {
     const cfg = getConfig();
     const act = String(args.action || '').trim().toLowerCase();
-    const oid = String(args.ownerId || ownerIdForKey(ctx.conversationKey || '') || 'self');
+    const sessionOid = ownerIdForKey(ctx.conversationKey || '') || 'self';
     const isOwnerScope = Boolean(ctx.isOwner);
+    const oid = isOwnerScope ? String(args.ownerId || sessionOid) : sessionOid;
 
     if (act === 'regions') {
       return { regions: memoryService.regionStats() };
@@ -68,8 +69,9 @@ export function createMemoryTool({ memoryService, getConfig }) {
       if (!topicId) throw new Error('read_topic 需要 topicId');
       const topic = memoryService.readTopic(topicId, { full: Boolean(args.full), maxChars: Number(args.maxChars) || 2000 });
       if (!topic) return { found: false, topicId };
-      if (!isOwnerScope && topic.owner_id && cfg.ownerQQ && String(topic.owner_id) === String(cfg.ownerQQ)) {
-        throw new Error('无权在非主人会话读取主人私聊记忆话题');
+      const topicOwnerId = String(topic.topic?.owner_id ?? topic.owner_id ?? '');
+      if (!isOwnerScope && topicOwnerId !== String(sessionOid)) {
+        throw new Error('无权在非主人会话读取其他人的记忆话题');
       }
       return { found: true, text: topic.formatted || formatTopicForModel(topic) };
     }
@@ -195,6 +197,7 @@ export function createMemoryTool({ memoryService, getConfig }) {
     }
 
     if (act === 'profiles') {
+      if (!isOwnerScope) throw new Error('只有主人会话可读取人物侧写');
       if (args.ownerId) return memoryService.getProfile(args.ownerId) || null;
       return { profiles: memoryService.listProfiles() };
     }
@@ -215,6 +218,60 @@ export function createMemoryTool({ memoryService, getConfig }) {
       return {
         zone: args.zone || 'bili',
         notes: memoryService.listZoneNotes({ zone: args.zone || 'bili', q: args.q || '', limit: Number(args.limit) || 12 }),
+      };
+    }
+
+    if (act === 'inbox') {
+      if (!inboxStore) return { ok: false, error: '收件箱未装配' };
+      const day = String(args.date || '').trim() || undefined;
+      const source = String(args.source || '').trim().toLowerCase();
+      const status = String(args.status || '').trim().toLowerCase();
+      const notifyOwner = String(args.notifyOwner || '').trim().toLowerCase();
+      const winMin = Number(args.windowMinutes);
+      const sinceMs = Number.isFinite(winMin) && winMin > 0 ? Date.now() - winMin * 60_000 : 0;
+      const items = inboxStore.list({
+        day,
+        source,
+        status,
+        notifyOwner,
+        audience: isOwnerScope ? 'owner' : 'group',
+        conversationKey: ctx.conversationKey || '',
+        limit: Number(args.limit) || 40,
+        sinceMs,
+      });
+      return {
+        day: day || inboxStore.stats().day,
+        stats: isOwnerScope ? inboxStore.stats(day) : undefined,
+        count: items.length,
+        items,
+      };
+    }
+
+    if (act === 'inbox_ack') {
+      if (!inboxStore) return { ok: false, error: '收件箱未装配' };
+      if (!isOwnerScope && !ctx.inboxTriage) {
+        throw new Error('仅主人会话或收件箱批处理任务允许更新收件箱状态');
+      }
+      const id = String(args.id || '').trim();
+      if (!id) throw new Error('inbox_ack 需要条目 id');
+      const patch = {};
+      if (args.status !== undefined) patch.status = String(args.status).trim().toLowerCase();
+      if (args.notifyOwner !== undefined) patch.notifyOwner = String(args.notifyOwner).trim().toLowerCase();
+      if (args.note !== undefined || args.reason !== undefined) {
+        patch.handledNote = String(args.note ?? args.reason ?? '');
+      }
+      if (!Object.keys(patch).length) patch.status = 'done';
+      return inboxStore.update(id, patch, { day: String(args.date || '').trim() });
+    }
+
+    if (act === 'inbox_stats') {
+      if (!inboxStore) return { ok: false, error: '收件箱未装配' };
+      if (!isOwnerScope && !ctx.inboxTriage) {
+        throw new Error('仅主人会话或收件箱批处理允许查看全端收件箱统计');
+      }
+      return {
+        stats: inboxStore.stats(String(args.date || '').trim() || undefined),
+        days: inboxStore.listDays().slice(0, 14),
       };
     }
 

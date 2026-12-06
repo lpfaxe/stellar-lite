@@ -441,7 +441,7 @@ export async function handleChannelsRoutes({ req, res, url, app, auth }) {
         webuiUrl: String(webui?.webuiUrl || cfg.snowluma?.webuiUrl || 'http://127.0.0.1:5099'),
         qqExeFound: Boolean(qqExePath),
         qqExePath,
-        allowAllWhenEmpty: cfg.qq?.allowAllWhenEmpty !== false,
+        allowAllWhenEmpty: cfg.qq?.allowAllWhenEmpty === true,
         allowPrivates: Array.isArray(cfg.qq?.allowPrivates) ? cfg.qq.allowPrivates.map(String) : [],
         allowGroups: Array.isArray(cfg.qq?.allowGroups) ? cfg.qq.allowGroups.map(String) : [],
       },
@@ -555,7 +555,18 @@ export async function handleChannelsRoutes({ req, res, url, app, auth }) {
     if (body.httpUrl !== undefined) slPatch.httpUrl = String(body.httpUrl).trim();
     if (body.wsUrl !== undefined) slPatch.wsUrl = String(body.wsUrl).trim();
     if (body.homeDir !== undefined) slPatch.homeDir = String(body.homeDir).trim();
-    if (body.webuiUrl !== undefined) slPatch.webuiUrl = String(body.webuiUrl).trim();
+    if (body.webuiUrl !== undefined) {
+      const wurl = String(body.webuiUrl).trim();
+      if (wurl) {
+        let parsed;
+        try { parsed = new URL(wurl); } catch { parsed = null; }
+        const h = parsed ? String(parsed.hostname || '').toLowerCase().replace(/^\[|\]$/g, '') : '';
+        if (!parsed || !['http:', 'https:'].includes(parsed.protocol) || !['127.0.0.1', 'localhost', '::1'].includes(h)) {
+          return sendJson(res, 400, { ok: false, message: 'SnowLuma WebUI 地址仅允许本机回环地址' });
+        }
+      }
+      slPatch.webuiUrl = wurl;
+    }
     if (body.qqExePath !== undefined) slPatch.qqExePath = String(body.qqExePath).trim();
     if (Object.keys(slPatch).length) patch.snowluma = slPatch;
     const qqPatch = {};

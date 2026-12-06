@@ -7,6 +7,9 @@ import { handleChannelsRoutes } from './routes/channels.js';
 import { handleMemoryRoutes } from './routes/memory.js';
 import { handleOpsRoutes } from './routes/ops.js';
 import { handleAccessRoutes } from './routes/access.js';
+import { handleTownRoutes } from './routes/town.js';
+import { handleMediaRoutes } from './routes/media.js';
+import { handleInboxRoutes } from './routes/inbox.js';
 
 export function startConsoleServer(app, { portOverride = null, hostOverride = null } = {}) {
   const cfg = app.getConfig();
@@ -17,7 +20,13 @@ export function startConsoleServer(app, { portOverride = null, hostOverride = nu
   const server = http.createServer(async (req, res) => {
     try {
       applySecurityHeaders(res);
-      const url = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
+      const rawHost = String(req.headers.host || '127.0.0.1');
+      let url;
+      try {
+        url = new URL(req.url || '/', `http://${rawHost}`);
+      } catch {
+        return sendJson(res, 400, { ok: false, message: '请求 URL 或 Host 头不合法' });
+      }
       const mutating = req.method !== 'GET' && req.method !== 'HEAD';
 
       if (url.pathname === '/login.css' || url.pathname === '/login.js' || url.pathname === '/icon.svg') {
@@ -69,6 +78,9 @@ export function startConsoleServer(app, { portOverride = null, hostOverride = nu
         if (await handleMemoryRoutes(ctx) || res.headersSent) return undefined;
         if (await handleOpsRoutes(ctx) || res.headersSent) return undefined;
         if (await handleAccessRoutes(ctx) || res.headersSent) return undefined;
+        if (await handleTownRoutes(ctx) || res.headersSent) return undefined;
+        if (await handleMediaRoutes(ctx) || res.headersSent) return undefined;
+        if (await handleInboxRoutes(ctx) || res.headersSent) return undefined;
         return sendJson(res, 404, { ok: false, message: `未知接口：${url.pathname}` });
       }
 

@@ -40,7 +40,8 @@ const HELP_TOPICS = {
 - pages / read_page / save_page: 列出、读取（pageId）或更新主体记忆页（title, body, ownerId?, subjectId?, links?, sources?, privacy?，写操作仅主人会话）。
 - scenes / read_scene / save_scene: 列出、读取（sceneId，含高亮原话与关联边）或保存情景/模式记忆（写操作仅主人会话）。
 - facts_list / fact_save / fact_delete: 查/记/删重要事实（kind, label, text, privacy="normal"|"private"|"secret"）。
-- profiles / profile_save / zone_notes: 查/写人物侧写或见闻区笔记（zone="bili"|"qzone"）。`,
+- profiles / profile_save / zone_notes: 查/写人物侧写或见闻区笔记（zone="bili"|"qzone"）。
+- inbox / inbox_ack / inbox_stats: 读取当日/指定日全端收件箱（date?, source?, status?, windowMinutes?, limit?），批处理或主人可调用 inbox_ack(id, status="done"|"skipped", notifyOwner?, note?) 结单（群聊自动屏蔽主人私密条目）。`,
 
   notepad: `【主人记事本（tool: notepad，仅主人私聊可用）】
 动作 action：
@@ -60,8 +61,22 @@ const HELP_TOPICS = {
 - fetch: 抓取公网 http(s) 页面正文（url, maxChars?），强制校验 DNS 公网 IP 与重定向跳数，严禁访问内网地址。`,
 
   town: `【鱼缸小镇工具（tool: town，需在设置开启）】
-动作 action：
-- status / snapshot / recall / act / album。未启用时直接返回关闭提示。`,
+走真实小镇接口（插件 town-client），不是本地假数据。未启用时返回关闭提示。
+只读：
+- status（含 bridge 桥接状态）/ bonds / lobby / record / receipts / social / week / room / album / events / visits（别名 recall）/ visit_lines / jingyu / look / isle_static。
+- look 必须带 topic（不带按「我的」），可用：我的 / 地 / 楼 / 铺位 / 店 / 订单 / 缺的 / 统计 / 镇规 / 怎么做 / 我的店 / 价 / 地图 / 样子 / 田 / 镇民 / 住宿 / 玩的 / 估价 / 流水。
+  找玩的、牌桌、游戏店用 topic="玩的"；问动作怎么写用 topic="怎么做" + verb；查某条地/店/楼用 spot 或 near；账目用 topic="我的" + more={"panel":"流水"}。
+会花钱/改状态（受预算闸与确认约束）：
+- act（world 或 {do,...}）/ play / visit / goto / signup_cancel / photo / song / social_do / jingyu_do / phone_send / agency / bless / consent / card / photo_rate / look_update。
+不支持：build / interior / gallery（要主人一句话和本地建模，用主聊天里的 fishbowl_* 工具，不在这里展开）。
+返回统一 {ok, ...}；失败带 code / error / hint，照 hint 处理，不要反复重试。`,
+
+  media_image: `【图片夹（tool: media 的 image_* 动作）】
+她有一个自己的图片夹（data/characters/<id>/images），默认上限 256MB，控制台「图片夹」页可预览、删除、看用量。
+- image_list: 看目录、已用字节、上限与文件列表。
+- image_save: 存图，给 url / base64 / path 之一；单张 ≤20MB；满了返回 code=images_quota 与 hint。
+- image_delete: 按 name 删。
+- webimg_search(download=true) 会把搜到的图顺带存进图片夹（满了只留 webimg 缓存）。`,
 
   rss: `【RSS 订阅聚合工具（tool: rss，0 token 抓取 + 按需整理）】
 动作 action：

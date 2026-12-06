@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { atomicWriteJson } from '../core/config.js';
@@ -10,6 +11,13 @@ const CODE_LOCK_WINDOW_MS = 10 * 60 * 1000;
 const CODE_LOCK_MAX_IP = 8;
 const CODE_LOCK_MAX_GLOBAL = 24;
 
+function safeEqualString(a, b) {
+  const ba = Buffer.from(String(a ?? ''), 'utf8');
+  const bb = Buffer.from(String(b ?? ''), 'utf8');
+  if (ba.length !== bb.length) return false;
+  return crypto.timingSafeEqual(ba, bb);
+}
+
 function parseCookies(req) {
   const raw = String(req.headers.cookie || '');
   const out = {};
@@ -18,7 +26,11 @@ function parseCookies(req) {
     if (idx <= 0) continue;
     const k = part.slice(0, idx).trim();
     const v = part.slice(idx + 1).trim();
-    out[k] = decodeURIComponent(v);
+    try {
+      out[k] = decodeURIComponent(v);
+    } catch {
+      out[k] = v;
+    }
   }
   return out;
 }
@@ -41,9 +53,9 @@ export function clientIp(req) {
   const remote = String(req.socket?.remoteAddress || '');
   if (isLoopbackIp(remote)) {
     const cf = String(req.headers['cf-connecting-ip'] || '').trim();
-    if (cf) return cf;
+    if (cf && net.isIP(cf) > 0) return cf;
     const xff = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
-    if (xff) return xff;
+    if (xff && net.isIP(xff) > 0) return xff;
   }
   return remote || 'unknown';
 }
@@ -57,6 +69,15 @@ export function requestScope(req) {
     return 'local';
   }
   return 'public';
+}
+
+export function isSecureRequest(req) {
+  if (!req) return false;
+  if (req.socket?.encrypted) return true;
+  const remote = String(req.socket?.remoteAddress || '');
+  if (!isLoopbackIp(remote)) return false;
+  const proto = String(req.headers?.['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  return proto === 'https';
 }
 
 export function crossSite(req) {
@@ -80,28 +101,37 @@ export function crossSite(req) {
 function renderLoginHtml(errMsg = '') {
   const safeErr = String(errMsg || '').replace(/[<>&"]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;' }[c]));
   return `<!doctype html>
-<html lang="zh-CN">
+<html lang="zh-Hans">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Stellar Lite 控制台 · 验证口令</title>
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/login.css">
 </head>
 <body>
 <main class="login-shell">
   <section class="login-card">
     <div class="login-brand">
-      <div class="mark">✦</div>
+      <div class="mark" aria-hidden="true">
+        <svg viewBox="0 0 64 64" fill="none">
+          <rect width="64" height="64" rx="14" fill="#14171c"/>
+          <rect x="0.75" y="0.75" width="62.5" height="62.5" rx="13.25" stroke="#eceff4" stroke-opacity="0.14" stroke-width="1.5"/>
+          <circle cx="32" cy="32" r="18" stroke="#eceff4" stroke-opacity="0.24" stroke-width="1.5"/>
+          <circle cx="32" cy="32" r="5" fill="#eceff4"/>
+          <circle cx="44.7" cy="19.3" r="3.5" fill="#3694e0"/>
+        </svg>
+      </div>
       <div>
         <h1>Stellar Lite</h1>
-        <p>大模型 + 记忆 + 角色卡 + 安全边界</p>
+        <p>Cetus 云端值守控制台</p>
       </div>
     </div>
     ${safeErr ? `<div class="login-err" role="alert">${safeErr}</div>` : ''}
     <form id="loginForm" autocomplete="off">
       <label for="code">访问口令</label>
       <div class="field">
-        <input id="code" name="code" type="password" maxlength="64" placeholder="输入控制台访问口令（8~64位）" autofocus required>
+        <input id="code" name="code" type="password" maxlength="64" placeholder="输入 8~64 位访问口令" autofocus required>
         <button id="toggleCode" class="reveal" type="button" aria-label="显示口令" aria-pressed="false">显示</button>
       </div>
       <button id="submitBtn" class="submit" type="submit">进入控制台</button>
@@ -156,8 +186,8 @@ export class ConsoleAuth {
 
   validConsoleToken(req) {
     const hdr = String(req.headers['x-console-token'] || '').trim();
-    if (!hdr || hdr.length !== this.consoleToken.length) return false;
-    return crypto.timingSafeEqual(Buffer.from(hdr), Buffer.from(this.consoleToken));
+    if (!hdr) return false;
+    return safeEqualString(hdr, this.consoleToken);
   }
 
   _loadSessions() {
@@ -188,8 +218,18 @@ export class ConsoleAuth {
     atomicWriteJson(this.codesFile, clean);
   }
 
+  _pruneAttempts(now = Date.now()) {
+    if (this.attempts.size <= 500) return;
+    for (const [k, list] of this.attempts.entries()) {
+      const fresh = (list || []).filter((t) => now - t < CODE_LOCK_WINDOW_MS);
+      if (fresh.length) this.attempts.set(k, fresh);
+      else this.attempts.delete(k);
+    }
+  }
+
   _recordFailAndCheckLock(ip) {
     const now = Date.now();
+    this._pruneAttempts(now);
     this.globalAttempts = this.globalAttempts.filter((t) => now - t < CODE_LOCK_WINDOW_MS);
     this.globalAttempts.push(now);
     const list = (this.attempts.get(ip) || []).filter((t) => now - t < CODE_LOCK_WINDOW_MS);
@@ -200,8 +240,10 @@ export class ConsoleAuth {
 
   _isLocked(ip) {
     const now = Date.now();
+    this._pruneAttempts(now);
     const list = (this.attempts.get(ip) || []).filter((t) => now - t < CODE_LOCK_WINDOW_MS);
-    this.attempts.set(ip, list);
+    if (list.length) this.attempts.set(ip, list);
+    else this.attempts.delete(ip);
     this.globalAttempts = this.globalAttempts.filter((t) => now - t < CODE_LOCK_WINDOW_MS);
     return list.length >= CODE_LOCK_MAX_IP || this.globalAttempts.length >= CODE_LOCK_MAX_GLOBAL;
   }
@@ -214,12 +256,13 @@ export class ConsoleAuth {
     return Boolean(rec && rec.expiresAt > Date.now());
   }
 
-  createSessionCookie(res, ip) {
+  createSessionCookie(res, ip, req = null) {
     const sid = crypto.randomBytes(24).toString('hex');
     const map = this._loadSessions();
     map[sid] = { ip, createdAt: Date.now(), expiresAt: Date.now() + 7 * 24 * 3600 * 1000 };
     this._saveSessions(map);
-    res.setHeader('Set-Cookie', `${COOKIE_NAME}=${sid}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${7 * 24 * 3600}`);
+    const secureAttr = isSecureRequest(req) ? '; Secure' : '';
+    res.setHeader('Set-Cookie', `${COOKIE_NAME}=${sid}; Path=/; HttpOnly; SameSite=Lax${secureAttr}; Max-Age=${7 * 24 * 3600}`);
     return sid;
   }
 
@@ -320,14 +363,13 @@ export class ConsoleAuth {
     }
     const body = await readJsonBody(req, 16 * 1024);
     const code = String(body.code || '').trim();
-    const match = code.length === this.passphrase.length
-      && crypto.timingSafeEqual(Buffer.from(code), Buffer.from(this.passphrase));
+    const match = Boolean(code) && safeEqualString(code, this.passphrase);
     if (!match) {
       const locked = this._recordFailAndCheckLock(ip);
       this.logger?.audit('auth.login.fail', { ip, locked });
       return sendJson(res, locked ? 429 : 401, { ok: false, message: locked ? '失败过多，已暂时锁定' : '口令错误' });
     }
-    this.createSessionCookie(res, ip);
+    this.createSessionCookie(res, ip, req);
     this.logger?.audit('auth.login.ok', { ip });
     return sendJson(res, 200, { ok: true });
   }
@@ -339,7 +381,8 @@ export class ConsoleAuth {
       delete map[sid];
       this._saveSessions(map);
     }
-    res.setHeader('Set-Cookie', `${COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`);
+    const secureAttr = isSecureRequest(req) ? '; Secure' : '';
+    res.setHeader('Set-Cookie', `${COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax${secureAttr}; Max-Age=0`);
     return sendJson(res, 200, { ok: true });
   }
 
@@ -353,7 +396,7 @@ export class ConsoleAuth {
         return false;
       }
       if (this.consumeOneTimeCode(oneTime)) {
-        this.createSessionCookie(res, ip);
+        this.createSessionCookie(res, ip, req);
         this.logger?.audit('auth.code.ok', { ip });
         res.writeHead(302, { Location: '/' });
         res.end();

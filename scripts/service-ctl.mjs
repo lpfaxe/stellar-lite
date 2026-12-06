@@ -7,6 +7,12 @@ import { readConfig } from '../core/config.js';
 import { isStellarLiteProcessCmd } from './keepalive-watchdog.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+async function loadMaintSync() {
+  const syncPath = path.join(ROOT, 'scripts', 'maint', 'sync.mjs');
+  if (!fs.existsSync(syncPath)) return null;
+  return await import('./maint/sync.mjs');
+}
 const START_VBS = path.join(ROOT, 'start-service.vbs');
 const AUTOSTART_NAME = 'StellarLite-Keepalive.vbs';
 
@@ -153,7 +159,7 @@ export async function getServiceStatus() {
   };
 }
 
-export async function startService({ waitMs = 15_000 } = {}) {
+export async function startService({ waitMs = 15_000, skipMaint = false } = {}) {
   const paths = ensureDataDirs(createPaths());
   const cfg = readConfig(paths);
   const host = String(cfg.console?.host || '127.0.0.1');
@@ -164,6 +170,30 @@ export async function startService({ waitMs = 15_000 } = {}) {
     const st = await getServiceStatus();
     if (st.managedByWatchdog) {
       return { ...st, alreadyRunning: true };
+    }
+  }
+
+  // 远程维护交接：必须发生在 watchdog 拉起应用之前（单写者），失败不阻断启动但要说清楚
+  const maintCfg = cfg.memory?.remoteMaintenance && typeof cfg.memory.remoteMaintenance === 'object' ? cfg.memory.remoteMaintenance : {};
+  const skipMaintEffective = Boolean(skipMaint) || Boolean(String(process.env.STELLAR_LITE_SKIP_MAINT || '').trim());
+  if (maintCfg.enabled === true && !skipMaintEffective) {
+    console.log('[maint] 远程维护交接：先在服务器跑记忆维护，再启动本地服务…');
+    let maintRes;
+    try {
+      const maintMod = await loadMaintSync();
+      maintRes = maintMod?.runHandoff
+        ? await maintMod.runHandoff({ mode: 'pre-start', log: (line) => console.log(line) })
+        : { ok: false, code: 'maint.not-installed', error: '当前分支未包含远程维护模块', hint: '如需云服务器部署与远程维护，请切换到 feat/server-deploy 分支并运行 npm install' };
+    } catch (err) {
+      maintRes = { ok: false, code: 'maint.hook-crash', error: String(err?.message ?? err), hint: '看 scripts/maint/sync.mjs 的输出' };
+    }
+    if (maintRes && maintRes.ok === false) {
+      console.warn('[maint] 交接失败（' + (maintRes.code || 'unknown') + '）：' + (maintRes.error || ''));
+      if (maintRes.hint) console.warn('[maint] 下一步：' + maintRes.hint);
+      console.warn('[maint] 本地库未被改动，继续启动本地服务。要跳过交接：start --skip-maint 或设 STELLAR_LITE_SKIP_MAINT=1');
+    } else if (maintRes && !maintRes.skipped) {
+      console.log('[maint] 交接完成 · 结果库 ' + String(maintRes.resultHash || '').slice(0, 12) + ' · 用时 ' + Math.round((maintRes.durationMs || 0) / 1000) + 's'
+        + (maintRes.backupFile ? ' · 备份 ' + maintRes.backupFile : ''));
     }
   }
 
@@ -182,8 +212,9 @@ export async function startService({ waitMs = 15_000 } = {}) {
   throw new Error(`Stellar Lite 未能在 ${waitMs}ms 内启动于 ${baseUrl}`);
 }
 
-export async function stopService() {
+export async function stopService({ pushMaint = true } = {}) {
   const paths = ensureDataDirs(createPaths());
+  const cfg = readConfig(paths);
   const stopFlag = path.join(paths.stateDir, 'stop-service.flag');
   const pidFile = path.join(paths.stateDir, 'watchdog.pid');
   fs.writeFileSync(stopFlag, String(Date.now()), 'utf8');
@@ -211,13 +242,36 @@ export async function stopService() {
 
   try { removeFileSync(pidFile); } catch {}
   try { removeFileSync(stopFlag); } catch {}
-  return { ok: true, stoppedPids };
+
+  // 收工前把最新的记忆库推给服务器，夜里由服务器 cron 跑维护；失败只警告（不能因为服务器不可达就停不掉）
+  const maintCfg = cfg.memory?.remoteMaintenance && typeof cfg.memory.remoteMaintenance === 'object' ? cfg.memory.remoteMaintenance : {};
+  let push = null;
+  const skipMaintEffective = Boolean(String(process.env.STELLAR_LITE_SKIP_MAINT || '').trim());
+  if (maintCfg.enabled === true && pushMaint && !skipMaintEffective) {
+    console.log('[maint] 收工前把记忆库快照推给服务器（夜里由服务器维护）…');
+    try {
+      const maintMod = await loadMaintSync();
+      push = maintMod?.runPush
+        ? await maintMod.runPush({ log: (line) => console.log(line) })
+        : { ok: false, code: 'maint.not-installed', error: '当前分支未包含远程维护模块', hint: '如需云服务器部署与远程维护，请切换到 feat/server-deploy 分支并运行 npm install' };
+    } catch (err) {
+      push = { ok: false, code: 'maint.hook-crash', error: String(err?.message ?? err), hint: '看 scripts/maint/sync.mjs 的输出' };
+    }
+    if (push && push.ok === false) {
+      console.warn('[maint] 推送失败（' + (push.code || 'unknown') + '）：' + (push.error || ''));
+      if (push.hint) console.warn('[maint] 下一步：' + push.hint);
+      console.warn('[maint] 服务已停；记忆维护会退回到下次启动时的一次性交接。要跳过推送：设 STELLAR_LITE_SKIP_MAINT=1');
+    } else if (push && push.ok) {
+      console.log('[maint] 已推送 · ' + String(push.baseHash || '').slice(0, 12) + ' · 服务器半夜跑，下次启动自动装回');
+    }
+  }
+  return { ok: true, stoppedPids, maintPush: push ? { ok: push.ok, code: push.code || '', baseHash: push.baseHash || '', pending: Boolean(push.ok) } : null };
 }
 
-export async function restartService() {
-  const stopped = await stopService();
+export async function restartService({ skipMaint = false } = {}) {
+  const stopped = await stopService({ pushMaint: false });
   await new Promise((r) => setTimeout(r, 400));
-  const started = await startService();
+  const started = await startService({ skipMaint });
   return { ok: true, stoppedPids: stopped.stoppedPids, ...started };
 }
 
@@ -229,9 +283,10 @@ if (isMain) {
   const cmd = String(process.argv[2] || 'status').trim().toLowerCase();
   const run = async () => {
     if (cmd === 'status') return await getServiceStatus();
-    if (cmd === 'start') return await startService();
+    const skipMaint = process.argv.includes('--skip-maint');
+    if (cmd === 'start') return await startService({ skipMaint });
     if (cmd === 'stop') return await stopService();
-    if (cmd === 'restart') return await restartService();
+    if (cmd === 'restart') return await restartService({ skipMaint });
     if (cmd === 'install-autostart') return installAutostart();
     if (cmd === 'uninstall-autostart') return uninstallAutostart();
     throw new Error(`未知命令: ${cmd} (支持: status | start | stop | restart | install-autostart | uninstall-autostart)`);

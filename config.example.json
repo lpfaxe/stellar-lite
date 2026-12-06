@@ -81,6 +81,9 @@
   "town": {
     "enabled": false
   },
+  "images": {
+    "maxBytes": 268435456
+  },
   "tools": {
     "enabled": {
       "tool_help": true,
@@ -137,5 +140,18 @@
       "hour": 7,
       "minute": 0
     }
+  },
+  "inbox": {
+    "enabled": true,
+    "snapshotMinutes": 10,
+    "snapshotMaxItems": 12,
+    "autoTriage": false,
+    "triageIntervalMs": 180000,
+    "batchSize": 5,
+    "qzonePollEnabled": false,
+    "qzonePollIntervalMs": 300000,
+    "archiveHour": 23,
+    "archiveMinute": 30,
+    "retentionDays": 30
   }
 }

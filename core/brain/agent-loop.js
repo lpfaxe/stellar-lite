@@ -5,11 +5,12 @@ import { buildStaticSystemPrompt, buildEventUserTurn } from './context-assembler
 import { prepareHistoryForModel } from './session-store.js';
 
 export class AgentLoop {
-  constructor({ paths, getConfig, memoryService, socialStore, sessionStore, usageLedger, turnTraceStore, registry, llmClient, logger, getBiliSelf, getQqSelf, isStopped, outboxPush }) {
+  constructor({ paths, getConfig, memoryService, socialStore, inboxStore = null, sessionStore, usageLedger, turnTraceStore, registry, llmClient, logger, getBiliSelf, getQqSelf, isStopped, outboxPush }) {
     this.paths = paths;
     this.getConfig = getConfig;
     this.memoryService = memoryService;
     this.socialStore = socialStore;
+    this.inboxStore = inboxStore;
     this.sessionStore = sessionStore;
     this.usageLedger = usageLedger;
     this.turnTraceStore = turnTraceStore || null;
@@ -61,6 +62,9 @@ export class AgentLoop {
     queryText = '',
     extraImages = [],
     maxRounds,
+    toolsEnabled = true,
+    inboxIds = [],
+    inboxTriage = false,
   } = {}) {
     const cfg = this.getConfig();
     if (this.isStopped()) {
@@ -80,17 +84,18 @@ export class AgentLoop {
     const { systemText, breakdown } = buildStaticSystemPrompt({
       paths: this.paths,
       cfg,
-      toolOverviewText: this.registry.overviewText(),
+      toolOverviewText: toolsEnabled ? this.registry.overviewText() : '这一轮没有工具可用，只能用自己的话直接回答，不要要求做事、也不要假装已经做了。',
       biliSelf,
       qqSelf,
     });
-    const tools = this.registry.openAiTools();
+    const tools = toolsEnabled ? this.registry.openAiTools() : [];
     const sess = this.sessionStore.load(sessionKey);
 
     const { userText, persistedUserText } = buildEventUserTurn({
       cfg,
       memoryService: this.memoryService,
       socialStore: this.socialStore,
+      inboxStore: toolsEnabled ? this.inboxStore : null,
       sessionKey,
       conversationKey,
       audience,
@@ -244,6 +249,7 @@ export class AgentLoop {
               audience,
               isOwner: Boolean(isOwner),
               trusted: Boolean(trusted),
+              inboxTriage: Boolean(inboxTriage),
               peerId,
             };
             const rawRes = await this.registry.execute(toolName, args, ctx);
@@ -356,6 +362,14 @@ export class AgentLoop {
 
     flushPersisted();
     this._clearLastFailure();
+
+    if (qqReplied && this.inboxStore && Array.isArray(inboxIds) && inboxIds.length) {
+      for (const id of inboxIds) {
+        try {
+          this.inboxStore.update(id, { status: 'done', handledNote: '已通过 QQ 回复' });
+        } catch {}
+      }
+    }
 
     const inputTotal = totalUsage.cacheHit + totalUsage.cacheMiss;
     const cacheHitRate = inputTotal > 0 ? Number((totalUsage.cacheHit / inputTotal).toFixed(4)) : 0;

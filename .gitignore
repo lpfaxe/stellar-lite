@@ -4,6 +4,9 @@ node_modules/
 
 # 运行时数据、密钥与记忆库（永不提交）
 data/
+dist/
+.tmp/
+scripts/.tmp-*
 *.log
 *.bak
 *.bak-*

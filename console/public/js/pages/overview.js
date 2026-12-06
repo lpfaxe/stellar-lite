@@ -20,9 +20,12 @@ export async function renderOverview(host, { refreshStatusBar }) {
   ]);
 
   const maxHour = Math.max(0.001, ...(cost.hourly || []).map((h) => Number(h.costCny) || 0));
+  const peakHour = (cost.hourly || []).reduce((best, h) => ((Number(h.costCny) || 0) > (Number(best?.costCny) || 0) ? h : best), null);
   const barsHtml = (cost.hourly || []).map((h) => {
-    const pct = Math.max(4, Math.round(((Number(h.costCny) || 0) / maxHour) * 100));
-    return `<div class="chart-col" style="height:${pct}%" title="${h.hour}:00 · ¥${Number(h.costCny || 0).toFixed(4)}"></div>`;
+    const val = Number(h.costCny) || 0;
+    const pct = Math.max(4, Math.round((val / maxHour) * 100));
+    const isPeak = Boolean(peakHour && val > 0 && h.hour === peakHour.hour);
+    return `<div class="chart-col${isPeak ? ' is-peak' : ''}" style="height:${pct}%" title="${h.hour}:00 · ¥${val.toFixed(4)}"></div>`;
   }).join('');
 
   const pctBudget = Math.min(100, Math.round((cost.ratio || 0) * 100));
@@ -48,7 +51,7 @@ export async function renderOverview(host, { refreshStatusBar }) {
     alerts.push(`Outbox 补发异常：${esc(status.health.outbox.lastFlushError)}`);
   }
   const alertHtml = alerts.length
-    ? `<section class="banner-danger" style="margin-bottom:14px">${alerts.map((a) => `<div>● ${a}</div>`).join('')}</section>`
+    ? `<section class="banner-danger">${alerts.map((a) => `<div>${a}</div>`).join('')}</section>`
     : '';
 
   host.innerHTML = `
@@ -117,6 +120,7 @@ export async function renderOverview(host, { refreshStatusBar }) {
           <span class="tag">其它 ¥${Number(cost.byCategory?.other || 0).toFixed(4)}</span>
         </div>
         <div class="chart-bars">${barsHtml}</div>
+        <div class="chart-axis" aria-hidden="true"><span>00:00</span><span>06:00</span><span>12:00</span><span>18:00</span><span>23:00</span></div>
         <p class="muted" style="margin-top:8px">${esc(cost.peakNote || '')}</p>
       </div>
     </section>

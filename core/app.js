@@ -6,6 +6,7 @@ import { ensureSafetyBoundary } from './security/safety-policy.js';
 import { ensurePersonaCard } from './persona/index.js';
 import { MemoryService } from './memory/service.js';
 import { SocialV2Store, WaitQueue, StickerLibrary, SlangRegistry } from './social-v2/index.js';
+import { InboxStore } from './inbox/store.js';
 import { UsageLedger } from './brain/usage-ledger.js';
 import { SessionStore } from './brain/session-store.js';
 import { TurnTraceStore } from './brain/turn-trace.js';
@@ -21,6 +22,8 @@ import { createNotepadTool } from '../tools/notepad/index.js';
 import { createMediaTool } from '../tools/media/index.js';
 import { createWebTool } from '../tools/web/index.js';
 import { createTownTool } from '../tools/town/index.js';
+import { createTownBridge } from './town/bridge.js';
+import { createTownApi } from './town/api.js';
 import { createRssTool, RssStore } from '../tools/rss/index.js';
 import { readBiliCredentials } from '../tools/bili/api.js';
 import { OutboxQueue } from '../triggers/outbox.js';
@@ -62,6 +65,7 @@ export function createStellarLiteApp({ dataDir = '' } = {}) {
   const logger = createLogger(paths.logsDir);
   const memoryService = new MemoryService(paths, cfg, logger);
   const socialStore = new SocialV2Store(paths.stateDir);
+  const inboxStore = new InboxStore({ inboxDir: paths.inboxDir, logger, retentionDays: cfg.inbox?.retentionDays || 30 });
   const waitQueue = new WaitQueue();
   const stickers = new StickerLibrary(paths.stateDir);
   const slang = new SlangRegistry(paths.stateDir);
@@ -97,17 +101,19 @@ export function createStellarLiteApp({ dataDir = '' } = {}) {
     socialStore,
   });
 
+  const townApi = createTownApi({ getConfig, paths, logger });
+
   const registry = new ToolRegistry({
     getConfig,
     handlers: {
       qq: qqToolExec,
       bili: biliToolExec,
       qzone: createQzoneTool({ paths, getConfig, onebot, memoryService }),
-      memory: createMemoryTool({ memoryService, getConfig }),
+      memory: createMemoryTool({ memoryService, getConfig, inboxStore }),
       notepad: createNotepadTool({ paths }),
-      media: createMediaTool({ paths }),
+      media: createMediaTool({ paths, getConfig }),
       web: createWebTool({ getConfig }),
-      town: createTownTool({ paths, getConfig }),
+      town: createTownTool({ paths, getConfig, townApi, getBridge: () => townBridge }),
       rss: createRssTool({ paths, getConfig }),
     },
   });
@@ -117,6 +123,7 @@ export function createStellarLiteApp({ dataDir = '' } = {}) {
     getConfig,
     memoryService,
     socialStore,
+    inboxStore,
     sessionStore,
     usageLedger,
     turnTraceStore,
@@ -132,6 +139,8 @@ export function createStellarLiteApp({ dataDir = '' } = {}) {
     isStopped: () => eventBus?.isStopped() || false,
     outboxPush: (entry) => outbox.push(entry),
   });
+
+  const townBridge = createTownBridge({ getConfig, paths, agentLoop, inboxStore, logger });
 
   const askDream = async (promptOrOpts) => {
     if (eventBus?.isStopped()) throw new Error('系统已急停');
@@ -166,8 +175,8 @@ export function createStellarLiteApp({ dataDir = '' } = {}) {
   };
 
   eventBus = new EventBus({ stateDir: paths.stateDir, agentLoop, logger });
-  const qqWs = new QqWsTrigger({ getConfig, socialStore, waitQueue, memoryService, eventBus, logger });
-  const scheduler = new LiteScheduler({ paths, getConfig, eventBus, outbox, onebot, memoryService, biliTool: biliToolExec, rssStore, askDream, logger });
+  const qqWs = new QqWsTrigger({ getConfig, socialStore, waitQueue, memoryService, inboxStore, eventBus, logger });
+  const scheduler = new LiteScheduler({ paths, getConfig, eventBus, outbox, onebot, memoryService, inboxStore, biliTool: biliToolExec, rssStore, askDream, logger });
 
   return {
     paths,
@@ -177,6 +186,7 @@ export function createStellarLiteApp({ dataDir = '' } = {}) {
     logger,
     memoryService,
     socialStore,
+    inboxStore,
     waitQueue,
     stickers,
     slang,
@@ -190,6 +200,8 @@ export function createStellarLiteApp({ dataDir = '' } = {}) {
     outbox,
     registry,
     agentLoop,
+    townBridge,
+    townApi,
     eventBus,
     qqWs,
     scheduler,
@@ -197,6 +209,7 @@ export function createStellarLiteApp({ dataDir = '' } = {}) {
       backgroundStarted = true;
       qqWs.start();
       scheduler.start();
+      townBridge.start().catch((err) => logger.warn('town', 'town.bridge.start_failed', { error: err?.message || String(err) }));
       // DEP-1 启动自检：若可选依赖未落盘则记清晰提示日志，避免运行时无声降级
       const checkOptional = async () => {
         const missing = [];
@@ -220,6 +233,7 @@ export function createStellarLiteApp({ dataDir = '' } = {}) {
       backgroundStarted = false;
       qqWs.stop();
       scheduler.stop();
+      townBridge.stop().catch(() => {});
       memoryService.close();
     },
   };

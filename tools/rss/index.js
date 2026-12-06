@@ -164,10 +164,14 @@ export class RssStore {
 
 export function createRssTool({ paths, getConfig }) {
   const store = new RssStore(paths.stateDir);
-  return async function executeRss(args = {}) {
+  return async function executeRss(args = {}, ctx = {}) {
     const cfg = getConfig();
     if (cfg.rss?.enabled === false) throw new Error('RSS 订阅工具已被控制台关闭');
     const act = String(args.action || 'list_feeds').trim().toLowerCase();
+
+    if ((act === 'add_feed' || act === 'remove_feed') && ctx && ctx.isOwner === false) {
+      throw new Error('权限不足：增删 RSS 订阅源仅限主人会话执行');
+    }
 
     if (act === 'list_feeds') {
       const st = store.load();

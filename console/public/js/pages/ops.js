@@ -22,7 +22,7 @@ export async function renderOps(host) {
         <div class="list">
           ${snapshots.map((s) => `
             <div class="list-item">
-              <span><b>${esc(s.name)}</b><br><small class="muted">${fmtTime(s.at)} · ${(s.files || []).join(', ')}</small></span>
+              <span><b>${esc(s.name)}</b><br><small class="muted">${fmtTime(s.at)} · ${esc((s.files || []).join(', '))}</small></span>
               <div class="row">
                 <button class="btn ghost sm js-bk-restore" data-name="${esc(s.name)}">恢复</button>
                 <button class="btn danger sm js-bk-del" data-name="${esc(s.name)}">删除</button>

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { atomicWriteJson } from '../../core/config.js';
+import { safeFetch } from '../../core/security/safe-fetch.js';
 import { ensureBiliCookie, getWbiKeys, signWbiParams } from './api.js';
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -130,13 +131,14 @@ export async function fetchAndCacheSubtitles({ bvid, aid, cid, cookieHeader = ''
     || subs[0];
 
   if (!pick?.subtitle_url) return { cached: false, found: false, body: [], source: src };
-  const subUrl = String(pick.subtitle_url).startsWith('http') ? pick.subtitle_url : `https:${pick.subtitle_url}`;
-  const dl = await fetch(subUrl, {
-    headers: { 'user-agent': UA, referer: `https://www.bilibili.com/video/${bvid}/` },
-    signal: AbortSignal.timeout(12000),
-  });
-  if (!dl.ok) throw new Error(`下载字幕失败 HTTP ${dl.status}`);
-  const subJson = await dl.json();
+  const subUrl = String(pick.subtitle_url).startsWith('http') ? String(pick.subtitle_url) : `https:${pick.subtitle_url}`;
+  const parsedSubUrl = new URL(subUrl);
+  if (!['http:', 'https:'].includes(parsedSubUrl.protocol)) {
+    throw new Error('字幕地址协议不合法');
+  }
+  const dl = await safeFetch(subUrl, { maxChars: 2 * 1024 * 1024, timeoutMs: 12000 });
+  if (!dl.ok) throw new Error(`下载字幕失败 HTTP ${dl.statusCode}`);
+  const subJson = JSON.parse(dl.body || '{}');
   const body = Array.isArray(subJson?.body) ? subJson.body : [];
   if (!body.length) return { cached: false, found: false, body: [], source: src };
 

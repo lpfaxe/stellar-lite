@@ -71,18 +71,25 @@ export function serveStaticFile(res, publicDir, reqPath) {
     res.writeHead(403);
     return res.end('Forbidden');
   }
+  let realTarget = resolved;
   try {
     const st = fs.statSync(resolved);
     if (st.isDirectory()) {
       res.writeHead(404);
       return res.end('Not Found');
     }
+    const realRoot = fs.realpathSync(rootReal);
+    realTarget = fs.realpathSync(resolved);
+    if (!realTarget.startsWith(realRoot + path.sep) && realTarget !== realRoot) {
+      res.writeHead(403);
+      return res.end('Forbidden');
+    }
   } catch {
     res.writeHead(404);
     return res.end('Not Found');
   }
-  const ext = path.extname(resolved).toLowerCase();
-  const stream = fs.createReadStream(resolved);
+  const ext = path.extname(realTarget).toLowerCase();
+  const stream = fs.createReadStream(realTarget);
   let headersWritten = false;
   stream.on('open', () => {
     headersWritten = true;

@@ -8,6 +8,11 @@ function cleanHost(raw) {
   return h;
 }
 
+function isLoopbackHost(h) {
+  const s = String(h || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return s === '127.0.0.1' || s === 'localhost' || s === '::1';
+}
+
 export function resolveSnowLumaWebui(cfg = {}) {
   const sl = cfg.snowluma || {};
   let host = '127.0.0.1';
@@ -35,12 +40,18 @@ export function resolveSnowLumaWebui(cfg = {}) {
 
   const explicitUrl = String(sl.webuiUrl || '').trim();
   if (explicitUrl) {
+    let u;
     try {
-      const u = new URL(explicitUrl);
-      if (u.port) port = Number(u.port);
-      host = cleanHost(u.hostname || host);
-      return { host, port: port || 5099, url: `${u.protocol}//${host}:${port || 5099}` };
-    } catch {}
+      u = new URL(explicitUrl);
+    } catch {
+      throw makeWebuiError('SNOWLUMA_WEBUI_UNSAFE_HOST', 'SnowLuma 控制台地址格式不合法', '请在配置中改为 http://127.0.0.1:5099');
+    }
+    if (!['http:', 'https:'].includes(u.protocol) || !isLoopbackHost(cleanHost(u.hostname))) {
+      throw makeWebuiError('SNOWLUMA_WEBUI_UNSAFE_HOST', 'SnowLuma 控制台地址仅允许本机回环地址（127.0.0.1 / localhost / ::1）', '请在配置中改为 http://127.0.0.1:5099');
+    }
+    if (u.port) port = Number(u.port);
+    host = cleanHost(u.hostname || host);
+    return { host, port: port || 5099, url: `${u.protocol}//${host}:${port || 5099}` };
   }
 
   if (!port) port = 5099;

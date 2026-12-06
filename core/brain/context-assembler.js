@@ -63,6 +63,7 @@ export function buildEventUserTurn({
   cfg,
   memoryService,
   socialStore,
+  inboxStore = null,
   sessionKey = '',
   conversationKey = '',
   audience = 'group',
@@ -117,6 +118,21 @@ export function buildEventUserTurn({
     blocks.push(socialBits.join('\n'));
   }
 
+  let inboxSnapText = '';
+  if (inboxStore && cfg?.inbox?.enabled !== false && eventType !== 'inbox:triage') {
+    const windowMs = Math.max(1, Number(cfg?.inbox?.snapshotMinutes) || 10) * 60_000;
+    const snap = inboxStore.getSnapshot({
+      windowMs,
+      limit: Math.max(1, Number(cfg?.inbox?.snapshotMaxItems) || 12),
+      audience,
+      conversationKey: conversationKey || sessionKey,
+    });
+    if (snap?.text) {
+      inboxSnapText = snap.text;
+      blocks.push(snap.text);
+    }
+  }
+
   const cleanEventText = `[${eventType}] ${String(eventSummary || queryText || '').trim()}`;
   blocks.push(`【当前事件（${eventType}）】\n${String(eventSummary || queryText || '').trim()}`);
   const userText = blocks.join('\n\n').trim();
@@ -132,10 +148,12 @@ export function buildEventUserTurn({
     memIndexEstTokens: estimateTokens(memIndex),
     userChars: userText.length,
     userEstTokens: estimateTokens(userText),
+    inboxSnapChars: inboxSnapText.length,
+    inboxSnapEstTokens: estimateTokens(inboxSnapText),
   };
 }
 
-export function inspectContextBreakdown({ paths, cfg, registry, memoryService, socialStore, sessionStore, sessionKey = 'owner:private' } = {}) {
+export function inspectContextBreakdown({ paths, cfg, registry, memoryService, socialStore, inboxStore = null, sessionStore, sessionKey = 'owner:private' } = {}) {
   const staticPack = buildStaticSystemPrompt({
     paths,
     cfg,
@@ -151,6 +169,7 @@ export function inspectContextBreakdown({ paths, cfg, registry, memoryService, s
     cfg,
     memoryService,
     socialStore,
+    inboxStore,
     sessionKey,
     conversationKey: sessionKey.replace(/^qq:/, ''),
     audience,

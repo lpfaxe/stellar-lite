@@ -84,7 +84,18 @@ const SECRET_FIELD_PATHS = [
   ['console', 'passphrase'],
   ['snowluma', 'httpToken'],
   ['snowluma', 'wsToken'],
+  ['town', 'bridge', 'code'],
 ];
+
+function getNestedParent(obj, pathParts) {
+  let cur = obj;
+  for (let i = 0; i < pathParts.length - 1; i += 1) {
+    const key = pathParts[i];
+    if (!cur || typeof cur !== 'object' || Array.isArray(cur)) return null;
+    cur = cur[key];
+  }
+  return cur && typeof cur === 'object' && !Array.isArray(cur) ? cur : null;
+}
 
 export function redactConfig(cfg) {
   const copy = JSON.parse(JSON.stringify(cfg || {}));
@@ -94,13 +105,16 @@ export function redactConfig(cfg) {
     if (s.length <= 8) return '********';
     return `${s.slice(0, 3)}***${s.slice(-3)}`;
   };
-  for (const [a, b] of SECRET_FIELD_PATHS) {
-    if (copy[a] && copy[a][b]) {
-      copy[a][`${b}Set`] = true;
-      copy[a][b] = mask(copy[a][b]);
-    } else if (copy[a]) {
-      copy[a][`${b}Set`] = false;
-      copy[a][b] = '';
+  for (const pathParts of SECRET_FIELD_PATHS) {
+    const parent = getNestedParent(copy, pathParts);
+    if (!parent) continue;
+    const leaf = pathParts[pathParts.length - 1];
+    if (parent[leaf]) {
+      parent[`${leaf}Set`] = true;
+      parent[leaf] = mask(parent[leaf]);
+    } else {
+      parent[`${leaf}Set`] = false;
+      parent[leaf] = '';
     }
   }
   return copy;
@@ -113,14 +127,17 @@ export function saveConfigPatch(paths, patch) {
     : loadDefaultConfig();
   const cleanPatch = JSON.parse(JSON.stringify(patch || {}));
   // 防止前端提交脱敏占位符 *** 覆盖真实密钥
-  for (const [a, b] of SECRET_FIELD_PATHS) {
-    if (cleanPatch[a] && typeof cleanPatch[a][b] === 'string') {
-      const val = cleanPatch[a][b];
+  for (const pathParts of SECRET_FIELD_PATHS) {
+    const parent = getNestedParent(cleanPatch, pathParts);
+    if (!parent) continue;
+    const leaf = pathParts[pathParts.length - 1];
+    if (typeof parent[leaf] === 'string') {
+      const val = parent[leaf];
       if (val === '********' || val.includes('***')) {
-        delete cleanPatch[a][b];
+        delete parent[leaf];
       }
     }
-    if (cleanPatch[a]) delete cleanPatch[a][`${b}Set`];
+    delete parent[`${leaf}Set`];
   }
   const next = deepMerge(current, cleanPatch);
   atomicWriteJson(paths.configFile, next, { backupsDir: paths.editBackupsDir });

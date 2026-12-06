@@ -158,8 +158,8 @@ export class ChatGuard {
     this.history.set(key, list.slice(-500));
   }
 
-  status(key) {
+  status(key, now = Date.now()) {
     const times = this.times(key);
-    return { key, hourCount: times.filter((t) => t > Date.now() - 3600000).length, dayCount: times.filter((t) => t >= localDayStart(Date.now())).length };
+    return { key, hourCount: times.filter((t) => t > now - 3600000).length, dayCount: times.filter((t) => t >= localDayStart(now)).length };
   }
 }

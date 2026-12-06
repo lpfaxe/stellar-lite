@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-export const FILE_READ_DENY_RE = /^(?:\.credentials.*|credentials\.json|owner-credentials\.json|panel-token.*|panel-sessions\.json|panel-login-codes\.json|panel-auth-guard\.json|cloudflare-tunnel-token\.txt|console-token|config\.json|bili\.config\.json|settings\.json|sessions\.json|social-v2\.json|.*\.db(?:-wal|-shm|-journal)?|.*\.sqlite.*|.*\.pem|.*\.key|id_rsa.*|id_ed25519.*|\.env.*|.*\.env)$/i;
+export const FILE_READ_DENY_RE = /^(?:\.credentials.*|credentials\.json|owner-credentials\.json|panel-token.*|panel-sessions\.json|panel-login-codes\.json|panel-auth-guard\.json|cloudflare-tunnel-token\.txt|console-token|config\.json|bili\.config\.json|bili-credentials\.json|snowluma-webui\.pass|secrets\.json|maint-handoff\.json|password|known_hosts(?:\.json)?|settings\.json|sessions\.json|social-v2\.json|.*\.db(?:-wal|-shm|-journal)?|.*\.sqlite.*|.*\.pem|.*\.key|.*\.ppk|id_rsa.*|id_ed25519.*|\.env.*|.*\.env|(?:.*__)?(?:config\.json|panel-token[^/\\]*|console-token|bili-credentials\.json|snowluma-webui\.pass|credentials\.json|owner-credentials\.json|secrets\.json|remote-allow\.json)(?:\.[^/\\]+)?)$/i;
 
 export const SECRET_TEXT_RE = /(sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|SESSDATA=[A-Za-z0-9%,._-]{10,}|bili_jct=[A-Za-z0-9]{10,})/i;
 
@@ -50,6 +50,35 @@ export function assertOutboundSafe(text, { protectedIds = [], surface = '对外�
   return { ok: true };
 }
 
+function resolveRealPath(absPath, depth = 0) {
+  const abs = path.resolve(absPath);
+  if (fs.existsSync(abs)) {
+    try { return fs.realpathSync(abs); } catch { return abs; }
+  }
+  if (depth < 8) {
+    try {
+      const lst = fs.lstatSync(abs);
+      if (lst.isSymbolicLink()) {
+        const linkTarget = path.resolve(path.dirname(abs), fs.readlinkSync(abs));
+        return resolveRealPath(linkTarget, depth + 1);
+      }
+    } catch {}
+  }
+  const suffix = [];
+  let cur = abs;
+  while (cur && !fs.existsSync(cur)) {
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    suffix.unshift(path.basename(cur));
+    cur = parent;
+  }
+  let base = cur || abs;
+  if (fs.existsSync(base)) {
+    try { base = fs.realpathSync(base); } catch {}
+  }
+  return path.join(base, ...suffix);
+}
+
 export function assertPathInside(candidate, allowedRoots = []) {
   const raw = String(candidate || '').trim();
   if (!raw) throw new Error('路径不能为空');
@@ -58,10 +87,14 @@ export function assertPathInside(candidate, allowedRoots = []) {
   if (FILE_READ_DENY_RE.test(name)) {
     throw new Error('受保护的密钥/凭据/数据库文件不允许工具读取：' + name);
   }
-  const realTarget = fs.existsSync(abs) ? fs.realpathSync(abs) : abs;
+  const realTarget = resolveRealPath(abs);
+  const realName = path.basename(realTarget);
+  if (FILE_READ_DENY_RE.test(realName)) {
+    throw new Error('受保护的密钥/凭据/数据库文件不允许工具读取：' + realName);
+  }
   for (const root of allowedRoots) {
     if (!root) continue;
-    const realRoot = fs.existsSync(root) ? fs.realpathSync(root) : path.resolve(root);
+    const realRoot = resolveRealPath(path.resolve(root));
     const rel = path.relative(realRoot, realTarget);
     if (rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))) {
       return realTarget;

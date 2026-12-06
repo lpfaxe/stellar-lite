@@ -8,6 +8,7 @@ import { plotFunction } from './diagram/function-plot.js';
 import { plotCurve } from './diagram/curve-plot.js';
 import { drawMindmap } from './diagram/mindmap.js';
 import { renderSvgToPng } from './diagram/render.js';
+import { createImageStore } from '../../core/media/image-store.js';
 
 const BING_NOISE_RE = /(?:bing\.com\/sa\/simg\/|facebook_sharing|r\.bing\.com\/)/i;
 
@@ -35,13 +36,57 @@ export function extractBingImageUrls(html = '', limit = 5) {
   return [...new Set(generic)].slice(0, cap);
 }
 
-export function createMediaTool({ paths }) {
+const OWNER_ONLY_MEDIA_ACTIONS = new Set([
+  'files_list',
+  'files_read',
+  'files_save',
+  'doc_read',
+  'pdf_read',
+  'image_save',
+  'image_delete',
+  'vlog_status',
+]);
+
+export function createMediaTool({ paths, getConfig }) {
+  const images = getConfig ? createImageStore({ paths, getConfig }) : null;
   const webimgDir = path.join(paths.mediaDir, 'webimg');
   fs.mkdirSync(webimgDir, { recursive: true });
   fs.mkdirSync(paths.filesDir, { recursive: true });
 
-  return async function executeMedia(args = {}) {
+  return async function executeMedia(args = {}, ctx = {}) {
     const act = String(args.action || '').trim().toLowerCase();
+    if (OWNER_ONLY_MEDIA_ACTIONS.has(act) && ctx && ctx.isOwner === false) {
+      throw new Error('权限不足：文件柜、文档读取与图片夹写入/删除仅限主人会话执行');
+    }
+
+    if (act === 'image_list') {
+      if (!images) return { ok: false, code: 'images_off', error: '图片夹未装配', hint: '检查 core/app.js 是否传入 getConfig。' };
+      const u = images.usage();
+      return { ok: true, dir: u.dir, bytes: u.bytes, count: u.count, maxBytes: u.maxBytes, files: images.list() };
+    }
+
+    if (act === 'image_save') {
+      if (!images) return { ok: false, code: 'images_off', error: '图片夹未装配', hint: '同上。' };
+      try {
+        if (args.url) {
+          const img = await safeFetchBuffer(String(args.url), 20 * 1024 * 1024);
+          return { ok: true, ...images.saveBuffer(img.buffer, { name: args.name, mediaType: '' }) };
+        }
+        if (args.base64) {
+          const buf = Buffer.from(String(args.base64).replace(/^data:[^,]+,/, ''), 'base64');
+          return { ok: true, ...images.saveBuffer(buf, { name: args.name, mediaType: String(args.mediaType || '') }) };
+        }
+        if (args.path) return { ok: true, ...images.saveFile(String(args.path), { name: args.name }) };
+        return { ok: false, code: 'bad_args', error: 'image_save 需要 url / base64 / path 之一', hint: '或先用 webimg_search(download=true)。' };
+      } catch (err) {
+        return { ok: false, code: err?.code || 'image_save_failed', error: err?.message || String(err), hint: err?.hint || '在控制台「图片夹」看用量再决定删哪张。' };
+      }
+    }
+
+    if (act === 'image_delete') {
+      if (!images) return { ok: false, code: 'images_off', error: '图片夹未装配', hint: '同上。' };
+      return images.remove(String(args.name || ''));
+    }
 
     if (act === 'files_list') {
       return { dir: paths.filesDir, files: listCabinetNames(paths.filesDir) };
@@ -104,6 +149,7 @@ export function createMediaTool({ paths }) {
             const fname = `img-${Date.now()}-${i + 1}.jpg`;
             fs.writeFileSync(path.join(webimgDir, fname), img.buffer);
             downloaded.push(path.join(webimgDir, fname));
+            try { images?.saveBuffer(img.buffer, { name: fname }); } catch { /* 图片夹满时仍然保留 webimg 缓存 */ }
           } catch {}
         }
       }

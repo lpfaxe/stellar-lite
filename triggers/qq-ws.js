@@ -79,11 +79,12 @@ function parseOneBotMessage(rawMsg) {
 }
 
 export class QqWsTrigger {
-  constructor({ getConfig, socialStore, waitQueue, memoryService, eventBus, logger }) {
+  constructor({ getConfig, socialStore, waitQueue, memoryService, inboxStore = null, eventBus, logger }) {
     this.getConfig = getConfig;
     this.socialStore = socialStore;
     this.waitQueue = waitQueue;
     this.memoryService = memoryService;
+    this.inboxStore = inboxStore;
     this.eventBus = eventBus;
     this.logger = logger;
     this.ws = null;
@@ -98,6 +99,7 @@ export class QqWsTrigger {
     this.reconnects = 0;
     this.reconnectTimer = null;
     this.heartbeatTimer = null;
+    this.connectStartedAt = 0;
     this.backoffMs = 2000;
     this.selfId = '';
     this.pendingDebounces = new Map();
@@ -110,6 +112,7 @@ export class QqWsTrigger {
     clearInterval(this.heartbeatTimer);
     this.heartbeatTimer = setInterval(() => {
       this.checkHeartbeat();
+      this._ensureConnected();
     }, 30_000);
     if (typeof this.heartbeatTimer.unref === 'function') this.heartbeatTimer.unref();
   }
@@ -135,6 +138,32 @@ export class QqWsTrigger {
     if (staleWs) {
       try { staleWs.close(); } catch {}
     }
+    this._scheduleReconnect();
+    return true;
+  }
+
+  /**
+   * 兜底自愈：断线后如果只收到 error 而没有 close（或 close 回调丢了），
+   * 原来的实现会停在 connected=false 再也不重连，云上就静默失联。
+   * 心跳看门狗每 30 秒调一次这里：没有在连、也没有排队重连，就补一次。
+   */
+  _ensureConnected() {
+    if (!this.running || this.connected) return false;
+    if (this.reconnectTimer) return false;
+    const attempting = this.ws && this.connectStartedAt > 0 && Date.now() - this.connectStartedAt < 45_000;
+    if (attempting) return false;
+    if (this.ws) {
+      const dead = this.ws;
+      this.ws = null;
+      this.connected = false;
+      try { dead.close(); } catch {}
+    }
+    this.logger?.warn('triggers', 'qq.ws.revive', {
+      reconnects: this.reconnects,
+      lastError: this.lastError,
+      lastCloseReason: this.lastCloseReason,
+    });
+    this.backoffMs = 2000;
     this._scheduleReconnect();
     return true;
   }
@@ -230,6 +259,7 @@ export class QqWsTrigger {
         ...entry.taskBase,
         eventSummary: summary,
         queryText: entry.lastQuery,
+        inboxIds: [...(entry.inboxIds || [])],
       });
       const packed = { woken: true, debounced: entry.lines.length, result: r };
       for (const resolve of entry.resolvers) resolve(packed);
@@ -243,12 +273,16 @@ export class QqWsTrigger {
     clearTimeout(this.reconnectTimer);
     this.reconnects += 1;
     const jitter = Math.round(this.backoffMs * (0.8 + Math.random() * 0.4));
-    this.reconnectTimer = setTimeout(() => this._connect(), jitter);
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      this._connect();
+    }, jitter);
     this.backoffMs = Math.min(30000, this.backoffMs * 2);
   }
 
   _connect() {
     if (!this.running) return;
+    this.reconnectTimer = null;
     const { wsUrl, token } = this._resolveWsEndpoint();
     try {
       const urlObj = new URL(wsUrl);
@@ -257,6 +291,7 @@ export class QqWsTrigger {
       }
       const ws = new WebSocket(urlObj.toString());
       this.ws = ws;
+      this.connectStartedAt = Date.now();
       ws.addEventListener('open', () => {
         this.connected = true;
         this.lastOpenAt = Date.now();
@@ -374,6 +409,32 @@ export class QqWsTrigger {
       at: item.at,
     });
 
+    const isPrivateOwner = msg.key === `private:${cfg.ownerQQ}`;
+    const inbKind = msg.isPoke
+      ? 'poke'
+      : (msg.images?.length ? 'image' : (msg.files?.length ? 'file' : 'msg'));
+    const inbAudience = isPrivateOwner ? 'owner' : (msg.key.startsWith('group:') ? 'group' : 'private');
+    const inbRes = this.inboxStore?.ingest({
+      source: 'qq',
+      channelKey: msg.key,
+      kind: inbKind,
+      dedupKey: msg.messageId ? `qq:${msg.messageId}` : '',
+      senderId: msg.userId,
+      senderName: msg.sender,
+      summary: msg.plain || (msg.images?.length ? '[图片]' : '[消息]'),
+      detail: msg.plain || '',
+      ref: {
+        messageId: msg.messageId || '',
+        imageCount: msg.images?.length || 0,
+        fileCount: msg.files?.length || 0,
+      },
+      audience: inbAudience,
+      priority: isPrivateOwner ? 'urgent' : 'normal',
+      status: 'logged',
+      ts: item.at,
+    });
+    const inbId = inbRes?.item?.id || '';
+
     const isMediaOnly = Boolean(
       (msg.images?.length && (!msg.plain || msg.plain === '[图片]' || msg.plain === '[表情]'))
       || (msg.files?.length && String(msg.plain || '').startsWith('[文件:')),
@@ -388,6 +449,10 @@ export class QqWsTrigger {
     // 若该会话正处于防抖合并窗口内，即使下一条碎句未单独 @ 机器人，也自动归并进同一轮唤醒
     if (this.pendingDebounces.has(msg.key) && baseDebounceMs > 0) {
       const bucket = this.pendingDebounces.get(msg.key);
+      if (inbId) {
+        try { this.inboxStore?.update(inbId, { status: 'pending' }); } catch {}
+        bucket.inboxIds.push(inbId);
+      }
       clearTimeout(bucket.timer);
       bucket.lines.push(line);
       bucket.lastQuery = msg.plain;
@@ -399,6 +464,7 @@ export class QqWsTrigger {
           ...current.taskBase,
           eventSummary: current.lines.join('\n'),
           queryText: current.lastQuery,
+          inboxIds: [...(current.inboxIds || [])],
         });
         for (const resolve of current.resolvers) resolve({ woken: true, debounced: current.lines.length, result: res });
       }, baseDebounceMs);
@@ -436,7 +502,6 @@ export class QqWsTrigger {
       return { woken: false, reason: guardVerdict.code, error: guardVerdict.error, hint: guardVerdict.hint };
     }
 
-    const isPrivateOwner = msg.key === `private:${cfg.ownerQQ}`;
     const sessionKey = isPrivateOwner ? 'owner:private' : `qq:${msg.key}`;
     this.waitQueue.resetTurn(msg.key);
 
@@ -451,15 +516,28 @@ export class QqWsTrigger {
       eventType: `qq:${decision.reason}`,
     };
 
+    if (inbId) {
+      try { this.inboxStore?.update(inbId, { status: 'pending' }); } catch {}
+    }
+
     if (effectiveDebounceMs <= 0) {
       return await this._enqueueGuarded(msg.key, {
         ...taskBase,
         eventSummary: line,
         queryText: msg.plain,
+        inboxIds: inbId ? [inbId] : [],
       });
     }
 
-    const bucket = { lines: [line], lastQuery: msg.plain, taskBase, timer: null, promise: null, resolvers: [] };
+    const bucket = {
+      lines: [line],
+      lastQuery: msg.plain,
+      inboxIds: inbId ? [inbId] : [],
+      taskBase,
+      timer: null,
+      promise: null,
+      resolvers: [],
+    };
     bucket.promise = new Promise((resolve) => bucket.resolvers.push(resolve));
     this.pendingDebounces.set(msg.key, bucket);
     bucket.timer = setTimeout(async () => {
@@ -470,6 +548,7 @@ export class QqWsTrigger {
         ...current.taskBase,
         eventSummary: current.lines.join('\n'),
         queryText: current.lastQuery,
+        inboxIds: [...(current.inboxIds || [])],
       });
       for (const resolve of current.resolvers) resolve({ woken: true, debounced: current.lines.length, result: res });
     }, effectiveDebounceMs);
