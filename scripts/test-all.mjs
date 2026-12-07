@@ -1159,7 +1159,7 @@ await testCase('18. 聊天限制：AI 账号互呛止损、主人豁免、小时
 
   const dayGuard = { maxRepliesPerHour: 100, maxRepliesPerDay: 8 };
   const day = evaluateChatGuard({
-    key: 'group:1132808329',
+    key: 'group:100000000',
     uin: '3909220047',
     times: [0, 1, 2, 3, 4, 5, 6, 7].map((i) => base - i * 2.5 * 3600000),
     now: base,
@@ -3168,6 +3168,112 @@ await testCase('41. 联系表批搜挑图(webimg_preload/pick) + 非主人审批
   assert.equal(askReply.ok, true);
   assert.equal(askReply.queuedBack, true);
 });
+
+await testCase('42. 记忆准确性（多词检索/群聊归属/多槽位防覆盖/隐私防漏/设备过滤）与运行时优化验证', async () => {
+  const { MemoryService } = await import('../core/memory/service.js');
+  const { extractFacts, looksFactful } = await import('../core/memory/memory-facts.js');
+  const { syncFriendFacts, tokenizeSearchQuery } = await import('../core/memory/memory-db.js');
+  const { readTailJsonl, appendRotatedJsonl } = await import('../core/tail-jsonl.js');
+  const { createPaths, ensureDataDirs } = await import('../core/paths.js');
+
+  const memTmp = fs.mkdtempSync(path.join(tmpRoot, 'mem42-'));
+  const mPaths = ensureDataDirs(createPaths(memTmp));
+  const mSvc = new MemoryService(mPaths, { characterId: 'eval42', ownerQQ: '99001', ownerName: '主人', snowluma: { targetUin: '2700560000' } });
+
+  // 1) 正向事实多槽位保留 + 误抽陷阱防御
+  for (const line of ['我对青霉素过敏', '我对芒果过敏', '我不太能吃香菜', '我忌口海鲜和羊肉', '我喜欢喝冰美式', '我喜欢听周杰伦', '我的生日在农历八月十五', '平时大家喊我阿泽']) {
+    assert.equal(looksFactful(line), true, `门禁应放行：${line}`);
+    mSvc.appendMessage({ conversationKey: 'private:99001', speakerId: '99001', speakerName: '主人', role: 'user', text: line });
+  }
+  const f99001 = mSvc.listFacts({ ownerId: '99001' });
+  assert.ok(f99001.some((f) => f.kind === 'allergy' && f.text.includes('青霉素')), '青霉素过敏不能被芒果覆盖');
+  assert.ok(f99001.some((f) => f.kind === 'allergy' && f.text.includes('芒果')));
+  assert.ok(f99001.some((f) => f.kind === 'dislike' && f.text.includes('香菜')));
+  assert.ok(f99001.some((f) => f.kind === 'dislike' && f.text.includes('海鲜')));
+  assert.ok(f99001.some((f) => f.kind === 'like' && f.text.includes('冰美式')), '冰美式喜好不能被周杰伦覆盖');
+  assert.ok(f99001.some((f) => f.kind === 'like' && f.text.includes('周杰伦')));
+  assert.ok(f99001.some((f) => f.kind === 'birthday' && f.text.includes('八月十五')));
+  assert.ok(f99001.some((f) => f.kind === 'nickname' && f.text.includes('阿泽')));
+
+  for (const trap of ['我妈对海鲜过敏，得买别的菜', '我室友家住在上海浦东', '我爱死你了哈哈哈', '我不吃亏也不上当', '我以前喜欢喝全糖奶茶，现在早戒了']) {
+    assert.equal(extractFacts(trap).length, 0, `误抽陷阱应拦截：${trap}`);
+  }
+  const mixed = extractFacts('我弟弟不喜欢吃青椒，我超爱吃青椒');
+  assert.equal(mixed.length, 1);
+  assert.equal(mixed[0].kind, 'like');
+
+  // 2) 群聊归属 speakerId + 非主人搜索严禁泄漏 private 事实
+  mSvc.appendMessage({ conversationKey: 'group:777888', speakerId: '50001', speakerName: '群友A', role: 'user', text: '我生日是3月12日，我对花生过敏' });
+  mSvc.appendMessage({ conversationKey: 'group:777888', speakerId: '50002', speakerName: '群友B', role: 'user', text: '我生日是8月20日，我对海鲜过敏' });
+  assert.equal(mSvc.listFacts({ ownerId: 'group:777888' }).length, 0, '群聊事实禁止挂到 group:群号 名下');
+  assert.ok(mSvc.listFacts({ ownerId: '50001' }).some((f) => f.text.includes('3月12日')));
+  assert.ok(mSvc.listFacts({ ownerId: '50002' }).some((f) => f.text.includes('8月20日')));
+  const groupNonOwnerSearch = mSvc.search({ ownerId: 'group:777888', q: '生日', scope: 'current', limit: 6 });
+  assert.equal(groupNonOwnerSearch.topics.some((r) => r.ref_type === 'fact'), false, '群聊 search_doc 禁止旁路泄漏 private fact');
+
+  // 3) 多词检索 / 标点容错 / 跨会话 scope=owner / pre-dream 非寒暄标题
+  const past = Date.now() - 40 * 60 * 1000;
+  mSvc.appendMessage({ conversationKey: 'private:99001', speakerId: '99001', speakerName: '主人', role: 'user', text: '在吗', at: past });
+  mSvc.appendSelf({ conversationKey: 'private:99001', speakerName: 'Cetus', text: '在的', at: past + 1000 });
+  mSvc.appendMessage({ conversationKey: 'private:99001', speakerId: '99001', speakerName: '主人', role: 'user', text: '去杭州西湖出差订了亚朵酒店', at: past + 2000 });
+  mSvc.appendMessage({ conversationKey: 'group:555666', speakerId: '99001', speakerName: '主人', role: 'user', text: 'Rust编译器借用检查器卡住了', at: past + 5000 });
+  mSvc.appendMessage({ conversationKey: 'group:555666', speakerId: '50002', speakerName: '群友B', role: 'user', text: '生命周期确实绕', at: past + 6000 });
+  mSvc.appendSelf({ conversationKey: 'group:555666', speakerName: 'Cetus', text: '把报错发我看看', at: past + 7000 });
+  await mSvc.runMaintenance({ now: Date.now() });
+
+  const listed = mSvc.listTopics({ ownerId: '99001', days: 7 });
+  assert.ok(listed.some((t) => t.title.includes('杭州')), 'autoTitle 应跳过「在吗」优先选实义首句');
+
+  assert.ok(tokenizeSearchQuery('亚朵酒店?').includes('亚朵酒店'));
+  const hitMulti = mSvc.search({ ownerId: '99001', q: '杭州 酒店', scope: 'owner', limit: 5 });
+  assert.ok(hitMulti.topics.some((t) => String(t.body).includes('亚朵酒店')), '多词空格搜索应命中杭州亚朵酒店');
+  const hitPunct = mSvc.search({ ownerId: '99001', q: '亚朵酒店?', scope: 'owner', limit: 5 });
+  assert.ok(hitPunct.topics.some((t) => String(t.body).includes('亚朵酒店')), '带问号检索不应因 FTS 语法报错失败');
+  const hitCross = mSvc.search({ ownerId: '99001', q: 'Rust编译器', scope: 'owner', limit: 5 });
+  assert.ok(hitCross.topics.some((t) => String(t.body).includes('借用检查器')), 'owner 视角应跨会话检索多人参与群话题');
+
+  // 4) syncFriendFacts 过滤虚拟设备与自身账号
+  const syncRes = syncFriendFacts({
+    people: [
+      { uin: '2700560000', remark: 'Cetus', nickname: 'Cetus' },
+      { uin: '10000001', remark: '我的手机', nickname: '我的手机' },
+      { uin: '10000002', remark: '我的Pad', nickname: '我的Pad' },
+      { uin: '10000003', remark: '阿明', nickname: 'Ming' },
+    ],
+    selfId: '2700560000',
+    db: mSvc.db(),
+  });
+  assert.equal(syncRes.written, 1, '虚拟设备与自身 UIN 应被过滤');
+  assert.equal(syncRes.skipped, 3);
+  mSvc.close();
+
+  // 5) 尾读 + 轮转 JSONL、水桶 KV-Cache 稳定折叠、静态 ETag 304 + gzip 验证
+  const logFile = path.join(memTmp, 'rot.jsonl');
+  for (let i = 0; i < 40; i += 1) {
+    appendRotatedJsonl(logFile, JSON.stringify({ idx: i, pad: 'x'.repeat(80) }), { maxBytes: 1500, keep: 2, checkEvery: 1 });
+  }
+  assert.ok(fs.existsSync(logFile.replace(/\.jsonl$/, '.1.jsonl')), '超限应触发 JSONL 自动轮转');
+  const tail = readTailJsonl(logFile, 5);
+  assert.ok(tail.length >= 1 && tail[0].idx === 39, '尾部分块倒读应返回最新记录');
+
+  const baseHist = [];
+  for (let i = 0; i < 6; i += 1) {
+    baseHist.push({ role: 'user', content: `u${i}` });
+    baseHist.push({ role: 'assistant', content: null, tool_calls: [{ id: `id${i}`, type: 'function', function: { name: 'web', arguments: '{}' } }] });
+    baseHist.push({ role: 'tool', tool_call_id: `id${i}`, content: 'Z'.repeat(500) });
+  }
+  const b5 = prepareHistoryForModel(baseHist.slice(0, 15), { keepRecentToolTurns: 2, collapseThreshold: 400, bucketSize: 3 });
+  const b6 = prepareHistoryForModel(baseHist, { keepRecentToolTurns: 2, collapseThreshold: 400, bucketSize: 3 });
+  assert.equal(b5[2].content, b6[2].content, 'bucketSize=3 下相邻轮次历史工具结果折叠前缀应保持稳定');
+
+  const rStatic = await fetch(`${srv.url}/login.css`, { headers: { 'accept-encoding': 'gzip' } });
+  assert.equal(rStatic.status, 200);
+  const etag = rStatic.headers.get('etag');
+  assert.ok(etag, '静态资源应返回 ETag');
+  const r304 = await fetch(`${srv.url}/login.css`, { headers: { 'if-none-match': etag } });
+  assert.equal(r304.status, 304, '带匹配 ETag 应返回 304 Not Modified');
+});
+
 
 await srv.close();
 mockLlmServer.close();

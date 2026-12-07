@@ -16,25 +16,41 @@ export const DEFAULT_PERSONA_CARD = `# DeepSeek娘
 - QQ 场景不要用 Markdown 排版符号（**、#、代码块）。
 `;
 
+const personaCache = new Map();
+
+function readOptCached(file) {
+  if (!file || !fs.existsSync(file)) return '';
+  try {
+    const mtimeMs = fs.statSync(file).mtimeMs;
+    const hit = personaCache.get(file);
+    if (hit && hit.mtimeMs === mtimeMs) return hit.text;
+    const text = fs.readFileSync(file, 'utf8');
+    personaCache.set(file, { mtimeMs, text });
+    return text;
+  } catch {
+    return '';
+  }
+}
+
 export function ensurePersonaCard(paths, characterId = 'deepseek') {
   const cp = characterPaths(paths, characterId);
   fs.mkdirSync(cp.dir, { recursive: true });
   if (!fs.existsSync(cp.personaFile)) {
     atomicWriteText(cp.personaFile, DEFAULT_PERSONA_CARD);
+    personaCache.delete(cp.personaFile);
   }
-  return fs.readFileSync(cp.personaFile, 'utf8');
+  return readOptCached(cp.personaFile);
 }
 
 export function readPersonaCard(paths, characterId = 'deepseek') {
   const cp = characterPaths(paths, characterId);
   const core = ensurePersonaCard(paths, characterId);
-  const readOpt = (file) => (fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '');
   return {
     characterId: cp.id,
     file: cp.personaFile,
     core,
-    tone: readOpt(cp.toneFile),
-    daily: readOpt(cp.dailyFile),
+    tone: readOptCached(cp.toneFile),
+    daily: readOptCached(cp.dailyFile),
     name: personaNameFromCard(core, cp.id),
   };
 }
@@ -46,6 +62,7 @@ export function savePersonaCard(paths, characterId, content) {
     return { ok: false, message: '角色卡正文不能为空' };
   }
   atomicWriteText(cp.personaFile, normalized, { backupsDir: paths.editBackupsDir });
+  personaCache.delete(cp.personaFile);
   return { ok: true, file: cp.personaFile, chars: normalized.length };
 }
 

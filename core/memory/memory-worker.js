@@ -50,11 +50,19 @@ function ymd(at) {
   return d.getFullYear() + '-' + m + '-' + day;
 }
 
-/** 机械标题：首条用户消息的前 24 字；没有用户消息用首条 self。 */
+const PURE_GREETING_RE = /^(?:在吗|在不在|你好|哈喽|嗨|早|早安|晚安|忙完啦|周末忙完啦|刚忙完|嗯+|哈哈+|嘿嘿+|好的|哦+|啊+)[？?！!。.~～\s]*$/;
+
+/** 机械标题：优先挑段内第一句非寒暄、信息密度较高的用户消息（24 字内）。 */
 function autoTitle(rows) {
-  const pick = rows.find((r) => r.role === 'user' && String(r.text || '').trim()) || rows.find((r) => String(r.text || '').trim());
-  const text = String(pick?.text || '').replace(/\s+/g, ' ').trim();
-  return text ? text.slice(0, 24) : '（未命名话题）';
+  const userTexts = rows
+    .filter((r) => r.role === 'user')
+    .map((r) => String(r.text || '').replace(/\s+/g, ' ').trim())
+    .filter(Boolean);
+  const informative = userTexts.find((t) => t.length >= 8 && !PURE_GREETING_RE.test(t));
+  const pick = informative
+    || (userTexts.length ? userTexts.slice().sort((a, b) => b.length - a.length)[0] : '')
+    || String((rows.find((r) => String(r.text || '').trim()) || {}).text || '').replace(/\s+/g, ' ').trim();
+  return pick ? pick.slice(0, 24) : '（未命名话题）';
 }
 
 /** 机械摘要：用户那边前两段拼起来（120 字内）。P1 的复核阶段会改写成更好的。 */
@@ -124,10 +132,13 @@ export function extractFactsFromRows(rows = [], { db: conn, log } = {}) {
     out.scanned += 1;
     let list = [];
     try { list = extractFacts(text); } catch { list = []; }
+    const ck = String(row.ck || row.conversation_key || '');
+    const sid = String(row.speaker_id || '').trim();
+    const factOwnerId = (ck.startsWith('group:') && sid) ? sid : (row.oid || row.owner_id || 'unknown');
     for (const f of list) {
       try {
         const res = upsertFact({
-          ownerId: row.oid || row.owner_id || 'unknown',
+          ownerId: factOwnerId,
           kind: f.kind,
           label: f.label,
           text: f.text,
@@ -156,7 +167,7 @@ export function extractFactsFromRows(rows = [], { db: conn, log } = {}) {
 export function backfillFacts({ db: conn, limit = 5000, log } = {}) {
   const db = conn || openDb();
   const rows = db.prepare(
-    "SELECT id, conversation_key AS ck, owner_id AS oid, role, text, at, day_key FROM cache_msg "
+    "SELECT id, conversation_key AS ck, owner_id AS oid, speaker_id, role, text, at, day_key FROM cache_msg "
     + "WHERE role = 'user' ORDER BY at DESC LIMIT ?",
   ).all(Number(limit) || 5000);
   const res = extractFactsFromRows(rows, { db, log });
@@ -781,7 +792,24 @@ export async function runDream(opts = {}) {
     try {
       const note = String((item && item.note) || '').slice(0, 120);
       if (status === 'promoted') {
-        db.prepare("UPDATE fragment SET status = 'promoted', routed_to = ?, promoted_at = ?, resolved_at = ? WHERE id = ?").run(note, now, now, id);
+        db.prepare("UPDATE fragment SET status = 'promoted', tier = 'important', routed_to = ?, promoted_at = ?, resolved_at = ? WHERE id = ?").run(note, now, now, id);
+        const fragRow = db.prepare('SELECT owner_id, text, at, day_key FROM fragment WHERE id = ?').get(id);
+        if (fragRow && fragRow.text) {
+          const mLabel = /^fact\s*[:：]\s*([^\s；;，,]+)/i.exec(note);
+          const label = (mLabel ? mLabel[1] : '记忆整理').slice(0, 24);
+          upsertFact({
+            ownerId: String(fragRow.owner_id || 'unknown'),
+            kind: 'note',
+            label,
+            text: String(fragRow.text).slice(0, 120),
+            privacy: 'private',
+            weight: 3,
+            source: 'dream',
+            at: Number(fragRow.at) || now,
+            dayKey: fragRow.day_key || undefined,
+            db,
+          });
+        }
       } else {
         db.prepare('UPDATE fragment SET status = ?, routed_to = ?, resolved_at = ? WHERE id = ?').run(status, note, now, id);
       }

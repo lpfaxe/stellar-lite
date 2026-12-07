@@ -56,6 +56,7 @@ import {
   setSceneForgetLevel,
   sceneStats,
   syncFriendFacts,
+  tokenizeSearchQuery,
   jobState,
 } from './memory-db.js';
 import { extractFacts, looksFactful } from './memory-facts.js';
@@ -156,12 +157,17 @@ export class MemoryService {
       const res = append({ ...entry, db: this.dbFile });
       const text = String(entry.text || '');
       if (entry.role === 'user' && looksFactful(text)) {
-        const oid = entry.ownerId || ownerIdForKey(entry.conversationKey || '');
-        if (oid) {
+        const convKey = String(entry.conversationKey || '');
+        const speakerId = String(entry.speakerId || '').trim();
+        // 群聊里事实归属到具体发言人 speakerId，不再挂到 group:<群号> 上导致互相覆盖或泄漏
+        const factOwnerId = (convKey.startsWith('group:') && speakerId)
+          ? speakerId
+          : (entry.ownerId || ownerIdForKey(convKey));
+        if (factOwnerId) {
           for (const f of extractFacts(text)) {
             try {
               upsertFact({
-                ownerId: oid,
+                ownerId: factOwnerId,
                 kind: f.kind,
                 label: f.label,
                 text: f.text,
@@ -272,28 +278,16 @@ export class MemoryService {
         }
       }
 
-      if (qText && /记得|上次|以前|之前|还记不记得|昨天|前几天|提过/.test(qText)) {
-        const cleaned = qText
-          .replace(/你还记不记得|还记不记得|记不记得|你还记得|记得|上次|以前|之前|昨天|前几天|提过|请问|帮我|查一下|看看/g, ' ')
-          .replace(/[？?！!，,。.\s]+/g, ' ')
-          .trim();
-        const tokens = cleaned
-          .split(/\s+|和|跟|与|以及|的|了|吗|呢|啊/)
-          .map((t) => t.trim())
-          .filter((t) => t.length >= 2);
-        let topicHits = [];
-        for (const tok of tokens.slice(0, 3)) {
-          const hits = this.search({
-            ownerId: oid,
-            q: tok.slice(0, 16),
-            scope: audience === 'owner' ? 'owner' : 'current',
-            limit: 3,
-          });
-          if (Array.isArray(hits?.topics) && hits.topics.length) {
-            topicHits = hits.topics;
-            break;
-          }
-        }
+      const recallTokens = qText.length >= 4 ? tokenizeSearchQuery(qText) : [];
+      if (recallTokens.length >= 1) {
+        const hits = this.search({
+          ownerId: oid,
+          q: qText,
+          scope: audience === 'owner' ? 'owner' : 'current',
+          ownerQQ: String(this.cfg?.ownerQQ || ''),
+          limit: 2,
+        });
+        const topicHits = Array.isArray(hits?.topics) ? hits.topics.filter((h) => h.ref_type === 'topic' || h.ref_type === 'page') : [];
         if (topicHits.length) {
           pushPart('相关记忆索引（用 memory(action="read_topic") 查详情）：' + topicHits.map((h) => `${h.ref_type || 'topic'}:${h.ref_id || h.id}`).join('、'));
         }
@@ -308,6 +302,7 @@ export class MemoryService {
         titles: 6,
         maxChars: remain,
         regionNames: true,
+        compactHint: true,
         ownerQQ: String(this.cfg.ownerQQ || ''),
         selfId: String(selfId || ''),
       }));
@@ -320,9 +315,10 @@ export class MemoryService {
     }
   }
 
-  search({ ownerId = '', q = '', scope = 'current', about = '', limit = 6 } = {}) {
+  search({ ownerId = '', q = '', scope = 'current', about = '', ownerQQ = '', limit = 6 } = {}) {
     const conn = this.db();
-    const textHits = searchMemoryDb({ q, ownerId, scope, about, limit, db: conn }) || [];
+    const effectiveOwnerQQ = String(ownerQQ || this.cfg?.ownerQQ || '');
+    const textHits = searchMemoryDb({ q, ownerId, scope, about, ownerQQ: effectiveOwnerQQ, limit, db: conn }) || [];
     const factHits = searchFacts({ q, ownerId, scope, limit, db: conn }) || [];
     return {
       topics: textHits,
@@ -578,7 +574,7 @@ export class MemoryService {
         remark: String(c?.remark || c?.name || '').trim(),
         nickname: String(c?.nickname || '').trim(),
       }));
-      return syncFriendFacts({ people, db: this.db() });
+      return syncFriendFacts({ people, selfId: String(this.cfg?.snowluma?.targetUin || ''), db: this.db() });
     } catch {
       return { ok: false, written: 0, skipped: 0, failed: 0 };
     }

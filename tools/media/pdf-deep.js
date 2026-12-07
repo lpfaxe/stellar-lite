@@ -1,10 +1,30 @@
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { atomicWriteJson } from '../../core/config.js';
 import { loadPdfJs } from './doc-extract.js';
+
+const execFileAsync = promisify(execFile);
+const cmdProbeCache = new Map();
+let activePdfSubprocs = 0;
+const pdfSubprocWaiters = [];
+
+async function withPdfSubprocLimit(fn, limit = 2) {
+  while (activePdfSubprocs >= limit) {
+    await new Promise((resolve) => pdfSubprocWaiters.push(resolve));
+  }
+  activePdfSubprocs += 1;
+  try {
+    return await fn();
+  } finally {
+    activePdfSubprocs -= 1;
+    const next = pdfSubprocWaiters.shift();
+    if (next) next();
+  }
+}
 
 const DEFAULT_OCR_URL = 'https://api.deepseek.com/v1/tools/ocr';
 const MAX_OCR_BYTES = 100 * 1024 * 1024;
@@ -189,34 +209,40 @@ export async function ocrWithDeepSeek(filePath, { paths = null, cfg = {}, fetche
   return { ok: true, cached: false, ...payload };
 }
 
-function cmdExists(cmd) {
+async function cmdExists(cmd) {
+  if (cmdProbeCache.has(cmd)) return cmdProbeCache.get(cmd);
   const finder = process.platform === 'win32' ? 'where' : 'which';
+  let found = false;
   try {
-    return Boolean(execFileSync(finder, [cmd], { encoding: 'utf8', timeout: 2000, stdio: ['ignore', 'pipe', 'ignore'] }).trim());
+    const { stdout } = await execFileAsync(finder, [cmd], { encoding: 'utf8', timeout: 2000 });
+    found = Boolean(String(stdout || '').trim());
   } catch {
-    return false;
+    found = false;
   }
+  cmdProbeCache.set(cmd, found);
+  return found;
 }
 
-function tryLocalTesseractPages(filePath, pageNums = []) {
-  if (!pageNums.length || !cmdExists('pdftoppm') || !cmdExists('tesseract')) return null;
+async function tryLocalTesseractPages(filePath, pageNums = []) {
+  if (!pageNums.length || !(await cmdExists('pdftoppm')) || !(await cmdExists('tesseract'))) return null;
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sl-tess-'));
   const byPage = new Map();
   try {
     for (const p of pageNums.slice(0, 15)) {
       const prefix = path.join(tmpDir, `p_${p}`);
-      execFileSync('pdftoppm', ['-png', '-singlefile', '-r', '150', '-f', String(p), '-l', String(p), filePath, prefix], {
+      await withPdfSubprocLimit(() => execFileAsync('pdftoppm', ['-png', '-singlefile', '-r', '150', '-f', String(p), '-l', String(p), filePath, prefix], {
         timeout: 20_000,
-        stdio: 'ignore',
-      });
+      }));
       const pngPath = `${prefix}.png`;
       if (!fs.existsSync(pngPath)) continue;
       let txt = '';
       try {
-        txt = execFileSync('tesseract', [pngPath, 'stdout', '-l', 'chi_sim+eng'], { encoding: 'utf8', timeout: 25_000 });
+        const res = await withPdfSubprocLimit(() => execFileAsync('tesseract', [pngPath, 'stdout', '-l', 'chi_sim+eng'], { encoding: 'utf8', timeout: 25_000 }));
+        txt = res.stdout || '';
       } catch {
         try {
-          txt = execFileSync('tesseract', [pngPath, 'stdout', '-l', 'eng'], { encoding: 'utf8', timeout: 25_000 });
+          const res = await withPdfSubprocLimit(() => execFileAsync('tesseract', [pngPath, 'stdout', '-l', 'eng'], { encoding: 'utf8', timeout: 25_000 }));
+          txt = res.stdout || '';
         } catch {}
       }
       byPage.set(p, { page: p, text: tidyPdfText(txt), blocks: [], provider: 'tesseract' });
@@ -428,7 +454,7 @@ export async function pdfReadDeep(filePath, {
     const ocrCfg = resolveOcrConfig(cfg);
     const mode = ['local', 'deepseek', 'auto'].includes(String(ocr || '').toLowerCase()) ? String(ocr).toLowerCase() : ocrCfg.provider;
     if (mode === 'local' || mode === 'auto') {
-      const localRes = tryLocalTesseractPages(abs, needOcrPages);
+      const localRes = await tryLocalTesseractPages(abs, needOcrPages);
       if (localRes) {
         ocrMap = localRes;
         ocrProvider = 'tesseract';
@@ -554,7 +580,7 @@ export async function pdfExtractFigure(filePath, {
     };
   }
 
-  if (!cmdExists('pdftoppm')) {
+  if (!(await cmdExists('pdftoppm'))) {
     return {
       ok: false,
       code: 'pdf_render_unavailable',
@@ -567,10 +593,9 @@ export async function pdfExtractFigure(filePath, {
   const outDir = path.join(paths.mediaDir, 'pdf-figures');
   fs.mkdirSync(outDir, { recursive: true });
   const prefix = path.join(outDir, `fig-${Date.now().toString(36)}-p${targetPage}`);
-  execFileSync('pdftoppm', ['-png', '-singlefile', '-r', '150', '-f', String(targetPage), '-l', String(targetPage), abs, prefix], {
+  await withPdfSubprocLimit(() => execFileAsync('pdftoppm', ['-png', '-singlefile', '-r', '150', '-f', String(targetPage), '-l', String(targetPage), abs, prefix], {
     timeout: 25_000,
-    stdio: 'ignore',
-  });
+  }));
   const outPng = `${prefix}.png`;
   if (!fs.existsSync(outPng)) {
     return { ok: false, code: 'pdf_render_failed', page: targetPage, error: 'pdftoppm 未生成 PNG 文件' };

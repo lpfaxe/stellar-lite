@@ -35,11 +35,23 @@ export function validateSafetyBoundary(markdownText) {
   return { ok: blockers.length === 0, blockers };
 }
 
+const safetyCache = new Map();
+
 export function ensureSafetyBoundary(paths) {
   if (!fs.existsSync(paths.safetyFile)) {
     atomicWriteText(paths.safetyFile, DEFAULT_SAFETY_BOUNDARY);
+    safetyCache.delete(paths.safetyFile);
   }
-  return fs.readFileSync(paths.safetyFile, 'utf8');
+  try {
+    const mtimeMs = fs.statSync(paths.safetyFile).mtimeMs;
+    const hit = safetyCache.get(paths.safetyFile);
+    if (hit && hit.mtimeMs === mtimeMs) return hit.text;
+    const text = fs.readFileSync(paths.safetyFile, 'utf8');
+    safetyCache.set(paths.safetyFile, { mtimeMs, text });
+    return text;
+  } catch {
+    return fs.readFileSync(paths.safetyFile, 'utf8');
+  }
 }
 
 export function readSafetyBoundary(paths) {
@@ -53,5 +65,6 @@ export function saveSafetyBoundary(paths, content) {
     return { ok: false, blockers: check.blockers };
   }
   atomicWriteText(paths.safetyFile, text, { backupsDir: paths.editBackupsDir });
+  safetyCache.delete(paths.safetyFile);
   return { ok: true, content: text };
 }

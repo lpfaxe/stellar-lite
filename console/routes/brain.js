@@ -191,10 +191,23 @@ export async function handleBrainRoutes({ req, res, url, app, auth }) {
     const body = await readJsonBody(req);
     const message = String(body.message || '').trim();
     if (!message) return sendJson(res, 400, { ok: false, message: '消息不能为空' });
+    const cfg = getConfig();
     const sessionKey = String(body.sessionKey || 'console:chat');
+    const convKey = sessionKey === 'owner:private' && cfg.ownerQQ
+      ? `private:${cfg.ownerQQ}`
+      : '';
+    if (convKey && app.memoryService) {
+      app.memoryService.appendMessage({
+        conversationKey: convKey,
+        speakerId: String(cfg.ownerQQ),
+        speakerName: cfg.ownerName || '主人',
+        role: 'user',
+        text: message,
+      });
+    }
     const result = await agentLoop.run({
       sessionKey,
-      conversationKey: sessionKey === 'owner:private' && getConfig().ownerQQ ? `private:${getConfig().ownerQQ}` : '',
+      conversationKey: convKey,
       category: 'other',
       audience: 'owner',
       isOwner: true,
@@ -203,6 +216,13 @@ export async function handleBrainRoutes({ req, res, url, app, auth }) {
       eventSummary: message,
       queryText: message,
     });
+    if (convKey && app.memoryService && result?.ok && result?.replyText) {
+      app.memoryService.appendSelf({
+        conversationKey: convKey,
+        speakerName: cfg.selfName || 'Cetus',
+        text: result.replyText,
+      });
+    }
     return sendJson(res, result.ok ? 200 : 400, result);
   }
 

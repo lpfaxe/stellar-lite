@@ -8,23 +8,20 @@ function safeFileKey(sessionKey) {
 
 /**
  * 折叠距离现在超过 keepRecentToolTurns 轮的较长工具结果，保留磁盘原件、大幅降低后续重放 Token。
+ * 当 bucketSize > 1 时按水桶批处理边界折叠（多轮内保持历史前缀字节恒定，最大化 KV-Cache 命中）。
  */
-export function prepareHistoryForModel(messages = [], { keepRecentToolTurns = 2, collapseThreshold = 400 } = {}) {
+export function prepareHistoryForModel(messages = [], { keepRecentToolTurns = 2, collapseThreshold = 400, bucketSize = 1 } = {}) {
   const list = Array.isArray(messages) ? messages : [];
   if (!list.length) return [];
 
-  // 从后往前数 user 轮次，定位保留完整工具输出的分界点
-  let userTurnsSeen = 0;
-  let recentCutoffIdx = 0;
-  for (let i = list.length - 1; i >= 0; i -= 1) {
-    if (list[i]?.role === 'user') {
-      userTurnsSeen += 1;
-      if (userTurnsSeen >= keepRecentToolTurns) {
-        recentCutoffIdx = i;
-        break;
-      }
-    }
+  const userIndices = [];
+  for (let i = 0; i < list.length; i += 1) {
+    if (list[i]?.role === 'user') userIndices.push(i);
   }
+  const bSize = Math.max(1, Number(bucketSize) || 1);
+  const eligibleUsers = Math.max(0, userIndices.length - keepRecentToolTurns);
+  const foldUsersCount = bSize > 1 ? Math.floor(eligibleUsers / bSize) * bSize : eligibleUsers;
+  const recentCutoffIdx = foldUsersCount > 0 ? userIndices[foldUsersCount] : 0;
 
   // 建立 tool_call_id -> toolName 映射
   const idToTool = new Map();
