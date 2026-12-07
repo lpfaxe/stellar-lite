@@ -337,6 +337,7 @@ export function createStellarLiteApp({ dataDir = '' } = {}) {
       qqWs.stop();
       scheduler.stop();
       townBridge.stop().catch(() => {});
+      try { socialStore.flush(); } catch {}
       memoryService.close();
     },
   };

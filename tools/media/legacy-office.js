@@ -1,7 +1,27 @@
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
+const cmdProbeCache = new Map();
+let activeSubprocs = 0;
+const subprocWaiters = [];
+
+async function withSubprocLimit(fn, limit = 2) {
+  while (activeSubprocs >= limit) {
+    await new Promise((resolve) => subprocWaiters.push(resolve));
+  }
+  activeSubprocs += 1;
+  try {
+    return await fn();
+  } finally {
+    activeSubprocs -= 1;
+    const next = subprocWaiters.shift();
+    if (next) next();
+  }
+}
 
 const OLE2_MAGIC = Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]);
 const FREESECT = 0xffffffff;
@@ -14,14 +34,18 @@ export function isOle2Buffer(buf) {
   return Buffer.isBuffer(buf) && buf.length >= 512 && buf.subarray(0, 8).equals(OLE2_MAGIC);
 }
 
-function commandExists(cmd) {
+async function commandExists(cmd) {
+  if (cmdProbeCache.has(cmd)) return cmdProbeCache.get(cmd);
   const finder = process.platform === 'win32' ? 'where' : 'which';
+  let found = false;
   try {
-    const out = execFileSync(finder, [cmd], { encoding: 'utf8', timeout: 2500, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
-    return Boolean(out.split(/\r?\n/)[0]);
+    const { stdout } = await execFileAsync(finder, [cmd], { encoding: 'utf8', timeout: 2500 });
+    found = Boolean(String(stdout || '').trim().split(/\r?\n/)[0]);
   } catch {
-    return false;
+    found = false;
   }
+  cmdProbeCache.set(cmd, found);
+  return found;
 }
 
 function targetConvertExt(kind) {
@@ -30,8 +54,8 @@ function targetConvertExt(kind) {
   return { fmt: 'docx', kind: 'docx' };
 }
 
-function tryHostConverter({ buffer, filePath, fileName, kind }) {
-  const sofficeCmd = commandExists('soffice') ? 'soffice' : (commandExists('libreoffice') ? 'libreoffice' : '');
+async function tryHostConverter({ buffer, filePath, fileName, kind }) {
+  const sofficeCmd = (await commandExists('soffice')) ? 'soffice' : ((await commandExists('libreoffice')) ? 'libreoffice' : '');
   if (sofficeCmd) {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sl-ole-'));
     try {
@@ -40,10 +64,9 @@ function tryHostConverter({ buffer, filePath, fileName, kind }) {
       if (buffer) fs.writeFileSync(srcPath, buffer);
       else fs.copyFileSync(filePath, srcPath);
       const target = targetConvertExt(kind);
-      execFileSync(sofficeCmd, ['--headless', '--norestore', '--convert-to', target.fmt, '--outdir', tmpDir, srcPath], {
+      await withSubprocLimit(() => execFileAsync(sofficeCmd, ['--headless', '--norestore', '--convert-to', target.fmt, '--outdir', tmpDir, srcPath], {
         timeout: 30_000,
-        stdio: 'ignore',
-      });
+      }));
       const outName = base.replace(/\.[^.]+$/, '') + `.${target.fmt}`;
       const outPath = path.join(tmpDir, outName);
       if (fs.existsSync(outPath)) {
@@ -60,15 +83,15 @@ function tryHostConverter({ buffer, filePath, fileName, kind }) {
     }
   }
 
-  if (kind === 'doc' && commandExists('antiword')) {
+  if (kind === 'doc' && await commandExists('antiword')) {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sl-aw-'));
     try {
       const srcPath = path.join(tmpDir, 'input.doc');
       if (buffer) fs.writeFileSync(srcPath, buffer);
       else fs.copyFileSync(filePath, srcPath);
-      const out = execFileSync('antiword', [srcPath], { encoding: 'utf8', timeout: 20_000, maxBuffer: 8 * 1024 * 1024 });
-      if (out && out.trim()) {
-        return { ok: true, text: out.trim(), meta: { parser: 'antiword' } };
+      const { stdout } = await withSubprocLimit(() => execFileAsync('antiword', [srcPath], { encoding: 'utf8', timeout: 20_000, maxBuffer: 8 * 1024 * 1024 }));
+      if (stdout && stdout.trim()) {
+        return { ok: true, text: stdout.trim(), meta: { parser: 'antiword' } };
       }
     } catch {
       // 回退纯 Node 解析
@@ -336,7 +359,7 @@ function extractReadableRunsFromWord(wordBuf) {
 }
 
 export async function extractLegacyOffice({ buffer, filePath = '', fileName = '', kind = 'doc', maxRows = 250 } = {}) {
-  const hostRes = tryHostConverter({ buffer, filePath, fileName, kind });
+  const hostRes = await tryHostConverter({ buffer, filePath, fileName, kind });
   if (hostRes) return hostRes;
 
   const buf = buffer || (filePath ? fs.readFileSync(filePath) : null);

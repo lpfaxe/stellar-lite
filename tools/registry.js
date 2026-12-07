@@ -230,7 +230,7 @@ const BUILTIN_TOOL_SPECS = [
     description: '记忆库与当日收件箱网关。action: regions, catalog, search, read_topic, promote_topic, pages, read_page, save_page, scenes, read_scene, save_scene, facts_list, fact_save, fact_delete, profiles, profile_save, zone_notes, inbox, inbox_ack, inbox_stats。',
     actions: ['regions', 'catalog', 'search', 'read_topic', 'promote_topic', 'pages', 'read_page', 'save_page', 'scenes', 'read_scene', 'save_scene', 'facts_list', 'fact_save', 'fact_delete', 'profiles', 'profile_save', 'zone_notes', 'inbox', 'inbox_ack', 'inbox_stats'],
     example: '{"action":"search","query":"杭州"}',
-    firstUseNotice: '【记忆首用提醒】群聊严禁泄漏 private/secret 事实、页与情景；只在自然相关或确实需要核对时查历史。',
+    firstUseNotice: '【记忆首用提醒】群聊严禁泄漏 private/secret 事实、页与情景；先认人查本人/按对象查，读到别人的事只给结论不转述细节，没查到就直说不记得，不要编造。',
     parameters: {
       type: 'object',
       properties: {
@@ -448,6 +448,9 @@ export class ToolRegistry {
     this.handlers = { ...handlers };
     this._categories = TOOL_CATEGORIES.map((c) => ({ ...c }));
     this._specs = BUILTIN_TOOL_SPECS.map(cloneSpec);
+    this._dynamicVersion = 0;
+    this._openAiCache = new Map();
+    this._overviewCache = new Map();
   }
 
   /**
@@ -489,6 +492,9 @@ export class ToolRegistry {
     if (idx >= 0) this._specs[idx] = normalized;
     else this._specs.push(normalized);
     this.handlers[name] = handler;
+    this._dynamicVersion += 1;
+    this._openAiCache.clear();
+    this._overviewCache.clear();
     return normalized;
   }
 
@@ -532,8 +538,12 @@ export class ToolRegistry {
    * 未放入常用列的工具仍全部存在于分级目录中，可通过 tool_use(tool, action, params) 或大类转调按需调用，总数不设上限。
    */
   openAiTools() {
+    const names = this.frequentToolNames();
+    const cacheKey = `${this._dynamicVersion}|${names.join(',')}`;
+    const hit = this._openAiCache.get(cacheKey);
+    if (hit) return hit;
     const specMap = new Map(this._specs.map((s) => [s.name, s]));
-    return this.frequentToolNames()
+    const built = names
       .map((name) => specMap.get(name))
       .filter(Boolean)
       .map((s) => ({
@@ -544,6 +554,9 @@ export class ToolRegistry {
           parameters: s.parameters,
         },
       }));
+    if (this._openAiCache.size > 16) this._openAiCache.clear();
+    this._openAiCache.set(cacheKey, built);
+    return built;
   }
 
   catalog() {
@@ -579,6 +592,10 @@ export class ToolRegistry {
 
   overviewText() {
     const cat = this.catalog();
+    const disabledFlags = cat.categories.flatMap((g) => g.tools.map((t) => `${t.name}:${t.enabled ? 1 : 0}`)).join(',');
+    const cacheKey = `${this._dynamicVersion}|${cat.frequent.join(',')}|${disabledFlags}`;
+    const hit = this._overviewCache.get(cacheKey);
+    if (hit) return hit;
     const lines = [];
     lines.push('【常用工具列（可直接按工具名调用，前缀固定）】');
     for (const group of cat.categories) {
@@ -610,7 +627,10 @@ export class ToolRegistry {
         }
       }
     }
-    return lines.join('\n');
+    const text = lines.join('\n');
+    if (this._overviewCache.size > 16) this._overviewCache.clear();
+    this._overviewCache.set(cacheKey, text);
+    return text;
   }
 
   firstUseNotice(name) {

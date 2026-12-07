@@ -32,6 +32,7 @@ const PAGES = {
 const PRIMARY_MOBILE_PAGES = new Set(['overview', 'chat', 'inbox', 'memory']);
 
 let currentPage = 'overview';
+let currentCleanup = null;
 let devMode = false;
 
 try {
@@ -154,17 +155,22 @@ async function openPage(pageId) {
   document.getElementById('pageTitle').textContent = meta.title;
   document.getElementById('pageSub').textContent = meta.sub;
   const host = document.getElementById('pageHost');
+  if (typeof currentCleanup === 'function') {
+    try { currentCleanup(); } catch {}
+    currentCleanup = null;
+  }
   host.innerHTML = '<div class="card"><p class="muted">加载中…</p></div>';
   if (window.scrollY > 0) {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }
   try {
-    await meta.render(host, {
+    const maybeCleanup = await meta.render(host, {
       refreshStatusBar,
       openPage,
       isDevMode: () => devMode,
       setDevMode: (v) => setDevMode(v),
     });
+    if (typeof maybeCleanup === 'function') currentCleanup = maybeCleanup;
   } catch (err) {
     host.innerHTML = `<div class="card"><h3>加载失败</h3><p class="muted">${esc(err?.message || String(err))}</p></div>`;
   }
@@ -239,4 +245,9 @@ document.querySelectorAll('.js-btn-logout').forEach((btn) => {
 
 refreshStatusBar();
 openPage(currentPage);
-setInterval(refreshStatusBar, 15000);
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') refreshStatusBar();
+});
+setInterval(() => {
+  if (document.visibilityState === 'visible') refreshStatusBar();
+}, 15000);

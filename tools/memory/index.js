@@ -1,4 +1,4 @@
-import { ownerIdForKey, formatTopicForModel } from '../../core/memory/memory-db.js';
+import { ownerIdForKey, formatTopicForModel, tokenizeSearchQuery } from '../../core/memory/memory-db.js';
 
 function isAllowedForNonOwner(item) {
   return item && String(item.privacy || 'normal') === 'normal';
@@ -46,21 +46,37 @@ export function createMemoryTool({ memoryService, getConfig, inboxStore = null }
       if (!q) throw new Error('memory search 需要 query');
       const scope = isOwnerScope ? (args.scope || 'owner') : 'current';
       const limit = Number(args.limit) || 6;
-      const base = memoryService.search({ ownerId: oid, q, scope, limit });
+      const base = memoryService.search({ ownerId: oid, q, scope, ownerQQ: String(cfg.ownerQQ || ''), limit });
+      const tokens = tokenizeSearchQuery(q);
       const needle = q.toLowerCase();
-      const allPages = memoryService.listPages({ ownerId: scope === 'all' || scope === 'owner' ? '' : oid, limit: 30 });
+      const matchText = (hayRaw) => {
+        const hay = String(hayRaw || '').toLowerCase();
+        if (hay.includes(needle)) return 10;
+        if (!tokens.length) return 0;
+        let hits = 0;
+        for (const t of tokens) if (hay.includes(t)) hits += 1;
+        return hits;
+      };
+      const allPages = memoryService.listPages({ ownerId: scope === 'all' || scope === 'owner' ? '' : oid, limit: 60 });
       const pages = allPages
         .filter((p) => isOwnerScope || isAllowedForNonOwner(p))
-        .filter((p) => `${p.title || ''} ${p.body || ''}`.toLowerCase().includes(needle))
+        .map((p) => ({ p, score: matchText(`${p.title || ''} ${p.body || ''}`) }))
+        .filter((x) => x.score > 0)
+        .sort((a, b) => b.score - a.score)
         .slice(0, limit)
-        .map((p) => ({ id: p.id, title: p.title, version: p.version, privacy: p.privacy }));
-      const scenes = memoryService.listScenes({
+        .map(({ p }) => ({ id: p.id, title: p.title, version: p.version, privacy: p.privacy }));
+      const scenesRaw = memoryService.listScenes({
         ownerId: scope === 'all' || scope === 'owner' ? '' : oid,
-        q,
-        limit,
-      })
+        q: tokens.length === 1 ? tokens[0] : '',
+        limit: 60,
+      });
+      const scenes = scenesRaw
         .filter((s) => isOwnerScope || isAllowedForNonOwner(s))
-        .map((s) => ({ id: s.id, title: s.title, kind: s.kind, cues: s.cues, summary: s.summary }));
+        .map((s) => ({ s, score: matchText(`${s.title || ''} ${(s.cues || []).join(' ')} ${s.summary || ''} ${s.pattern || ''}`) }))
+        .filter((x) => x.score > 0)
+        .sort((a, b) => b.score - a.score)
+        .slice(0, limit)
+        .map(({ s }) => ({ id: s.id, title: s.title, kind: s.kind, cues: s.cues, summary: s.summary }));
       return { ...base, pages, scenes };
     }
 

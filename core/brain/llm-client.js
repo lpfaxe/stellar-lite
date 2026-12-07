@@ -21,6 +21,12 @@ function isRetryableStatus(status) {
   return status === 429 || (status >= 500 && status <= 599);
 }
 
+function isTimeoutError(err) {
+  const code = String(err?.code || '');
+  const msg = String(err?.message || '');
+  return err?.isTimeout === true || err?.name === 'AbortError' || /超时/.test(msg) || code === 'ETIMEDOUT';
+}
+
 function isRetryableError(err) {
   if (!err) return false;
   if (err.retryable === false) return false;
@@ -87,7 +93,7 @@ export class LlmClient {
         throw Object.assign(new Error('模型请求已取消'), { code: 'model.aborted', status: 0, retryAfter: 0, attempts: attempt - 1, retryable: false });
       }
       const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(new Error(`模型请求超时(${mc.timeoutMs}ms)`)), mc.timeoutMs);
+      const timer = setTimeout(() => ctrl.abort(Object.assign(new Error(`模型请求超时(${mc.timeoutMs}ms)`), { isTimeout: true })), mc.timeoutMs);
       let onAbort = null;
       if (signal) {
         onAbort = () => ctrl.abort(signal.reason);
@@ -155,11 +161,14 @@ export class LlmClient {
         wrapped.attempts = attempt;
         lastErr = wrapped;
 
-        if (attempt < maxAttempts && !signal?.aborted && isRetryableError(wrapped)) {
-          const waitMs = Math.min(5000, Math.max(0, wrapped.retryAfter || backoffSchedule[attempt - 1] || 500));
+        // 整包超时最多重试 1 次（避免 90s×3 阻塞会话 4.5 分钟），其余可重试错误正常退避带抖动
+        const effectiveMax = isTimeoutError(wrapped) ? Math.min(maxAttempts, 2) : maxAttempts;
+        if (attempt < effectiveMax && !signal?.aborted && isRetryableError(wrapped)) {
+          const jitter = Math.floor(Math.random() * 200);
+          const waitMs = Math.min(5000, Math.max(0, (wrapped.retryAfter || backoffSchedule[attempt - 1] || 500) + jitter));
           this.logger?.warn('brain', 'llm.retry', {
             attempt,
-            maxAttempts,
+            maxAttempts: effectiveMax,
             status: wrapped.status || 0,
             waitMs,
             error: wrapped.message,

@@ -4,6 +4,27 @@ import { atomicWriteJson } from '../config.js';
 import { buildStaticSystemPrompt, buildEventUserTurn } from './context-assembler.js';
 import { prepareHistoryForModel } from './session-store.js';
 
+const READONLY_ACTIONS_BY_TOOL = {
+  memory: new Set(['regions', 'catalog', 'search', 'read_topic', 'pages', 'read_page', 'scenes', 'read_scene', 'facts_list', 'profiles', 'zone_notes', 'inbox', 'inbox_stats']),
+  web: new Set(['search', 'fetch', 'status']),
+  notepad: new Set(['list', 'read']),
+  rss: new Set(['list', 'check']),
+  media: new Set(['list', 'doc_read', 'pdf_check', 'pdf_outline', 'pdf_read', 'spill_read', 'audio_status']),
+};
+
+function isReadOnlyToolCall(toolName, args = {}) {
+  if (toolName === 'tool_help') return true;
+  let effectiveTool = toolName;
+  let effectiveAction = String(args?.action || '').trim().toLowerCase();
+  if (toolName === 'tool_use') {
+    effectiveTool = String(args?.tool || '').trim();
+    if (effectiveTool === 'tool_help') return true;
+    effectiveAction = String(args?.action || args?.params?.action || '').trim().toLowerCase();
+  }
+  const allowSet = READONLY_ACTIONS_BY_TOOL[effectiveTool];
+  return Boolean(allowSet && allowSet.has(effectiveAction));
+}
+
 export class AgentLoop {
   constructor({ paths, getConfig, memoryService, socialStore, inboxStore = null, spillStore = null, sessionStore, usageLedger, turnTraceStore, registry, llmClient, logger, getBiliSelf, getQqSelf, isStopped, outboxPush }) {
     this.paths = paths;
@@ -114,8 +135,8 @@ export class AgentLoop {
         ]
       : userText;
 
-    // 历史中超过 2 轮的长工具输出自动折叠，极大降低重复 Token 消耗
-    const preparedHistory = prepareHistoryForModel(sess.messages || [], { keepRecentToolTurns: 2, collapseThreshold: 400 });
+    // 历史中超过最近几轮的长工具输出按水桶批处理边界折叠（保持多轮 KV-Cache 前缀恒定），大幅降低重复 Token 消耗
+    const preparedHistory = prepareHistoryForModel(sess.messages || [], { keepRecentToolTurns: 2, collapseThreshold: 400, bucketSize: 3 });
     const messages = [
       { role: 'system', content: systemText },
       ...preparedHistory,
@@ -154,6 +175,10 @@ export class AgentLoop {
     let qqReplied = false;
 
     if (!this.seenToolDocs.has(sessionKey)) {
+      if (this.seenToolDocs.size >= 200) {
+        const oldest = this.seenToolDocs.keys().next().value;
+        if (oldest !== undefined) this.seenToolDocs.delete(oldest);
+      }
       this.seenToolDocs.set(sessionKey, new Set());
     }
     const sessionSeenTools = this.seenToolDocs.get(sessionKey);
@@ -230,7 +255,17 @@ export class AgentLoop {
 
         const pendingVisionImages = [];
 
-        for (const tc of toolCalls) {
+        const ctx = {
+          sessionKey,
+          conversationKey,
+          category,
+          audience,
+          isOwner: Boolean(isOwner),
+          trusted: Boolean(trusted),
+          inboxTriage: Boolean(inboxTriage),
+          peerId,
+        };
+        const parsedCalls = toolCalls.map((tc) => {
           const toolName = String(tc.function?.name || '');
           let args = {};
           try {
@@ -238,21 +273,15 @@ export class AgentLoop {
           } catch {
             args = { __parseError: tc.function?.arguments || '' };
           }
+          return { tc, toolName, args };
+        });
 
+        const execOne = async ({ tc, toolName, args }) => {
           const startedAt = Date.now();
           let outputText = '';
           let toolOk = true;
+          const localVision = [];
           try {
-            const ctx = {
-              sessionKey,
-              conversationKey,
-              category,
-              audience,
-              isOwner: Boolean(isOwner),
-              trusted: Boolean(trusted),
-              inboxTriage: Boolean(inboxTriage),
-              peerId,
-            };
             const rawRes = await this.registry.execute(toolName, args, ctx);
             const effectiveTool = toolName === 'tool_use' ? String(args?.tool || '').trim() : toolName;
             const effectiveAction = String(args?.action || args?.params?.action || '').toLowerCase();
@@ -262,7 +291,7 @@ export class AgentLoop {
             let res = rawRes;
             if (rawRes && typeof rawRes === 'object' && Array.isArray(rawRes.__visionImages) && rawRes.__visionImages.length) {
               for (const vi of rawRes.__visionImages.slice(0, 4)) {
-                if (vi?.base64 && vi?.mime) pendingVisionImages.push(vi);
+                if (vi?.base64 && vi?.mime) localVision.push(vi);
               }
               const { __visionImages: _stripped, ...rest } = rawRes;
               res = rest;
@@ -279,40 +308,54 @@ export class AgentLoop {
             toolOk = false;
             outputText = `工具执行失败（${toolName}）：${err?.message ?? String(err)}`;
           }
+          return { tc, toolName, args, startedAt, durationMs: Date.now() - startedAt, outputText, toolOk, localVision };
+        };
 
-          const durationMs = Date.now() - startedAt;
-          let truncatedOutput = outputText;
-          if (outputText.length > 18000 && this.spillStore) {
+        const canParallel = parsedCalls.length > 1 && parsedCalls.every((c) => isReadOnlyToolCall(c.toolName, c.args));
+        const executed = canParallel
+          ? await Promise.all(parsedCalls.map(execOne))
+          : await (async () => {
+              const arr = [];
+              for (const c of parsedCalls) arr.push(await execOne(c));
+              return arr;
+            })();
+
+        for (const item of executed) {
+          for (const vi of item.localVision) {
+            if (pendingVisionImages.length < 4) pendingVisionImages.push(vi);
+          }
+          let truncatedOutput = item.outputText;
+          if (item.outputText.length > 18000 && this.spillStore) {
             try {
-              const sp = this.spillStore.write(outputText, {
-                tool: toolName,
-                action: String(args?.action || ''),
+              const sp = this.spillStore.write(item.outputText, {
+                tool: item.toolName,
+                action: String(item.args?.action || ''),
               });
-              truncatedOutput = `${outputText.slice(0, 12000)}\n…[完整结果共 ${sp.totalChars} 字已落盘，spillId="${sp.id}"；如需查看后续内容请调用 media(action="spill_read", id="${sp.id}", offset=12000, maxChars=8000)]`;
+              truncatedOutput = `${item.outputText.slice(0, 12000)}\n…[完整结果共 ${sp.totalChars} 字已落盘，spillId="${sp.id}"；如需查看后续内容请调用 media(action="spill_read", id="${sp.id}", offset=12000, maxChars=8000)]`;
             } catch {
-              truncatedOutput = outputText.slice(0, 24000) + '\n…[truncated]';
+              truncatedOutput = item.outputText.slice(0, 24000) + '\n…[truncated]';
             }
-          } else if (outputText.length > 24000) {
-            truncatedOutput = outputText.slice(0, 24000) + '\n…[truncated]';
+          } else if (item.outputText.length > 24000) {
+            truncatedOutput = item.outputText.slice(0, 24000) + '\n…[truncated]';
           }
           if (category === 'qq' && round === roundsCap - 2 && !qqReplied) {
             truncatedOutput += '\n[系统提示：即将到达本轮步数上限，请立即基于已有信息调用 qq(action="reply_and_finish") 回复对方，不要继续调用检索工具]';
           }
           toolTrace.push({
             round: round + 1,
-            tool: toolName,
-            action: String(args?.action || ''),
-            args,
-            ok: toolOk,
-            durationMs,
+            tool: item.toolName,
+            action: String(item.args?.action || ''),
+            args: item.args,
+            ok: item.toolOk,
+            durationMs: item.durationMs,
             resultChars: truncatedOutput.length,
             preview: truncatedOutput.slice(0, 240),
           });
-          this.logger?.info('tools', 'tool.exec', { sessionKey, tool: toolName, action: args?.action || '', ok: toolOk, durationMs });
+          this.logger?.info('tools', 'tool.exec', { sessionKey, tool: item.toolName, action: item.args?.action || '', ok: item.toolOk, durationMs: item.durationMs });
 
           const toolMsg = {
             role: 'tool',
-            tool_call_id: tc.id,
+            tool_call_id: item.tc.id,
             content: truncatedOutput,
           };
           messages.push(toolMsg);

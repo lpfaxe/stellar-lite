@@ -80,7 +80,31 @@ export class UsageLedger {
       fs.mkdirSync(path.dirname(targetFile), { recursive: true });
       fs.appendFileSync(targetFile, JSON.stringify(entry) + '\n', 'utf8');
     } catch {}
-    this._summaryCache = null;
+    if (this._summaryCache && this._summaryCache.day === entry.day) {
+      const s = this._summaryCache.summary;
+      const c = Number(entry.costCny) || 0;
+      const cat = s.byCategory[entry.category] !== undefined ? entry.category : 'other';
+      s.totalCostCny = Number((s.totalCostCny + c).toFixed(4));
+      s.ratio = s.dailyLimitCny > 0 ? s.totalCostCny / s.dailyLimitCny : 0;
+      s.totalTokens += entry.tokens;
+      s.byCategory[cat] = (s.byCategory[cat] || 0) + c;
+      s.bySession[entry.sessionKey] = (s.bySession[entry.sessionKey] || 0) + c;
+      if (entry.peerId) s.byPeer[entry.peerId] = (s.byPeer[entry.peerId] || 0) + c;
+      s.buckets.cacheMiss += entry.buckets.cacheMiss;
+      s.buckets.cacheHit += entry.buckets.cacheHit;
+      s.buckets.cacheWrite += entry.buckets.cacheWrite;
+      s.buckets.output += entry.buckets.output;
+      const totIn = s.buckets.cacheHit + s.buckets.cacheMiss;
+      s.cacheHitRate = totIn > 0 ? Number((s.buckets.cacheHit / totIn).toFixed(4)) : 0;
+      if (s.hourly[entry.hour]) {
+        s.hourly[entry.hour].costCny += c;
+        s.hourly[entry.hour].tokens += entry.tokens;
+      }
+      s.turns += 1;
+      this._summaryCache.at = at;
+    } else {
+      this._summaryCache = null;
+    }
     return entry;
   }
 

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { atomicWriteJson } from '../core/config.js';
+import { appendRotatedJsonl } from '../core/tail-jsonl.js';
 
 export class EventBus {
   constructor({ stateDir, agentLoop, logger, maxPendingPerKey = 20 }) {
@@ -15,13 +16,24 @@ export class EventBus {
     this.failureCount = 0;
     this.droppedCount = 0;
     this.lastFailure = null;
+    this._stopCache = null;
+    this._draining = false;
   }
 
   getStopState() {
-    if (!fs.existsSync(this.stopFile)) return { stopped: false, reason: '', at: 0 };
     try {
+      if (!fs.existsSync(this.stopFile)) {
+        this._stopCache = { mtimeMs: -1, state: { stopped: false, reason: '', at: 0 } };
+        return this._stopCache.state;
+      }
+      const st = fs.statSync(this.stopFile);
+      if (this._stopCache && this._stopCache.mtimeMs === st.mtimeMs) {
+        return this._stopCache.state;
+      }
       const d = JSON.parse(fs.readFileSync(this.stopFile, 'utf8'));
-      return { stopped: Boolean(d?.stopped), reason: String(d?.reason || ''), at: Number(d?.at) || 0 };
+      const state = { stopped: Boolean(d?.stopped), reason: String(d?.reason || ''), at: Number(d?.at) || 0 };
+      this._stopCache = { mtimeMs: st.mtimeMs, state };
+      return state;
     } catch {
       return { stopped: false, reason: '', at: 0 };
     }
@@ -34,6 +46,7 @@ export class EventBus {
   stop(reason = '管理员手动紧急停止') {
     const next = { stopped: true, reason: String(reason), at: Date.now() };
     atomicWriteJson(this.stopFile, next);
+    this._stopCache = null;
     this.logger?.audit('emergency.stop', next);
     return next;
   }
@@ -41,16 +54,25 @@ export class EventBus {
   resume() {
     const next = { stopped: false, reason: '', at: Date.now() };
     atomicWriteJson(this.stopFile, next);
+    this._stopCache = null;
     this.logger?.audit('emergency.resume', next);
     return next;
+  }
+
+  async drain(timeoutMs = 12000) {
+    this._draining = true;
+    const deadline = Date.now() + Math.max(200, Number(timeoutMs) || 12000);
+    while (this.activeKeys.size > 0 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    return { drained: this.activeKeys.size === 0, remaining: this.activeKeys.size };
   }
 
   _recordFailure(entry) {
     this.failureCount += 1;
     this.lastFailure = entry;
     try {
-      fs.mkdirSync(path.dirname(this.failuresFile), { recursive: true });
-      fs.appendFileSync(this.failuresFile, JSON.stringify(entry) + '\n', 'utf8');
+      appendRotatedJsonl(this.failuresFile, JSON.stringify(entry), { maxBytes: 5 * 1024 * 1024 });
     } catch {}
   }
 

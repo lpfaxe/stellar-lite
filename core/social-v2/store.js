@@ -49,6 +49,8 @@ export class SocialV2Store {
   constructor(stateDir) {
     this.file = path.join(stateDir, 'social-v2.json');
     this.data = this._load();
+    this._saveTimer = null;
+    this._dirty = false;
   }
 
   _load() {
@@ -62,7 +64,35 @@ export class SocialV2Store {
   }
 
   _save() {
+    if (this._saveTimer) {
+      clearTimeout(this._saveTimer);
+      this._saveTimer = null;
+    }
+    this._dirty = false;
     atomicWriteJson(this.file, this.data);
+  }
+
+  _scheduleSave(delayMs = 80) {
+    this._dirty = true;
+    if (this._saveTimer) return;
+    this._saveTimer = setTimeout(() => {
+      this._saveTimer = null;
+      if (!this._dirty) return;
+      this._dirty = false;
+      try { atomicWriteJson(this.file, this.data); } catch {}
+    }, delayMs);
+    if (typeof this._saveTimer.unref === 'function') this._saveTimer.unref();
+  }
+
+  flush() {
+    if (this._saveTimer) {
+      clearTimeout(this._saveTimer);
+      this._saveTimer = null;
+    }
+    if (this._dirty) {
+      this._dirty = false;
+      atomicWriteJson(this.file, this.data);
+    }
   }
 
   get(key) {
@@ -133,7 +163,7 @@ export class SocialV2Store {
     } else {
       st.lastAiReplyAt = item.at;
     }
-    this._save();
+    this._scheduleSave(80);
     return { st, item };
   }
 

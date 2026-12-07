@@ -1,5 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import zlib from 'node:zlib';
+
+const COMPRESSIBLE_EXT = new Set(['.html', '.css', '.js', '.svg', '.json']);
+
+function acceptsGzip(res) {
+  const enc = String(res?.req?.headers?.['accept-encoding'] || '');
+  return /\bgzip\b/i.test(enc);
+}
 
 export function applySecurityHeaders(res) {
   res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -14,11 +22,23 @@ export function applySecurityHeaders(res) {
 export function sendJson(res, status, data) {
   if (res.headersSent) return true;
   const body = JSON.stringify(data);
+  const rawBuf = Buffer.from(body, 'utf8');
+  if (rawBuf.length >= 1024 && acceptsGzip(res)) {
+    const gz = zlib.gzipSync(rawBuf);
+    res.writeHead(status, {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+      'content-encoding': 'gzip',
+      'vary': 'Accept-Encoding',
+    });
+    res.end(gz);
+    return true;
+  }
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
     'cache-control': 'no-store',
   });
-  res.end(body);
+  res.end(rawBuf);
   return true;
 }
 
@@ -72,8 +92,9 @@ export function serveStaticFile(res, publicDir, reqPath) {
     return res.end('Forbidden');
   }
   let realTarget = resolved;
+  let st;
   try {
-    const st = fs.statSync(resolved);
+    st = fs.statSync(resolved);
     if (st.isDirectory()) {
       res.writeHead(404);
       return res.end('Not Found');
@@ -89,15 +110,35 @@ export function serveStaticFile(res, publicDir, reqPath) {
     return res.end('Not Found');
   }
   const ext = path.extname(realTarget).toLowerCase();
+  const etag = `W/"${st.size.toString(16)}-${Math.trunc(st.mtimeMs).toString(16)}"`;
+  if (res.req?.headers?.['if-none-match'] === etag) {
+    res.writeHead(304, {
+      'cache-control': 'no-cache',
+      etag,
+    });
+    return res.end();
+  }
+  const canGzip = st.size >= 1024 && COMPRESSIBLE_EXT.has(ext) && acceptsGzip(res) && res.req?.method !== 'HEAD';
   const stream = fs.createReadStream(realTarget);
   let headersWritten = false;
   stream.on('open', () => {
     headersWritten = true;
-    res.writeHead(200, {
+    const headers = {
       'content-type': MIME[ext] || 'application/octet-stream',
-      'cache-control': 'no-store',
-    });
-    stream.pipe(res);
+      'cache-control': 'no-cache',
+      etag,
+    };
+    if (canGzip) {
+      headers['content-encoding'] = 'gzip';
+      headers.vary = 'Accept-Encoding';
+      res.writeHead(200, headers);
+      const gz = zlib.createGzip();
+      gz.on('error', () => { try { res.destroy(); } catch {} });
+      stream.pipe(gz).pipe(res);
+    } else {
+      res.writeHead(200, headers);
+      stream.pipe(res);
+    }
   });
   stream.on('error', (err) => {
     if (!headersWritten && !res.headersSent) {

@@ -32,6 +32,7 @@ let shuttingDown = false;
 const shutdown = async (exitCode = 0) => {
   if (shuttingDown) return;
   shuttingDown = true;
+  try { await app.eventBus?.drain?.(10_000); } catch {}
   app.stop();
   await srv.close();
   process.exit(exitCode);
@@ -41,6 +42,7 @@ app.requestRestart = async () => {
   if (shuttingDown) return;
   shuttingDown = true;
   const underWatchdog = app.managedByWatchdog;
+  try { await app.eventBus?.drain?.(10_000); } catch {}
   app.stop();
   await srv.close();
   if (underWatchdog) {
@@ -51,6 +53,13 @@ app.requestRestart = async () => {
   } catch {}
   process.exit(0);
 };
+
+process.on('unhandledRejection', (err) => {
+  try { app.logger?.error('system', 'process.unhandled_rejection', { error: err?.stack || err?.message || String(err) }); } catch {}
+});
+process.on('uncaughtException', (err) => {
+  try { app.logger?.error('system', 'process.uncaught_exception', { error: err?.stack || err?.message || String(err) }); } catch {}
+});
 
 process.on('SIGINT', () => shutdown(0));
 process.on('SIGTERM', () => shutdown(0));
