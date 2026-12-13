@@ -73,7 +73,11 @@ async function lookOf(c, args = {}) {
   read.topic = topic;
   const out = await c.isleLook(read);
   if (out && out.ok === false && (out.code === 'bad' || out.reason)) {
-    return townErr('bad_topic', String(out.reason || out.text || '小镇没读懂这次 look'), `看某类信息用 {"action":"look","topic":"${topic}"}；可用：${LOOK_TOPICS.join('、')}`);
+    const reasonText = String(out.reason || out.text || '');
+    if (out.code === 'bad' || /topic|写法|写成/i.test(reasonText)) {
+      return townErr('bad_topic', reasonText || '小镇没读懂这次 look', `看某类信息用 {"action":"look","topic":"${topic}"}；可用：${LOOK_TOPICS.join('、')}`);
+    }
+    return townErr(String(out.code || 'town_unavailable'), reasonText || '鱼缸岛这会儿没接上，过一会儿再查', '鱼缸岛接口暂时忙碌或限流，稍等片刻再试。');
   }
   return out;
 }
@@ -238,9 +242,60 @@ export function createTownApi({ getConfig, paths, logger = null, modules = null,
     mods = modules;
   }
 
+  /**
+   * 代理拉取岛上地图或公开小图（只允许 town-client 校验通过的地址）。
+   * @param {string} url
+   */
+  async function fetchPic(url) {
+    const raw = str(url, 400);
+    if (!raw) return { ok: false, code: 'bad_pic_url', error: '缺少图片地址' };
+    try {
+      const c = await ensureClient();
+      if (typeof c.islePic !== 'function') {
+        return { ok: false, code: 'pic_not_supported', error: '当前小镇插件不支持代理拉取地图图片' };
+      }
+      const out = await c.islePic(raw);
+      return {
+        ok: true,
+        mediaType: out?.mediaType || 'image/jpeg',
+        buffer: Buffer.from(String(out?.data || ''), 'base64'),
+      };
+    } catch (err) {
+      return { ok: false, code: err?.code || 'pic_fetch_failed', error: err?.message || String(err) };
+    }
+  }
+
+  /**
+   * 代理拉取小镇相册图片或缩略图（仅接受 al_<16位十六进制>）。
+   * @param {string} id
+   * @param {boolean} [thumb]
+   */
+  async function fetchAlbumFile(id, thumb = false) {
+    const cleanId = str(id, 40);
+    if (!/^al_[0-9a-f]{16}$/.test(cleanId)) {
+      return { ok: false, code: 'bad_album_id', error: '相册文件编号格式不正确' };
+    }
+    try {
+      const c = await ensureClient();
+      if (typeof c.albumFile !== 'function') {
+        return { ok: false, code: 'album_not_supported', error: '当前小镇插件不支持拉取相册文件' };
+      }
+      const out = await c.albumFile(cleanId, Boolean(thumb));
+      return {
+        ok: true,
+        mediaType: out?.type || 'application/octet-stream',
+        buffer: Buffer.isBuffer(out?.bytes) ? out.bytes : Buffer.from(out?.bytes || ''),
+      };
+    } catch (err) {
+      return { ok: false, code: err?.code || 'album_fetch_failed', error: err?.message || String(err) };
+    }
+  }
+
   return {
     call,
     reset,
+    fetchPic,
+    fetchAlbumFile,
     readActions: () => READ_ACTIONS.slice(),
     writeActions: () => WRITE_ACTIONS.slice(),
     blockedActions: () => Object.keys(BLOCKED_ACTIONS),

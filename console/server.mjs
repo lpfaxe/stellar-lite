@@ -10,6 +10,7 @@ import { handleAccessRoutes } from './routes/access.js';
 import { handleTownRoutes } from './routes/town.js';
 import { handleMediaRoutes } from './routes/media.js';
 import { handleInboxRoutes } from './routes/inbox.js';
+import { handleNotesRoutes } from './routes/notes.js';
 
 export function startConsoleServer(app, { portOverride = null, hostOverride = null } = {}) {
   const cfg = app.getConfig();
@@ -81,6 +82,7 @@ export function startConsoleServer(app, { portOverride = null, hostOverride = nu
         if (await handleTownRoutes(ctx) || res.headersSent) return undefined;
         if (await handleMediaRoutes(ctx) || res.headersSent) return undefined;
         if (await handleInboxRoutes(ctx) || res.headersSent) return undefined;
+        if (await handleNotesRoutes(ctx) || res.headersSent) return undefined;
         return sendJson(res, 404, { ok: false, message: `未知接口：${url.pathname}` });
       }
 

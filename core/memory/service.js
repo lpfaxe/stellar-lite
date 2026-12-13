@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { characterPaths } from '../paths.js';
 import {
   openDb,
@@ -24,6 +25,7 @@ import {
   recentTopics,
   listZoneNotes,
   insertZoneNote,
+  upsertDailyZoneNote,
   deleteZoneNote,
   zoneStats,
   listStyleSlicesAll,
@@ -57,6 +59,9 @@ import {
   sceneStats,
   syncFriendFacts,
   tokenizeSearchQuery,
+  expandSearchTokens,
+  isPureGreetingQuery,
+  extractHitSnippet,
   jobState,
 } from './memory-db.js';
 import { extractFacts, looksFactful } from './memory-facts.js';
@@ -104,6 +109,7 @@ export class MemoryService {
     this.logger = logger;
     this.dbFile = this._resolveDbFile(cfg);
     this.sceneCache = new Map();
+    this.foldState = new Map();
     this._ensureSchema();
   }
 
@@ -128,6 +134,7 @@ export class MemoryService {
 
   _invalidateCache() {
     this.sceneCache.clear();
+    this.foldState.clear();
   }
 
   syncConfig(nextCfg = {}) {
@@ -216,7 +223,7 @@ export class MemoryService {
    * 4) 记忆分区与主体页目录（带出五区统计与主体页标题）
    * 5) 回忆关键词检索索引提示
    */
-  buildLightIndex({ conversationKey = '', queryText = '', audience = 'group', maxChars = 600, selfId = '' } = {}) {
+  buildLightIndex({ conversationKey = '', queryText = '', audience = 'group', peerId = '', maxChars = 600, selfId = '', sessionKey = '', recentUserTexts = [] } = {}) {
     try {
       const conn = this.db();
       const oid = ownerIdForKey(conversationKey) || 'self';
@@ -233,28 +240,109 @@ export class MemoryService {
         usedChars += sliced.length + (parts.length > 1 ? 1 : 0);
       };
 
-      const prof = getProfile(oid, { db: conn });
-      if (prof?.persona) {
-        pushPart(`［侧写］${String(prof.persona).trim().slice(0, 120)}`);
+      const qText = String(queryText || '').trim();
+      const greeting = isPureGreetingQuery(qText);
+      // 近 2 轮实体补全：代词追问/短句实词不足时，拼接最近 2 条非寒暄用户文本一起检索
+      let effectiveQuery = qText;
+      const isVagueFollowup = qText.length <= 16 && (/(?:那个|这个|刚才|上面|前面|后来|之后|结果|那家|这家)/.test(qText) || tokenizeSearchQuery(qText).length < 2);
+      if (!greeting && isVagueFollowup && Array.isArray(recentUserTexts) && recentUserTexts.length) {
+        const ctxExtra = recentUserTexts
+          .map((t) => String(t || '').replace(/^\[[^\]]+\]\s*/, '').replace(/\s+/g, ' ').trim())
+          .filter((t) => t && t !== qText && !isPureGreetingQuery(t))
+          .slice(-2)
+          .join(' ')
+          .slice(0, 120);
+        if (ctxExtra) effectiveQuery = `${qText} ${ctxExtra}`.trim();
       }
 
+      const prof = getProfile(oid, { db: conn });
+      const profText = prof?.persona ? `［侧写］${String(prof.persona).trim().slice(0, 120)}` : '';
+
       const factAudience = audience === 'owner' ? 'owner' : 'self';
-      const factRows = listFacts({ ownerId: oid, limit: 12, db: conn });
-      if (Array.isArray(factRows) && factRows.length) {
-        const factText = formatFactsForModel(factRows, {
-          audience: factAudience,
-          maxChars: Math.max(100, Math.floor(cap * 0.35)),
+      const rawGroupFacts = listFacts({ ownerId: oid, limit: 30, db: conn });
+      const rawFacts = Array.isArray(rawGroupFacts) ? [...rawGroupFacts] : [];
+      const cleanPeerId = String(peerId || '').trim();
+      if (String(conversationKey || '').startsWith('group:') && /^\d{4,15}$/.test(cleanPeerId)) {
+        const peerNormalFacts = listFacts({ ownerId: cleanPeerId, limit: 10, db: conn })
+          .filter((f) => String(f?.privacy || 'private') === 'normal');
+        const seenFactIds = new Set(rawFacts.map((f) => f?.id).filter((id) => id != null));
+        for (const f of peerNormalFacts) {
+          if (f && f.id != null && !seenFactIds.has(f.id)) {
+            seenFactIds.add(f.id);
+            rawFacts.push(f);
+          }
+        }
+      }
+      let prioritizedFacts = rawFacts;
+      if (!greeting && effectiveQuery && prioritizedFacts.length > 4) {
+        const matched = searchFacts({
+          q: effectiveQuery,
+          ownerId: oid,
+          scope: audience === 'owner' ? 'owner' : 'current',
+          limit: 4,
+          db: conn,
         });
+        if (Array.isArray(matched) && matched.length) {
+          const seenId = new Set();
+          const ordered = [];
+          for (const f of matched) {
+            if (f && !seenId.has(f.id)) { seenId.add(f.id); ordered.push(f); }
+          }
+          for (const f of prioritizedFacts) {
+            if (f && !seenId.has(f.id)) { seenId.add(f.id); ordered.push(f); }
+          }
+          prioritizedFacts = ordered;
+        }
+      }
+      const factText = prioritizedFacts.length
+        ? formatFactsForModel(prioritizedFacts, {
+            audience: factAudience,
+            maxChars: Math.max(100, Math.floor(cap * 0.35)),
+          })
+        : '';
+
+      const cat = catalog({ ownerId: oid, limit: 20, db: conn });
+      const safePages = Array.isArray(cat.pages)
+        ? cat.pages.filter((p) => isPageAllowedForAudience(p, { audience, ownerId: oid }))
+        : [];
+      const staticPre = [profText, factText].filter(Boolean).join('\n');
+      const remainForCat = Math.max(120, cap - Math.min(cap - 120, staticPre.length));
+      const catText = rewriteLegacyToolNames(formatCatalogForModel({ ...cat, persona: '', pages: safePages }, {
+        titles: 6,
+        maxChars: remainForCat,
+        regionNames: true,
+        compactHint: true,
+        ownerQQ: String(this.cfg.ownerQQ || ''),
+        selfId: String(selfId || ''),
+      }));
+
+      // 会话内增量折叠：静态侧写+事实+目录无变化时，中间第 2~8 轮折叠为 1 行锚点，第 1 / 9 / 变化时全量刷新
+      const staticPayload = [profText, factText, catText].filter(Boolean).join('\n');
+      let foldStatic = false;
+      if (sessionKey && staticPayload) {
+        const sHash = crypto.createHash('sha1').update(staticPayload).digest('hex').slice(0, 12);
+        const fKey = `${sessionKey}|${oid}|${audience}`;
+        const prev = this.foldState.get(fKey);
+        const turns = (prev && prev.hash === sHash) ? (prev.turns + 1) : 1;
+        if (this.foldState.size > 200) this.foldState.clear();
+        this.foldState.set(fKey, { hash: sHash, turns });
+        foldStatic = turns > 1 && turns % 8 !== 1;
+      }
+
+      if (foldStatic) {
+        pushPart('【侧写/硬事实/目录同本会话前文，未变更】');
+      } else {
+        if (profText) pushPart(profText);
         if (factText) pushPart(factText);
       }
 
-      const qText = String(queryText || '').trim();
-      if (qText) {
+      // 动态记忆段（纯寒暄静音跳过）：情景联想 + 高相关摘要级预召回（最多 2 条）
+      if (!greeting && effectiveQuery) {
         const rawPayload = this._getScenePayloadCached(oid, conn);
         const safeScenes = (rawPayload.scenes || []).filter((s) => isSceneAllowedForAudience(s, { audience }));
         if (safeScenes.length) {
           const recall = rankScenesForQuery(
-            qText,
+            effectiveQuery,
             { subject: rawPayload.subject, scenes: safeScenes, edges: rawPayload.edges || [] },
             { limit: 3, related: 2 },
           );
@@ -276,37 +364,35 @@ export class MemoryService {
             }
           }
         }
-      }
 
-      const recallTokens = qText.length >= 4 ? tokenizeSearchQuery(qText) : [];
-      if (recallTokens.length >= 1) {
-        const hits = this.search({
-          ownerId: oid,
-          q: qText,
-          scope: audience === 'owner' ? 'owner' : 'current',
-          ownerQQ: String(this.cfg?.ownerQQ || ''),
-          limit: 2,
-        });
-        const topicHits = Array.isArray(hits?.topics) ? hits.topics.filter((h) => h.ref_type === 'topic' || h.ref_type === 'page') : [];
-        if (topicHits.length) {
-          pushPart('相关记忆索引（用 memory(action="read_topic") 查详情）：' + topicHits.map((h) => `${h.ref_type || 'topic'}:${h.ref_id || h.id}`).join('、'));
+        const recallTokens = effectiveQuery.length >= 2 ? tokenizeSearchQuery(effectiveQuery) : [];
+        const { expandedTokens } = expandSearchTokens(recallTokens, { limit: 4 });
+        if (recallTokens.length >= 1 || expandedTokens.length >= 1) {
+          const hits = this.search({
+            ownerId: oid,
+            q: effectiveQuery,
+            scope: audience === 'owner' ? 'owner' : 'current',
+            ownerQQ: String(this.cfg?.ownerQQ || ''),
+            limit: 2,
+          });
+          const topicHits = Array.isArray(hits?.topics)
+            ? hits.topics.filter((h) => (h.ref_type === 'topic' || h.ref_type === 'page') && (Number(h.score) || 1.5) >= 1.5).slice(0, 2)
+            : [];
+          if (topicHits.length) {
+            const items = topicHits.map((h) => {
+              const dt = h.at ? new Date(Number(h.at)).toISOString().slice(5, 10) : '';
+              const snip = h.snippet || extractHitSnippet(h.body, [...recallTokens, ...expandedTokens], 22);
+              const brief = String(snip || '').slice(0, 42);
+              return `${h.ref_type === 'page' ? 'page' : 'topic'}:${h.ref_id}${dt ? `(${dt})` : ''} ${brief}`.trim();
+            });
+            pushPart('相关记忆索引（用 memory(action="read_topic") 查详情）：' + items.join('；'));
+          }
         }
       }
 
-      const cat = catalog({ ownerId: oid, limit: 20, db: conn });
-      const safePages = Array.isArray(cat.pages)
-        ? cat.pages.filter((p) => isPageAllowedForAudience(p, { audience, ownerId: oid }))
-        : [];
-      const remain = Math.max(120, cap - usedChars);
-      const catText = rewriteLegacyToolNames(formatCatalogForModel({ ...cat, persona: '', pages: safePages }, {
-        titles: 6,
-        maxChars: remain,
-        regionNames: true,
-        compactHint: true,
-        ownerQQ: String(this.cfg.ownerQQ || ''),
-        selfId: String(selfId || ''),
-      }));
-      if (catText) pushPart(catText);
+      if (!foldStatic && catText) {
+        pushPart(catText);
+      }
 
       const text = parts.join('\n').trim();
       return text.length > cap ? text.slice(0, cap).trimEnd() + '…' : text;
@@ -318,17 +404,19 @@ export class MemoryService {
   search({ ownerId = '', q = '', scope = 'current', about = '', ownerQQ = '', limit = 6 } = {}) {
     const conn = this.db();
     const effectiveOwnerQQ = String(ownerQQ || this.cfg?.ownerQQ || '');
-    const textHits = searchMemoryDb({ q, ownerId, scope, about, ownerQQ: effectiveOwnerQQ, limit, db: conn }) || [];
+    const sc = String(scope || 'current').trim().toLowerCase();
+    const audience = (sc === 'owner' || sc === 'all') ? 'owner' : 'other';
+    const textHits = searchMemoryDb({ q, ownerId, scope, about, ownerQQ: effectiveOwnerQQ, audience, limit, db: conn }) || [];
     const factHits = searchFacts({ q, ownerId, scope, limit, db: conn }) || [];
     return {
       topics: textHits,
-      facts: factHits.filter((f) => scope === 'owner' || scope === 'all' || f.privacy === 'normal'),
+      facts: factHits.filter((f) => sc === 'owner' || sc === 'all' || f.privacy === 'normal'),
     };
   }
 
-  readTopic(topicId, { full = false, maxChars = 2000 } = {}) {
+  readTopic(topicId, { full = false, maxChars = 2000, query = '' } = {}) {
     const conn = this.db();
-    const res = readTopic(topicId, { full, maxChars, db: conn });
+    const res = readTopic(topicId, { full, maxChars, query, db: conn });
     if (!res) return null;
     return { ...res, formatted: formatTopicForModel(res, { maxChars }) };
   }
@@ -402,6 +490,15 @@ export class MemoryService {
 
   insertZoneNote(opts = {}) {
     return insertZoneNote({ ...opts, db: this.db() });
+  }
+
+  /** 兼容旧调用名（inbox 归档曾误用 saveZoneNote，导致见闻一条都写不进去）。 */
+  saveZoneNote(opts = {}) {
+    return insertZoneNote({ ...opts, db: this.db() });
+  }
+
+  upsertDailyZoneNote(opts = {}) {
+    return upsertDailyZoneNote({ ...opts, db: this.db() });
   }
 
   deleteZoneNote(id) {

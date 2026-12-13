@@ -1,7 +1,7 @@
 import { getHelpText, helpTopicsOverview } from './help.js';
 
 export const CORE_PINNED_TOOLS = ['tool_help', 'tool_use'];
-export const DEFAULT_FREQUENT_TOOLS = ['tool_help', 'tool_use', 'qq', 'memory', 'media', 'web', 'bili'];
+export const DEFAULT_FREQUENT_TOOLS = ['tool_help', 'tool_use', 'qq', 'memory', 'notes', 'media', 'web', 'bili'];
 
 export const TOOL_CATEGORIES = [
   {
@@ -12,7 +12,7 @@ export const TOOL_CATEGORIES = [
   {
     id: 'memory',
     label: '记忆与笔记',
-    desc: 'SQLite 分层记忆库、全端收件箱与主人长文本记事本',
+    desc: 'SQLite 分层记忆库、全端收件箱、主人记事本与 Cetus 私人笔记',
   },
   {
     id: 'media',
@@ -49,12 +49,12 @@ const BUILTIN_TOOL_SPECS = [
     subLabel: '分层说明书',
     overview: `tool_help: 按大类或工具名查询详细参数、动作清单与使用规则（专题：${helpTopicsOverview()}）。`,
     description: '按需查询任一大类或领域工具的详细动作名、参数与约束规则（list 返回完整分层目录，或传 topic）。',
-    actions: ['list', 'tool_use', 'qq', 'qzone', 'bili', 'memory', 'notepad', 'media', 'media_image', 'web', 'town', 'rss'],
+    actions: ['list', 'tool_use', 'qq', 'qzone', 'bili', 'memory', 'notepad', 'notes', 'media', 'media_image', 'web', 'town', 'rss'],
     example: '{"topic":"qq"}',
     parameters: {
       type: 'object',
       properties: {
-        topic: { type: 'string', description: 'list / tool_use / qq / qzone / bili / memory / notepad / media / media_image / web / town / rss / 任意已注册工具名' },
+        topic: { type: 'string', description: 'list / tool_use / qq / qzone / bili / memory / notepad / notes / media / media_image / web / town / rss / 任意已注册工具名' },
       },
     },
   },
@@ -63,7 +63,7 @@ const BUILTIN_TOOL_SPECS = [
     category: 'system',
     subGroup: 'system.dispatch',
     subLabel: '全量工具调度器',
-    overview: 'tool_use: 通用分层工具调用入口——突破工具列数量上限，可按 tool + action + params 调用任意未放入常用列的扩展工具（如 qzone / notepad / rss / town 及后续新增工具）。',
+    overview: 'tool_use: 通用分层工具调用入口——突破工具列数量上限，可按 tool + action + params 调用任意未放入常用列的扩展工具（如 qzone / notepad / notes / rss / town 及后续新增工具）。',
     description: '通用工具调度器（不设上限）。调用前可用 tool_help(topic="<工具名>") 查参数；传 tool、action 与 params 即可执行任意已注册工具。',
     actions: ['dispatch'],
     example: '{"tool":"qzone","action":"profile","params":{}}',
@@ -83,10 +83,10 @@ const BUILTIN_TOOL_SPECS = [
     subGroup: 'qq.chat',
     subLabel: 'QQ 聊天、媒体与空间分流',
     overview: 'qq: QQ 消息收发（7:3 交错回复、表情+已读+收尾）、看图/听语音转写(transcribe_audio)/读文档(.docx/.doc/.wps/.xlsx/.xls/.pptx/.pdf)、表情收藏、通讯录待办；并支持通过 qzone_*（如 qzone_post/qzone_card）直接调用同大类下的 QQ 空间说说。',
-    description: 'QQ 与二代仿真工具网关（QQ 工具大类主力入口，支持 qzone_* 转调 QQ 空间）。常用 action: send, reply_and_finish, snapshot, unread, detail, images, read_file, transcribe_audio, send_image, wait, mark_read, close, wake_config, active_members, forward, poke, stickers_list, sticker_image, sticker_send, sticker_collect, slang_query, slang_submit, contacts, ask_owner, todo, list_groups, status, qzone_profile, qzone_list, qzone_card, qzone_post, qzone_react。',
-    actions: ['send', 'reply_and_finish', 'snapshot', 'unread', 'detail', 'images', 'read_file', 'transcribe_audio', 'send_image', 'wait', 'mark_read', 'close', 'wake_config', 'active_members', 'forward', 'poke', 'stickers_list', 'sticker_image', 'sticker_send', 'sticker_collect', 'slang_query', 'slang_submit', 'contacts', 'ask_owner', 'todo', 'list_groups', 'status', 'qzone_profile', 'qzone_list', 'qzone_feeds', 'qzone_detail', 'qzone_card', 'qzone_post', 'qzone_delete', 'qzone_react'],
+    description: 'QQ 与二代仿真工具网关（QQ 工具大类主力入口，支持 qzone_* 转调 QQ 空间）。常用 action: send, reply_and_finish, snapshot, unread, detail, images, read_file, transcribe_audio, send_image, wait, mark_read, close, wake_config, active_members, forward, poke, stickers_list, sticker_image, sticker_send, sticker_collect, slang_query, slang_submit, contacts, ask_owner, todo, list_groups, status, now, qzone_profile, qzone_list, qzone_card, qzone_post, qzone_react。',
+    actions: ['send', 'reply_and_finish', 'snapshot', 'unread', 'detail', 'images', 'read_file', 'transcribe_audio', 'send_image', 'wait', 'mark_read', 'close', 'wake_config', 'active_members', 'forward', 'poke', 'stickers_list', 'sticker_image', 'sticker_send', 'sticker_collect', 'slang_query', 'slang_submit', 'share_card', 'contacts', 'ask_owner', 'todo', 'list_groups', 'status', 'now', 'qzone_profile', 'qzone_list', 'qzone_feeds', 'qzone_detail', 'qzone_card', 'qzone_post', 'qzone_delete', 'qzone_react'],
     example: '{"action":"reply_and_finish","key":"private:123","token":"<令牌>","messages":["看到了"]}',
-    firstUseNotice: '【QQ 首用提醒】文本输出不会发给对方，必须调 reply_and_finish 或 send；约7成用1条一句说完，3成有转折补充再发2条，私聊回最新一句不传 replyToMessageId；看图用 images(messageId)，听语音/音频文件用 transcribe_audio(messageId)，收表情可直接传 messageId 给 sticker_collect，读表格/文档调 read_file(messageId)；发说说可调 qq(action="qzone_post", ...) 或 tool_use(tool="qzone", action="post", ...)。',
+    firstUseNotice: '【QQ 首用提醒】文本输出不会发给对方，必须调 reply_and_finish 或 send；约7成用1条一句说完，3成有转折补充再发2条，私聊回最新一句不传 replyToMessageId；主人要求去指定群或给好友发消息时，调 qq(action="send", key="group:<群号>", messages=[...])（跨会话可传当前令牌或省略 token）；看图用 images(messageId)，听语音/音频文件用 transcribe_audio(messageId)，收表情可直接传 messageId 给 sticker_collect，读表格/文档调 read_file(messageId)；发说说可调 qq(action="qzone_post", ...) 或 tool_use(tool="qzone", action="post", ...)。',
     parameters: {
       type: 'object',
       properties: {
@@ -149,11 +149,11 @@ const BUILTIN_TOOL_SPECS = [
     category: 'qq',
     subGroup: 'qq.qzone',
     subLabel: 'QQ 空间说说（归属 QQ 大类）',
-    overview: 'qzone（归属 QQ 工具大类 · 空间说说）: 查看 QQ 空间资料/自己与好友说说、图文详情、演练与发布/删除说说、点赞/评论互动。',
+    overview: 'qzone（归属 QQ 工具大类 · 空间说说）: 查看 QQ 空间资料/自己与好友说说、图文详情、演练与发布/删除说说、点赞/评论互动。「好友爱看」= public_feeds（公开推荐动态流，含正文/图片/点赞评论），QQ 空间独立的视频流 tab 没有接口。',
     description: 'QQ 空间真实工具（归属 QQ 工具大类）。action: profile, list, feeds, public_feeds, detail, card, post, delete, react。写操作需传 go: true。',
     actions: ['profile', 'list', 'feeds', 'public_feeds', 'detail', 'card', 'post', 'delete', 'react'],
     example: '{"action":"post","text":"今日天气不错","right":4,"go":false}',
-    firstUseNotice: '【空间首用提醒】不主动发说说或评论点赞，仅在主人明确要求时执行，无每日条数限制；仅允许使用合法媒体目录图片，对外文字受隐私闸保护。',
+    firstUseNotice: '【空间首用提醒】你可以自主逛好友空间、点赞、评论和发说说（写操作传 go: true），无每日条数限制；但别刷屏、别对同一条重复点，仅允许使用合法媒体目录图片，对外文字受隐私闸保护。',
     parameters: {
       type: 'object',
       properties: {
@@ -184,10 +184,10 @@ const BUILTIN_TOOL_SPECS = [
     subGroup: 'bili.video',
     subLabel: 'B站视频与互动',
     overview: 'bili: B站完整无 shell 工具（搜视频/推荐/前沿选题/看视频详情与字幕(.srt)/故事板画面索引(video_index/video_query)/评论互动/动态/记分/收藏三连/私信弹幕/分享到QQ/日报日记）。',
-    description: 'B站平台工具网关（进程内直连，无 shell）。读 action: status, feed, focus, debrief, subtitles, find, video_index, video_query, link, search, comments, comment_digest, likes, watch_history, my, dynamic_list, fish_guard；写 action（需 go:true 真实发送）: score, comment_post, comment_del, dynamic_post, daily_dynamic, share_dynamic, share_to_qq, fav, triple, dm, danmaku, diary, report。',
-    actions: ['status', 'feed', 'focus', 'debrief', 'subtitles', 'find', 'video_index', 'video_query', 'link', 'search', 'comments', 'comment_digest', 'likes', 'watch_history', 'my', 'dynamic_list', 'fish_guard', 'score', 'comment_post', 'comment_del', 'dynamic_post', 'daily_dynamic', 'share_dynamic', 'share_to_qq', 'fav', 'triple', 'dm', 'danmaku', 'diary', 'report'],
+    description: 'B站平台工具网关（进程内直连，无 shell）。读 action: status, feed, focus, debrief, subtitles, find, video_index, video_query, link, search, comments, comment_digest, likes, watch_history, today（今天刷过的视频：标题+封面本地路径+是否点赞/评论）, my, dynamic_list, fish_guard；写 action（需 go:true 真实发送）: score, comment_post, comment_del, dynamic_post, daily_dynamic, share_dynamic, share_to_qq（默认小程序卡片 + 补链接；card:false 只发文本）, fav, triple, dm, danmaku, diary, report。',
+    actions: ['status', 'feed', 'focus', 'debrief', 'subtitles', 'find', 'video_index', 'video_query', 'link', 'search', 'comments', 'comment_digest', 'likes', 'watch_history', 'today', 'my', 'dynamic_list', 'fish_guard', 'score', 'comment_post', 'comment_del', 'dynamic_post', 'daily_dynamic', 'share_dynamic', 'share_to_qq', 'fav', 'triple', 'dm', 'danmaku', 'diary', 'report'],
     example: '{"action":"find","bvid":"BV1xx411c7mD","query":"核心架构"}',
-    firstUseNotice: '【B站首用提醒】仅在主人明确要求时执行写操作（评论/动态/收藏/三连/私信/弹幕），写操作默认演练（dryRun），确认后再传 go: true 执行；严禁在公开评论或动态里出现主人或自己的真实号码。',
+    firstUseNotice: '【B站首用提醒】写操作（评论/动态/收藏/三连/私信/弹幕）默认演练（dryRun），确认后再传 go: true 执行；严禁在公开评论或动态里出现主人或自己的真实号码。看完视频后用 memory(action="zone_save", zone="bili", text=…) 记一条精简见闻。',
     parameters: {
       type: 'object',
       properties: {
@@ -227,8 +227,8 @@ const BUILTIN_TOOL_SPECS = [
     subGroup: 'memory.store',
     subLabel: 'SQLite 分层记忆与收件箱',
     overview: 'memory: SQLite 分层记忆库（五区/主体页/情景与原话/人物事实/侧写/见闻/话题原文按需检索）及当日全端收件箱读写。',
-    description: '记忆库与当日收件箱网关。action: regions, catalog, search, read_topic, promote_topic, pages, read_page, save_page, scenes, read_scene, save_scene, facts_list, fact_save, fact_delete, profiles, profile_save, zone_notes, inbox, inbox_ack, inbox_stats。',
-    actions: ['regions', 'catalog', 'search', 'read_topic', 'promote_topic', 'pages', 'read_page', 'save_page', 'scenes', 'read_scene', 'save_scene', 'facts_list', 'fact_save', 'fact_delete', 'profiles', 'profile_save', 'zone_notes', 'inbox', 'inbox_ack', 'inbox_stats'],
+    description: '记忆库与当日收件箱网关。action: regions, catalog, search, read_topic, promote_topic, pages, read_page, save_page, scenes, read_scene, save_scene, facts_list, fact_save, fact_delete, profiles, profile_save, zone_save（写一条 B站/好友爱看见闻）, zone_notes（读见闻）, inbox, inbox_ack, inbox_stats。',
+    actions: ['regions', 'catalog', 'search', 'read_topic', 'promote_topic', 'pages', 'read_page', 'save_page', 'scenes', 'read_scene', 'save_scene', 'facts_list', 'fact_save', 'fact_delete', 'profiles', 'profile_save', 'zone_save', 'zone_notes', 'inbox', 'inbox_ack', 'inbox_stats'],
     example: '{"action":"search","query":"杭州"}',
     firstUseNotice: '【记忆首用提醒】群聊严禁泄漏 private/secret 事实、页与情景；先认人查本人/按对象查，读到别人的事只给结论不转述细节，没查到就直说不记得，不要编造。',
     parameters: {
@@ -293,6 +293,30 @@ const BUILTIN_TOOL_SPECS = [
         text: { type: 'string' },
         query: { type: 'string' },
         tags: { oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }] },
+        limit: { type: 'number' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'notes',
+    category: 'memory',
+    subGroup: 'memory.notes',
+    subLabel: 'Cetus 私人笔记',
+    overview: 'notes: Cetus 自己的私人笔记（不是主人记事本）。记录想法/资料/待办，标题自拟，数量不限；可按需读取、搜索、修改、删除，总量上限 256MB。',
+    description: 'Cetus 私人笔记。action: list, stats, read, search, save, update, delete。',
+    actions: ['list', 'stats', 'read', 'search', 'save', 'update', 'delete'],
+    example: '{"action":"save","title":"今天想到的事","text":"..."}',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string' },
+        id: { type: 'string' },
+        title: { type: 'string' },
+        text: { type: 'string' },
+        query: { type: 'string' },
+        offset: { type: 'number' },
+        maxChars: { type: 'number' },
         limit: { type: 'number' },
       },
       required: ['action'],

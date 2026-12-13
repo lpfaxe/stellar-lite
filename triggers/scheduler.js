@@ -19,7 +19,7 @@ function fmtHm(mins) {
 }
 
 export class LiteScheduler {
-  constructor({ paths, getConfig, eventBus, outbox, onebot, memoryService, inboxStore = null, biliTool, rssStore, askDream, logger }) {
+  constructor({ paths, getConfig, eventBus, outbox, onebot, memoryService, inboxStore = null, biliTool, rssStore, askDream, mind = null, logger }) {
     this.paths = paths;
     this.getConfig = getConfig;
     this.eventBus = eventBus;
@@ -30,6 +30,7 @@ export class LiteScheduler {
     this.biliTool = biliTool;
     this.rssStore = rssStore || null;
     this.askDream = askDream || null;
+    this.mind = mind || null;
     this.logger = logger;
     this.planFile = path.join(paths.stateDir, 'daily-plan.json');
     this.todosFile = path.join(paths.stateDir, 'todos.json');
@@ -600,6 +601,13 @@ export class LiteScheduler {
             } else {
               this.lastDreamDay = today;
               this.pendingDream = false;
+              if (this.mind && typeof this.mind.reflectDaily === 'function' && cfg.mind?.autoReflect !== false) {
+                try {
+                  await this.mind.reflectDaily({ ask: this.askDream, source: 'dream', now });
+                } catch (err) {
+                  this.logger?.warn?.('mind', 'reflect.failed', { error: err?.message ?? String(err) });
+                }
+              }
             }
           }
           if (shouldProfileNow) {

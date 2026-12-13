@@ -32,7 +32,7 @@ export function createTownTool({ paths, getConfig, townApi, townBridge, getBridg
     }
 
     if (TOWN_WRITE_SET.has(act)) {
-      if (ctx && ctx.isOwner === false) {
+      if (ctx && ctx.isOwner === false && !ctx.autonomySelf) {
         throw new Error('权限不足：鱼缸小镇会改动状态或消费的写动作仅限主人会话执行');
       }
       const w = args.world && typeof args.world === 'object' ? args.world : {};

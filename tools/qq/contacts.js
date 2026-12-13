@@ -71,3 +71,73 @@ export function toggleAllowPrivate(allowPrivates, uin, enabled) {
   if (!enabled && has) return list.filter((v) => v !== id);
   return list;
 }
+
+export function normalizeGroup(group) {
+  const rawId = group?.group_id ?? group?.groupId ?? group?.id ?? '';
+  const groupId = String(rawId ?? '').trim();
+  if (!UIN_RE.test(groupId)) return null;
+  const rawName = String(group?.group_remark || group?.group_name || group?.name || '').trim();
+  const memberCount = Math.max(0, Number(group?.member_count ?? group?.memberCount) || 0);
+  return {
+    groupId,
+    name: (rawName || groupId).slice(0, 40),
+    memberCount,
+  };
+}
+
+export function normalizeGroups(list) {
+  const groups = [];
+  const seen = new Set();
+  let skipped = 0;
+  for (const item of Array.isArray(list) ? list : []) {
+    const g = normalizeGroup(item);
+    if (!g || seen.has(g.groupId)) { skipped += 1; continue; }
+    seen.add(g.groupId);
+    groups.push(g);
+  }
+  return { groups, skipped };
+}
+
+// 合并群聊到现有通讯录：保留手填 relation/allowGroup，只用群资料更新群名与人数；不在同步时删掉手填群。
+export function mergeGroups(existing, groups, { allowGroups = [] } = {}) {
+  const byId = new Map();
+  for (const g of Array.isArray(existing) ? existing : []) {
+    const groupId = String(g?.groupId ?? g?.group_id ?? g?.uin ?? '').trim();
+    if (!groupId) continue;
+    byId.set(groupId, { ...g, groupId });
+  }
+  const allow = new Set((Array.isArray(allowGroups) ? allowGroups : []).map((v) => String(v)));
+  let added = 0;
+  let updated = 0;
+  let unchanged = 0;
+  for (const g of Array.isArray(groups) ? groups : []) {
+    const prev = byId.get(g.groupId);
+    const nextMemberCount = Number(g.memberCount) || 0;
+    if (!prev) {
+      added += 1;
+      byId.set(g.groupId, {
+        groupId: g.groupId,
+        name: g.name,
+        memberCount: nextMemberCount,
+        relation: '群聊',
+        allowGroup: allow.has(g.groupId),
+        source: 'qq-sync',
+      });
+    } else if (String(prev.name || '') !== g.name || Number(prev.memberCount || 0) !== nextMemberCount) {
+      updated += 1;
+      byId.set(g.groupId, {
+        ...prev,
+        name: g.name,
+        memberCount: nextMemberCount,
+        source: prev.source || 'qq-sync',
+      });
+    } else {
+      unchanged += 1;
+    }
+  }
+  return { groups: [...byId.values()], added, updated, unchanged };
+}
+
+export function toggleAllowGroup(allowGroups, groupId, enabled) {
+  return toggleAllowPrivate(allowGroups, groupId, enabled);
+}

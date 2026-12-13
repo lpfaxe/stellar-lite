@@ -187,6 +187,10 @@ export class OneBotClient {
     return this.call('get_friend_list', {});
   }
 
+  async getGroupList() {
+    return this.call('get_group_list', {});
+  }
+
   async getRecord(file, outFormat = 'wav') {
     return this.call('get_record', { file: String(file || ''), out_format: String(outFormat || 'wav') });
   }

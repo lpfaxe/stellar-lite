@@ -100,6 +100,7 @@ export function findQqExecutable(cfg = {}) {
   const candidates = [
     sl.qqExePath,
     process.env.QQ_EXE_PATH,
+    'D:\\桌面\\File Directory\\QQ\\QQ.exe',
     'D:\\qqtencent\\QQ.exe',
     'C:\\Program Files\\Tencent\\QQNT\\QQ.exe',
     'C:\\Program Files (x86)\\Tencent\\QQNT\\QQ.exe',
@@ -138,7 +139,7 @@ export function launchQqLoginWindow(cfg = {}) {
   }
   const exe = findQqExecutable(cfg);
   if (!exe) {
-    throw new Error('未找到 QQ.exe，请在配置中填入 snowluma.qqExePath（例如 C:\\Program Files\\Tencent\\QQNT\\QQ.exe）');
+    throw new Error('未找到 QQ.exe，请在配置中填入 snowluma.qqExePath（例如 D:\\桌面\\File Directory\\QQ\\QQ.exe）');
   }
   const child = spawn(exe, [], {
     cwd: path.dirname(exe),

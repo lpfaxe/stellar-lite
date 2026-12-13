@@ -46,7 +46,7 @@
     },
     "tokenGuard": {
       "maxOutboundPerTurn": 8,
-      "nonAdminDailyCostCNY": 1.0
+      "nonAdminDailyCostCNY": 1
     }
   },
   "proactive": {
@@ -71,13 +71,18 @@
     "commentWatch": {
       "enabled": false,
       "intervalMs": 300000
-    }
+    },
+    "autonomyDailyComments": 5,
+    "autonomyDailyDynamics": 2
   },
   "qzone": {
     "enabled": true,
     "watch": false,
     "weeklyMin": 0,
-    "dailyLimit": 0
+    "dailyLimit": 0,
+    "autonomyDailyLikes": 10,
+    "autonomyDailyComments": 5,
+    "autonomyDailyPosts": 2
   },
   "town": {
     "enabled": false
@@ -106,7 +111,8 @@
       "memory",
       "media",
       "web",
-      "bili"
+      "bili",
+      "notes"
     ],
     "enabled": {
       "tool_help": true,
@@ -119,7 +125,8 @@
       "media": true,
       "web": true,
       "town": false,
-      "rss": true
+      "rss": true,
+      "notes": true
     }
   },
   "rss": {
@@ -129,10 +136,11 @@
     "autoNotify": false
   },
   "budget": {
-    "dailyCny": 15,
-    "qqDailyCny": 8,
-    "biliDailyCny": 6,
-    "otherDailyCny": 4
+    "dailyCny": 1.5,
+    "qqDailyCny": 1.5,
+    "biliDailyCny": 1.5,
+    "otherDailyCny": 1.5,
+    "hardDailyCny": 1.5
   },
   "runMode": "normal",
   "capabilities": {
@@ -187,5 +195,29 @@
   },
   "approvals": {
     "enabled": true
+  },
+  "autonomy": {
+    "enabled": false,
+    "dryRun": true,
+    "maxPerPersonPerDay": 5,
+    "maxTotalPerDay": 5,
+    "idleMinutes": 90,
+    "quietHours": [
+      "23:30",
+      "08:30"
+    ],
+    "tickMinutes": 15,
+    "minConfidence": 0.6,
+    "maxTargets": 8,
+    "minGapMinutes": 120,
+    "mode": "free"
+  },
+  "mind": {
+    "enabled": true,
+    "autoReflect": true,
+    "promptMaxChars": 600,
+    "chatPromptMaxChars": 300,
+    "injectInChat": true,
+    "tickMinutes": 5
   }
 }

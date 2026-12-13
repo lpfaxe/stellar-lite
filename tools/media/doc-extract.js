@@ -313,11 +313,8 @@ export async function loadPdfJs() {
       return await import('../../../stellar/node_modules/pdfjs-dist/legacy/build/pdf.mjs');
     } catch (e2) {
       lastErr = e2;
-      const fallbackUrl = process.env.STELLAR_SOURCE_REPO
-        ? pathToFileURL(path.join(process.env.STELLAR_SOURCE_REPO, 'node_modules', 'pdfjs-dist', 'legacy', 'build', 'pdf.mjs')).href
-        : '';
+      const fallbackUrl = pathToFileURL(path.join(process.env.STELLAR_SOURCE_REPO || 'd:\\桌面\\Dsh\\Robot\\stellar', 'node_modules', 'pdfjs-dist', 'legacy', 'build', 'pdf.mjs')).href;
       try {
-        if (!fallbackUrl) throw new Error('STELLAR_SOURCE_REPO is not set');
         return await import(fallbackUrl);
       } catch (e3) {
         lastErr = e3;

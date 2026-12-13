@@ -214,7 +214,7 @@ export async function renderChannels(host, { refreshStatusBar }) {
           <h3>QQ 通讯录与表情包库</h3>
           <button id="ctSync" class="btn ghost sm">一键同步通讯录</button>
         </div>
-        <p class="muted" style="margin:0 0 8px">${qq.whitelist?.allowAllWhenEmpty ? '白名单为空时全部放行' : '白名单为空时只放行主人'}；开关立即生效，主人始终放行。</p>
+        <p class="muted" style="margin:0 0 8px">${qq.whitelist?.allowAllWhenEmpty ? '白名单为空时全部放行' : '私聊/群聊白名单为空时，默认仅放行主人私聊，不响应该群聊'}；开关立即生效。</p>
         <div class="row" style="margin-bottom:8px">
           <input id="ctUin" placeholder="QQ 号" style="max-width:120px">
           <input id="ctName" placeholder="称呼/备注" style="max-width:120px">
@@ -236,7 +236,28 @@ export async function renderChannels(host, { refreshStatusBar }) {
                 <button class="btn danger sm js-ct-del" data-uin="${esc(c.uin)}">删除</button>
               </span>
             </div>`;
-          }).join('') || '<p class="muted">通讯录为空，点右上角「一键同步通讯录」从 QQ 拉取好友</p>'}
+          }).join('') || '<p class="muted">通讯录为空，点右上角「一键同步通讯录」从 QQ 拉取好友与群聊</p>'}
+        </div>
+        <h4 style="margin:6px 0">QQ 群聊（${esc((qq.groups || []).length)}）</h4>
+        <div class="row" style="margin-bottom:8px">
+          <input id="gpId" placeholder="QQ 群号" style="max-width:120px">
+          <input id="gpName" placeholder="群名称" style="max-width:130px">
+          <input id="gpRel" placeholder="分组/备注" value="群聊" style="max-width:100px">
+          <button id="gpAdd" class="btn sm" style="flex-shrink:0">保存群聊</button>
+        </div>
+        <div class="list" style="margin-bottom:12px">
+          ${(qq.groups || []).map((g) => {
+            const gid = String(g.groupId || '');
+            const allowed = (qq.whitelist?.allowGroups || []).map(String).includes(gid);
+            return `
+            <div class="list-item">
+              <span><b>${esc(g.name || gid)}</b> (${esc(gid)}) <small class="muted">${g.memberCount ? `${esc(g.memberCount)}人 · ` : ''}${esc(g.relation || '群聊')}</small></span>
+              <span class="row" style="gap:6px;flex-shrink:0">
+                <button class="btn ${allowed ? '' : 'ghost'} sm js-gp-wl" data-gid="${esc(gid)}" data-enabled="${allowed ? 'true' : 'false'}">${allowed ? '群白名单 · 开' : '群白名单 · 关'}</button>
+                <button class="btn danger sm js-gp-del" data-gid="${esc(gid)}">删除</button>
+              </span>
+            </div>`;
+          }).join('') || '<p class="muted">暂无同步群聊，点右上角「一键同步通讯录」拉取</p>'}
         </div>
         <h4 style="margin:6px 0">收藏表情（${esc(stickers.length)}）</h4>
         <div class="list">
@@ -421,13 +442,50 @@ export async function renderChannels(host, { refreshStatusBar }) {
     btn.textContent = '同步中…';
     try {
       const r = await api.post('/api/qq/contacts/sync');
-      toast(`通讯录已同步：新增 ${r.added}，更新 ${r.updated}，共 ${r.total} 位`);
+      toast(`通讯录已同步：好友 +${r.added}（共 ${r.total} 位），群聊 +${r.groupAdded || 0}（共 ${r.groupTotal || 0} 个）`);
+      if (r.groupError) toast(`群聊列表同步失败：${r.groupError}`, true);
       await renderChannels(host, { refreshStatusBar });
     } catch (err) {
       toast(err.message, true);
       btn.disabled = false;
       btn.textContent = '一键同步通讯录';
     }
+  });
+
+  document.getElementById('gpAdd')?.addEventListener('click', async () => {
+    try {
+      await api.post('/api/qq/groups', {
+        groupId: document.getElementById('gpId').value.trim(),
+        name: document.getElementById('gpName').value.trim(),
+        relation: document.getElementById('gpRel').value.trim(),
+      });
+      toast('群聊已保存');
+      await renderChannels(host, { refreshStatusBar });
+    } catch (err) { toast(err.message, true); }
+  });
+
+  host.querySelectorAll('.js-gp-wl').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const groupId = btn.dataset.gid;
+      const enabled = btn.dataset.enabled !== 'true';
+      btn.disabled = true;
+      try {
+        await api.post('/api/qq/groups/whitelist', { groupId, enabled });
+        toast(enabled ? `已把群 ${groupId} 加入白名单` : `已把群 ${groupId} 移出白名单`);
+        await renderChannels(host, { refreshStatusBar });
+      } catch (err) {
+        toast(err.message, true);
+        btn.disabled = false;
+      }
+    });
+  });
+
+  host.querySelectorAll('.js-gp-del').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      await api.post('/api/qq/groups/delete', { groupId: btn.dataset.gid });
+      toast('群聊已删除');
+      await renderChannels(host, { refreshStatusBar });
+    });
   });
 
   host.querySelectorAll('.js-ct-wl').forEach((btn) => {

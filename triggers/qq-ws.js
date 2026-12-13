@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { readOneBotTokens, snowLumaHomeCandidates } from '../tools/qq/snowluma-conn.js';
 import { shouldWakeConversation } from '../core/social-v2/index.js';
 import { ChatGuard } from '../core/social-v2/chat-guard.js';
@@ -107,8 +109,18 @@ export function parseOneBotMessage(rawMsg) {
   };
 }
 
+/** 把「被引用的话」拼到入站正文前面，让她看得到在回哪一句。 */
+export function formatQuotedPlain(quoted, plain) {
+  const text = String(plain || '').trim();
+  const qText = String(quoted?.text || '').trim();
+  if (!qText) return text;
+  const who = String(quoted?.sender || '对方').trim() || '对方';
+  const head = '[引用 ' + who + '：' + qText.slice(0, 120) + ']';
+  return text ? head + '\n' + text : head;
+}
+
 export class QqWsTrigger {
-  constructor({ getConfig, socialStore, waitQueue, memoryService, inboxStore = null, eventBus, logger, onOwnerCommand = null }) {
+  constructor({ getConfig, socialStore, waitQueue, memoryService, inboxStore = null, eventBus, logger, onOwnerCommand = null, mind = null, onebot = null }) {
     this.getConfig = getConfig;
     this.socialStore = socialStore;
     this.waitQueue = waitQueue;
@@ -117,6 +129,9 @@ export class QqWsTrigger {
     this.eventBus = eventBus;
     this.logger = logger;
     this.onOwnerCommand = onOwnerCommand;
+    this.mind = mind;
+    this.onebot = onebot;
+    this._quoteCache = new Map();
     this.ws = null;
     this.running = false;
     this.connected = false;
@@ -143,7 +158,7 @@ export class QqWsTrigger {
     this.heartbeatTimer = setInterval(() => {
       this.checkHeartbeat();
       this._ensureConnected();
-    }, 30_000);
+    }, 10_000);
     if (typeof this.heartbeatTimer.unref === 'function') this.heartbeatTimer.unref();
   }
 
@@ -307,7 +322,7 @@ export class QqWsTrigger {
       this.reconnectTimer = null;
       this._connect();
     }, jitter);
-    this.backoffMs = Math.min(30000, this.backoffMs * 2);
+    this.backoffMs = Math.min(10000, this.backoffMs * 2);
   }
 
   _connect() {
@@ -362,6 +377,51 @@ export class QqWsTrigger {
     }
   }
 
+  /**
+   * 把「这条消息引用的是哪一句」查出来：
+   *   1) 先查本地社交库（自己发过的、别人发过的都存了 messageId）；
+   *   2) 查不到再问 SnowLuma get_msg（负 message_id 也合法）。
+   * 查不到就返回 null，不影响正常收消息。
+   */
+  async _resolveQuoted(key, replyToMessageId) {
+    const id = String(replyToMessageId || '').trim();
+    if (!id) return null;
+    if (this._quoteCache.has(id)) return this._quoteCache.get(id);
+    let out = null;
+    try {
+      const st = this.socialStore?.get?.(key);
+      const pool = [...(st?.recentMessages || []), ...(st?.unread || [])];
+      const hit = pool.find((m) => String(m.messageId || '') === id);
+      if (hit) {
+        out = {
+          sender: hit.isSelf ? String(this.getConfig()?.selfName || '我') : String(hit.sender || '对方'),
+          text: String(hit.plain || hit.text || '').trim().slice(0, 120),
+        };
+      }
+    } catch {}
+    if (!out && this.onebot?.call) {
+      try {
+        const data = await this.onebot.call('get_msg', { message_id: Number.isFinite(Number(id)) ? Number(id) : id });
+        const segs = Array.isArray(data?.message) ? data.message : [];
+        const text = segs
+          .filter((seg) => seg && seg.type === 'text')
+          .map((seg) => String(seg.data?.text || ''))
+          .join('')
+          .trim() || String(data?.raw_message || '').trim();
+        const sender = String(data?.sender?.card || data?.sender?.nickname || data?.sender?.user_id || '对方');
+        if (text) out = { sender, text: text.slice(0, 120) };
+      } catch (err) {
+        this.logger?.warn?.('triggers', 'qq.quote.lookup.failed', { error: err?.message ?? String(err) });
+      }
+    }
+    if (!out) {
+      try { this.logger?.warn?.('triggers', 'qq.quote.unresolved', { replyToMessageId: id }); } catch {}
+    }
+    this._quoteCache.set(id, out);
+    if (this._quoteCache.size > 200) this._quoteCache.delete(this._quoteCache.keys().next().value);
+    return out;
+  }
+
   async _handleFrame(raw) {
     let ev;
     try { ev = JSON.parse(String(raw || '')); } catch { return; }
@@ -372,11 +432,34 @@ export class QqWsTrigger {
     }
     if (ev.post_type === 'notice' && ev.notice_type === 'notify' && ev.sub_type === 'poke') {
       if (String(ev.target_id) !== String(this.selfId)) return;
-      const key = ev.group_id ? `group:${ev.group_id}` : `private:${ev.user_id}`;
+      const cfgNow = this.getConfig();
+      const uid = String(ev.user_id || '');
+      const key = ev.group_id ? `group:${ev.group_id}` : `private:${uid}`;
+      let pokeSender = uid;
+      if (cfgNow.ownerQQ && uid === String(cfgNow.ownerQQ)) {
+        pokeSender = cfgNow.ownerName || '主人';
+      } else {
+        try {
+          const stNow = this.socialStore.get(key);
+          const mem = (stNow.activeMembers || []).find((m) => String(m.userId) === uid);
+          if (mem?.name) pokeSender = mem.name;
+        } catch {}
+        if (pokeSender === uid && this.socialStore?.file) {
+          try {
+            const cFile = path.join(path.dirname(this.socialStore.file), 'contacts.json');
+            if (fs.existsSync(cFile)) {
+              const rawC = JSON.parse(fs.readFileSync(cFile, 'utf8'));
+              const list = Array.isArray(rawC) ? rawC : (Array.isArray(rawC?.contacts) ? rawC.contacts : []);
+              const hit = list.find((c) => String(c?.uin) === uid);
+              if (hit?.name) pokeSender = String(hit.name);
+            }
+          } catch {}
+        }
+      }
       await this.ingestEvent({
         key,
-        userId: String(ev.user_id || ''),
-        sender: String(ev.user_id || ''),
+        userId: uid,
+        sender: pokeSender,
         plain: '[拍一拍]',
         isPoke: true,
         isAtSelf: true,
@@ -406,12 +489,16 @@ export class QqWsTrigger {
     const isOwnerUser = Boolean(cfg.ownerQQ && userId === String(cfg.ownerQQ));
     const sender = ev.sender?.card || ev.sender?.nickname || (isOwnerUser ? (cfg.ownerName || '主人') : userId);
     const isAtSelf = Boolean(this.selfId && parsed.atTargets.includes(String(this.selfId)));
+    // 引用：QQ 的 reply 段只给 id，正文得自己查（本地库优先，get_msg 兜底），否则她只能看到「[引用]」不知道在回哪句
+    const quoted = parsed.replyToMessageId ? await this._resolveQuoted(key, parsed.replyToMessageId) : null;
     await this.ingestEvent({
       key,
       userId,
       sender,
       messageId: String(ev.message_id || ''),
-      plain: parsed.plain || String(ev.raw_message || ''),
+      plain: formatQuotedPlain(quoted, parsed.plain || String(ev.raw_message || '')),
+      replyToText: quoted?.text || '',
+      replyToSender: quoted?.sender || '',
       images: parsed.images,
       files: parsed.files,
       records: parsed.records,
@@ -431,6 +518,11 @@ export class QqWsTrigger {
       hasMedia: Boolean(msg.images?.length || msg.files?.length || msg.records?.length),
     });
     this.waitQueue.notifyInbound(msg.key, item);
+    this.mind?.observeIncoming?.({
+      text: msg.plain,
+      source: (cfg.ownerQQ && msg.key === 'private:' + cfg.ownerQQ) ? 'owner' : (msg.key.startsWith('group:') ? 'group' : 'private'),
+      targetKey: msg.key,
+    });
     this.memoryService?.appendMessage({
       conversationKey: msg.key,
       speakerId: msg.userId,
@@ -479,9 +571,12 @@ export class QqWsTrigger {
       || (msg.records?.length && (!msg.plain || msg.plain === '[语音]'))
       || (msg.files?.length && String(msg.plain || '').startsWith('[文件:')),
     );
-    const senderLabel = (isOwner || msg.sender === msg.userId)
-      ? String(msg.sender || msg.userId || '对方')
-      : `${msg.sender}（${msg.userId}）`;
+    const isGroupMsg = String(msg.key || '').startsWith('group:');
+    const senderLabel = (isOwner && isGroupMsg)
+      ? `[主人] ${msg.sender || cfg.ownerName || '主人'}`
+      : ((isOwner || msg.sender === msg.userId)
+        ? String(msg.sender || msg.userId || '对方')
+        : `${msg.sender}（${msg.userId}）`);
     const audioHint = (msg.records?.length || hasAudioFile) && msg.messageId
       ? `（含语音/音频，可调 qq(action="transcribe_audio", messageId="${msg.messageId}") 转写）`
       : '';

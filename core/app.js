@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import { createPaths, ensureDataDirs } from './paths.js';
 import { readConfig, saveConfigPatch } from './config.js';
 import { createLogger } from './logger.js';
@@ -6,6 +7,7 @@ import { ensureSafetyBoundary } from './security/safety-policy.js';
 import { ApprovalStore } from './security/approvals.js';
 import { ensurePersonaCard } from './persona/index.js';
 import { MemoryService } from './memory/service.js';
+import { NotesStore } from './notes/store.js';
 import { SocialV2Store, WaitQueue, StickerLibrary, SlangRegistry } from './social-v2/index.js';
 import { InboxStore } from './inbox/store.js';
 import { SpillStore } from './brain/spill-store.js';
@@ -21,6 +23,7 @@ import { createBiliTool } from '../tools/bili/index.js';
 import { createQzoneTool } from '../tools/qzone/index.js';
 import { createMemoryTool } from '../tools/memory/index.js';
 import { createNotepadTool } from '../tools/notepad/index.js';
+import { createNotesTool } from '../tools/notes/index.js';
 import { createMediaTool } from '../tools/media/index.js';
 import { createWebTool } from '../tools/web/index.js';
 import { createTownTool } from '../tools/town/index.js';
@@ -32,6 +35,9 @@ import { OutboxQueue } from '../triggers/outbox.js';
 import { EventBus } from '../triggers/event-bus.js';
 import { QqWsTrigger } from '../triggers/qq-ws.js';
 import { LiteScheduler } from '../triggers/scheduler.js';
+import { AutonomyEngine } from './autonomy/engine.js';
+import { AutonomyStore } from './autonomy/store.js';
+import { MindEngine } from './mind/engine.js';
 
 export function createStellarLiteApp({ dataDir = '' } = {}) {
   const paths = ensureDataDirs(createPaths(dataDir));
@@ -65,7 +71,10 @@ export function createStellarLiteApp({ dataDir = '' } = {}) {
   ensurePersonaCard(paths, cfg.characterId || 'deepseek');
 
   const logger = createLogger(paths.logsDir);
+  const autonomyStore = new AutonomyStore({ stateDir: paths.stateDir });
   const memoryService = new MemoryService(paths, cfg, logger);
+  const notesStore = new NotesStore({ root: path.join(paths.dataDir, 'cetus-notes') });
+  const mind = new MindEngine({ paths, getConfig, logger, memoryService, notesStore });
   const socialStore = new SocialV2Store(paths.stateDir);
   const inboxStore = new InboxStore({ inboxDir: paths.inboxDir, logger, retentionDays: cfg.inbox?.retentionDays || 30 });
   const spillStore = new SpillStore({ stateDir: paths.stateDir });
@@ -111,6 +120,7 @@ export function createStellarLiteApp({ dataDir = '' } = {}) {
     spillStore,
     inboxStore,
     getEventBus: () => eventBus,
+    autonomyStore,
   });
 
   biliToolExec = createBiliTool({
@@ -144,6 +154,7 @@ export function createStellarLiteApp({ dataDir = '' } = {}) {
       qzone: qzoneToolExec,
       memory: createMemoryTool({ memoryService, getConfig, inboxStore }),
       notepad: createNotepadTool({ paths }),
+      notes: createNotesTool({ paths }),
       media: createMediaTool({ paths, getConfig, spillStore }),
       web: createWebTool({ getConfig }),
       town: createTownTool({ paths, getConfig, townApi, getBridge: () => townBridge }),
@@ -172,6 +183,7 @@ export function createStellarLiteApp({ dataDir = '' } = {}) {
     },
     isStopped: () => eventBus?.isStopped() || false,
     outboxPush: (entry) => outbox.push(entry),
+    mind,
   });
 
   const townBridge = createTownBridge({ getConfig, paths, agentLoop, inboxStore, logger });
@@ -207,8 +219,48 @@ export function createStellarLiteApp({ dataDir = '' } = {}) {
     });
     return String(resp.message?.content || '');
   };
+  mind.askDream = askDream;
 
   eventBus = new EventBus({ stateDir: paths.stateDir, agentLoop, logger });
+
+  const autonomy = new AutonomyEngine({
+    paths,
+    getConfig,
+    logger,
+    memoryService,
+    notesStore,
+    socialStore,
+    eventBus,
+    llmClient,
+    usageLedger,
+    mind,
+    store: autonomyStore,
+  });
+
+  // 自主时间与真实对话都通过这个钩子回到引擎：空白回合按“有没有有效产出”退避，真实回合立刻清零。
+  agentLoop.onTurnEnd = (info = {}) => {
+    try {
+      if (info.autonomySelf) {
+        const acted = typeof info.meaningfulToolCalls === 'number'
+          ? info.meaningfulToolCalls > 0
+          : Number(info.toolCalls) > 0;
+        autonomy.noteFreeOutcome({ acted });
+        if (acted && typeof mind?.noteFreeTurn === 'function') {
+          try {
+            mind.noteFreeTurn({
+              toolCalls: info.toolCalls,
+              successTools: info.successTools || [],
+              replyText: info.replyText || '',
+            });
+          } catch {}
+        }
+      } else {
+        autonomy.resetIdle({ reason: String(info.sessionKey || 'turn') });
+      }
+    } catch (err) {
+      logger.warn('autonomy', 'turn.hook.failed', { error: err?.message || String(err) });
+    }
+  };
 
   const executeApprovedAction = async (id, { decision = 'approve', by = 'owner', reason = '' } = {}) => {
     const dec = approvalsStore.decide(id, { decision, by, reason });
@@ -274,8 +326,8 @@ export function createStellarLiteApp({ dataDir = '' } = {}) {
     return { handled: false };
   };
 
-  const qqWs = new QqWsTrigger({ getConfig, socialStore, waitQueue, memoryService, inboxStore, eventBus, logger, onOwnerCommand });
-  const scheduler = new LiteScheduler({ paths, getConfig, eventBus, outbox, onebot, memoryService, inboxStore, biliTool: biliToolExec, rssStore, askDream, logger });
+  const qqWs = new QqWsTrigger({ getConfig, socialStore, waitQueue, memoryService, inboxStore, eventBus, logger, onOwnerCommand, mind, onebot });
+  const scheduler = new LiteScheduler({ paths, getConfig, eventBus, outbox, onebot, memoryService, inboxStore, biliTool: biliToolExec, rssStore, askDream, mind, logger });
 
   return {
     paths,
@@ -306,12 +358,16 @@ export function createStellarLiteApp({ dataDir = '' } = {}) {
     townBridge,
     townApi,
     eventBus,
+    autonomy,
+    mind,
     qqWs,
     scheduler,
     startBackground() {
       backgroundStarted = true;
       qqWs.start();
       scheduler.start();
+      mind.start();
+      autonomy.start();
       townBridge.start().catch((err) => logger.warn('town', 'town.bridge.start_failed', { error: err?.message || String(err) }));
       // DEP-1 启动自检：若可选依赖未落盘则记清晰提示日志，避免运行时无声降级
       const checkOptional = async () => {
@@ -336,6 +392,8 @@ export function createStellarLiteApp({ dataDir = '' } = {}) {
       backgroundStarted = false;
       qqWs.stop();
       scheduler.stop();
+      autonomy.stop();
+      mind.stop();
       townBridge.stop().catch(() => {});
       try { socialStore.flush(); } catch {}
       memoryService.close();

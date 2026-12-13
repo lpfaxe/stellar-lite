@@ -104,6 +104,7 @@ export class SocialV2Store {
         agentToken: crypto.randomBytes(16).toString('hex'),
         nextSeq: 1,
         readThroughSeq: 0,
+        lastIncomingAt: 0,
         lastAiReplyAt: 0,
         preSleepWaitSatisfied: false,
         preSleepWaitStartedAt: 0,
@@ -141,6 +142,8 @@ export class SocialV2Store {
       isPoke: Boolean(msg.isPoke),
       isOwner: Boolean(msg.isOwner),
       replyToMessageId: msg.replyToMessageId ? String(msg.replyToMessageId) : '',
+      replyToText: msg.replyToText ? String(msg.replyToText).slice(0, 200) : '',
+      replyToSender: msg.replyToSender ? String(msg.replyToSender).slice(0, 40) : '',
       hasMedia: Boolean(msg.hasMedia),
       images: Array.isArray(msg.images) ? msg.images.slice(0, 6) : [],
       files: Array.isArray(msg.files) ? msg.files.slice(0, 6) : [],
@@ -150,6 +153,7 @@ export class SocialV2Store {
     st.recentMessages.push(item);
     if (st.recentMessages.length > 60) st.recentMessages = st.recentMessages.slice(-60);
     if (!item.isSelf) {
+      st.lastIncomingAt = item.at;
       st.unread.push(item);
       if (st.unread.length > 80) st.unread = st.unread.slice(-80);
       if (item.userId) {

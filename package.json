@@ -1,14 +1,9 @@
 {
   "name": "stellar-lite",
-  "version": "0.1.0",
-  "private": false,
+  "version": "0.2.0",
+  "private": true,
   "license": "MIT",
   "description": "Stellar Lite — Model + Memory + Persona + Security Boundary + Unified Tools (QQ / Bilibili / QZone / Media / Web / Town) with standalone console.",
-  "homepage": "https://github.com/lpfaxe/stellar-lite#readme",
-  "repository": {
-    "type": "git",
-    "url": "https://github.com/lpfaxe/stellar-lite.git"
-  },
   "type": "module",
   "engines": {
     "node": ">=22.13.0"
@@ -18,16 +13,28 @@
     "console": "node index.js --console-only",
     "import:stellar": "node scripts/import-from-stellar.mjs",
     "test": "node scripts/test-all.mjs",
+    "test:maint": "node scripts/test-maint-handoff.mjs",
+    "maint:status": "node scripts/maint/sync.mjs status",
+    "maint:run": "node scripts/maint/sync.mjs pre-start",
     "service:status": "node scripts/service-ctl.mjs status",
     "service:start": "node scripts/service-ctl.mjs start",
     "service:stop": "node scripts/service-ctl.mjs stop",
     "service:restart": "node scripts/service-ctl.mjs restart",
     "service:install": "node scripts/service-ctl.mjs install-autostart",
-    "service:uninstall": "node scripts/service-ctl.mjs uninstall-autostart"
+    "service:uninstall": "node scripts/service-ctl.mjs uninstall-autostart",
+    "maint:push": "node scripts/maint/sync.mjs push",
+    "maint:pull": "node scripts/maint/sync.mjs pull",
+    "maint:deploy": "node scripts/maint/deploy-server.mjs",
+    "deploy:ecs": "node scripts/deploy-ecs.mjs",
+    "cloud:backup": "node scripts/cloud-backup.mjs",
+    "cloud:backup:force": "node scripts/cloud-backup.mjs --force"
   },
   "optionalDependencies": {
     "@resvg/resvg-js": "^2.6.2",
     "js-yaml": "^4.3.2",
     "pdfjs-dist": "^4.10.38"
+  },
+  "dependencies": {
+    "ssh2": "^1.17.0"
   }
 }

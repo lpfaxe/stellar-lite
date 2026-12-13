@@ -68,6 +68,13 @@ export async function renderOverview(host, { refreshStatusBar, openPage, isDevMo
 
   const inboxPending = Number(status.inbox?.pending || 0) + Number(status.inbox?.needsReview || 0);
   const qqOnline = Boolean(status.qq?.loggedIn && status.qq?.wsConnected);
+  const town = status.town || null;
+  const townBadge = town?.running
+    ? (town.connected ? `自动答回合 · 已答 ${esc(town.answered || 0)} 轮` : '连接中')
+    : (town?.enabled ? '自动答回合未跑' : '自动答回合已关');
+  const townDesc = town?.townName
+    ? `${esc(town.townName)}${town.lastTurn ? ` · 最近回合 ${esc(town.lastTurn.kind || '')}${town.lastTurnAt ? ` (${fmtTime(town.lastTurnAt)})` : ''}` : ' · 点击查看位置、聊天、鲸遇与地图'}`
+    : '查看 Cetus 在鱼缸岛的位置、串门聊天、鲸遇与周边地图';
 
   if (!devMode) {
     const userEfforts = [
@@ -112,6 +119,10 @@ export async function renderOverview(host, { refreshStatusBar, openPage, isDevMo
           <b>连接与工具大类</b>
           <span class="muted">B站扫码、通道状态与分层能力总览</span>
         </button>
+        <button type="button" class="quick-tile js-go-page" data-target="town">
+          <b>鱼缸小镇 <span class="tag">${townBadge}</span></b>
+          <span class="muted">${townDesc}</span>
+        </button>
       </section>
 
       <section class="grid-2">
@@ -141,6 +152,7 @@ export async function renderOverview(host, { refreshStatusBar, openPage, isDevMo
           </div>
           <div class="list">
             <div class="list-item"><span>QQ 通道</span><b>${qqOnline ? '在线正常' : '离线 / 待连'}</b></div>
+            <div class="list-item"><span>鱼缸小镇</span><b>${town?.running ? `运行中（已答 ${esc(town.answered || 0)} 轮）` : '桥接未开启'}</b></div>
             <div class="list-item"><span>工具系统</span><b>不设上限 · 常用列 ${esc(toolsRes.frequentCount || 7)} / ${esc(toolsRes.totalTools || 11)}</b></div>
           </div>
           <div class="row" style="margin-top:12px;justify-content:flex-end">

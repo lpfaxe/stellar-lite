@@ -1,3 +1,16 @@
+// 联网搜索与网页抓取。
+//
+// 2026-12-12 起 provider 顺序对齐原版 Stellar：**DeepSeek 搜索接口 → AnySearch → Bing**。
+// 依据是原版实测的 10 道题（5 道时效 + 5 道「当前状态」）：DeepSeek 的
+// `POST https://api.deepseek.com/v1/tools/search` 5/5 命中、平均 0.44s，摘要常常就是答案句；
+// 同题 AnySearch 只中 2/5、平均 1.5s。所以 DeepSeek 优先，AnySearch 留作第一兜底（另一套索引）。
+//
+// 凭据解析顺序：config.json 的 model.apiKey → STELLAR_LITE_API_KEY / DEEPSEEK_API_KEY 环境变量
+// → DSH 的 `$DSH_HOME/.credentials.yaml`（Records 页写入的 key）。
+// key 只发往校验过的 HTTPS 端点，绝不进日志、错误信息或返回值。
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { safeFetch, safePostJson } from '../../core/security/safe-fetch.js';
 
 function decodeEntities(text) {
@@ -164,6 +177,107 @@ async function searchBing(query, limit) {
   return { provider: 'bing-html', results: parseBingHtml(htmlRes.body, limit) };
 }
 
+// ——— 检索词归一化：同一句话的不同问法（带不带「请问」「？」）应该得到同一批结果 ———
+// 只做保守改写：英文/数字/引号里的实体一个都不动，改坏了也只是少几个词，不会把词弄错。
+export function normalizeQuery(input, now = new Date()) {
+  const raw = String(input ?? '')
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!raw) return '';
+  const y = now.getFullYear();
+  const m = now.getMonth() + 1;
+  const q = raw
+    .replace(/^(请问|想问一下|想问下|我想知道|求问|麻烦问一下)[，,：:\s]*/u, '')
+    .replace(/[？！。；，、（）【】「」“”]/gu, ' ')
+    .replace(/(是谁|是什么|是哪天|有哪些|是第几卷|分别是|是哪个|叫什么名字)/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/[?？!！。]+$/u, '')
+    .replace(/[吗呢呀啊]+$/u, '')
+    .trim()
+    // 「本月」这种相对时间在索引里对不上：换成 2026年12月 才有结果。
+    .replace(/本月|这个月/gu, `${y}年${m}月`)
+    .replace(/今年/gu, `${y}年`)
+    .replace(/去年/gu, `${y - 1}年`);
+  return q.replace(/\s+/g, ' ').trim().slice(0, 100);
+}
+
+// ——— 凭据：config → 环境变量 → DSH 凭据文件 ———
+export function resolveDshHome() {
+  return process.env.DSH_HOME || path.join(os.homedir(), '.dsh');
+}
+
+/**
+ * 从 DSH 的凭据文件里取 key（只按名字取，绝不遍历其它凭据）。
+ * 旧结构：`refs: { <名称>: <明文> }`；DSH 0.2.x：`records: { <id>: { payload: { token } } }`。
+ * 这里用最小正则解析，不引入 YAML 依赖；解析失败就当没有。
+ */
+export function readDshCredential(ref) {
+  const name = String(ref ?? '').trim();
+  if (!name) return '';
+  try {
+    const file = path.join(resolveDshHome(), '.credentials.yaml');
+    if (!fs.existsSync(file)) return '';
+    const text = fs.readFileSync(file, 'utf8');
+    const esc = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const legacy = new RegExp(`^[ \\t]+${esc}:\\s*["']?([^\\s"']+)["']?\\s*$`, 'm').exec(text);
+    if (legacy && legacy[1]) return legacy[1];
+    const block = new RegExp(`^[ \\t]+${esc}:\\s*$`, 'm').exec(text);
+    if (!block) return '';
+    const rest = text.slice(block.index + block[0].length).split('\n');
+    let baseIndent = null;
+    for (const line of rest) {
+      if (!line.trim()) continue;
+      const indent = (line.match(/^[ \t]*/) || [''])[0].length;
+      if (baseIndent === null) baseIndent = indent;
+      if (indent < baseIndent) break;
+      const token = /^[ \t]*token:\s*["']?([^\s"']+)["']?\s*$/.exec(line);
+      if (token && token[1]) return token[1];
+    }
+  } catch { /* 没凭据文件就是没 key，保持静默 */ }
+  return '';
+}
+
+/** 解析搜索用 key；返回 { key, source }，key 只在这里出现。 */
+export function resolveSearchApiKey(cfg) {
+  const fromCfg = String(cfg?.model?.apiKey || '').trim();
+  if (fromCfg) return { key: fromCfg, source: 'config' };
+  const fromEnv = String(process.env.STELLAR_LITE_API_KEY || process.env.DEEPSEEK_API_KEY || '').trim();
+  if (fromEnv) return { key: fromEnv, source: 'env' };
+  const fromDsh = readDshCredential(process.env.DEEPSEEK_API_KEY_REF || 'DEEPSEEK_API_KEY')
+    || readDshCredential('deepseek-account-platform/default');
+  if (fromDsh) return { key: fromDsh, source: 'dsh-credentials' };
+  return { key: '', source: 'none' };
+}
+
+// ——— 结果缓存：5 分钟 / 64 条。同一个人反复问同一件事时不必再打接口 ———
+const SEARCH_CACHE_TTL_MS = 5 * 60 * 1000;
+const SEARCH_CACHE_MAX = 64;
+const searchCache = new Map();
+
+export function clearSearchCache() {
+  searchCache.clear();
+}
+
+function cacheGet(key) {
+  const hit = searchCache.get(key);
+  if (!hit) return null;
+  if (Date.now() - hit.at > SEARCH_CACHE_TTL_MS) {
+    searchCache.delete(key);
+    return null;
+  }
+  return hit.value;
+}
+
+function cacheSet(key, value) {
+  if (searchCache.size >= SEARCH_CACHE_MAX) {
+    const oldest = [...searchCache.entries()].sort((a, b) => a[1].at - b[1].at).slice(0, Math.ceil(SEARCH_CACHE_MAX / 4));
+    for (const [k] of oldest) searchCache.delete(k);
+  }
+  searchCache.set(key, { at: Date.now(), value });
+}
+
 export function createWebTool({ getConfig = null } = {}) {
   return async function executeWeb(args = {}) {
     const act = String(args.action || '').trim().toLowerCase();
@@ -181,53 +295,80 @@ export function createWebTool({ getConfig = null } = {}) {
     }
 
     if (act === 'search') {
-      const q = String(args.query || args.q || '').trim();
-      if (!q) throw new Error('web search 需要 query');
+      const rawQuery = String(args.query || args.q || '').trim();
+      if (!rawQuery) throw new Error('web search 需要 query');
       const limit = Math.max(1, Math.min(10, Number(args.limit) || 6));
       const cfg = typeof getConfig === 'function' ? getConfig() : {};
-      const apiKey = String(cfg?.model?.apiKey || process.env.STELLAR_LITE_API_KEY || process.env.DEEPSEEK_API_KEY || '').trim();
+      const wanted = ['deepseek-api', 'anysearch', 'bing', 'auto'].includes(String(args.provider || '').trim())
+        ? String(args.provider).trim()
+        : 'auto';
 
+      // 先收成检索词再进缓存：同一句话的不同问法应该命中同一条缓存。
+      const q = args.rawQuery === true ? rawQuery : normalizeQuery(rawQuery);
+      if (!q) throw new Error('查询词为空');
+      const cacheKey = `${wanted}|${q}|${limit}`;
+      const cached = cacheGet(cacheKey);
+      if (cached) return { ...cached, query_raw: rawQuery, cached: true };
+
+      const { key: apiKey, source: keySource } = resolveSearchApiKey(cfg);
       const failures = [];
       let provider = '';
       let results = null;
+      let fallbackFrom = '';
 
-      try {
-        const list = await searchAnySearch(q, limit);
-        if (list.length) { provider = 'anysearch'; results = list; }
-      } catch (err) {
-        failures.push(`AnySearch: ${err?.message ?? err}`);
-      }
-
-      if (!results && apiKey) {
+      const tryDeepSeek = async () => {
         try {
           const list = await searchDeepSeekApi(q, limit, apiKey);
           if (list.length) { provider = 'deepseek-api'; results = list; }
+          else failures.push('DeepSeekSearch: 0 条');
         } catch (err) {
           failures.push(`DeepSeekSearch: ${err?.message ?? err}`);
         }
-      }
-
-      if (!results) {
+      };
+      const tryAnySearch = async () => {
+        try {
+          const list = await searchAnySearch(q, limit);
+          if (list.length) { provider = 'anysearch'; results = list; }
+          else failures.push('AnySearch: 0 条');
+        } catch (err) {
+          failures.push(`AnySearch: ${err?.message ?? err}`);
+        }
+      };
+      const tryBing = async () => {
         try {
           const b = await searchBing(q, limit);
           provider = b.provider;
-          results = b.results;
+          results = b.results && b.results.length ? b.results : null;
+          if (!results) failures.push('Bing: 0 条');
         } catch (err) {
           failures.push(`Bing: ${err?.message ?? err}`);
         }
+      };
+
+      // auto：官方接口优先（最快最准），AnySearch 兜底，Bing 最后。
+      if (wanted === 'deepseek-api' || wanted === 'auto') {
+        if (apiKey) await tryDeepSeek();
+        else failures.push('DeepSeekSearch: 无可用 Key');
+        if (!results && wanted === 'auto') fallbackFrom = 'deepseek-api';
+      }
+      if (!results && (wanted === 'anysearch' || wanted === 'auto')) await tryAnySearch();
+      if (!results && (wanted === 'bing' || wanted === 'auto')) await tryBing();
+
+      if (!results || !results.length) {
+        throw new Error(`联网搜索失败：${failures.join('；') || '没有可用 provider'}`);
       }
 
-      if (!results) {
-        throw new Error(`联网搜索失败：${failures.join('；')}`);
-      }
-
-      return {
+      const payload = {
         query: q,
+        query_raw: rawQuery,
         provider,
         count: results.length,
         results,
-        ...(results.length === 0 ? { note: '未检索到有效条目，可换关键词重试；若连续为空请勿重复硬搜' } : {}),
+        ...(fallbackFrom && provider !== fallbackFrom ? { fallbackFrom } : {}),
+        ...(keySource === 'none' ? { note: '未找到 DeepSeek Key，已用备用搜索源' } : {}),
       };
+      cacheSet(cacheKey, payload);
+      return payload;
     }
 
     throw new Error(`未知 web 动作：${act}`);

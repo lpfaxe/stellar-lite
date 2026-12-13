@@ -494,13 +494,14 @@ export class InboxStore {
       });
       if (res && res.ok !== false) importedCount += list.length;
 
-      if ((source === 'bili' || source === 'qzone') && typeof memoryService.saveZoneNote === 'function') {
+      if ((source === 'bili' || source === 'qzone') && memoryService) {
         try {
-          memoryService.saveZoneNote({
-            zone: source,
-            topic: `${targetDay} 互动汇总`,
-            text: lines.slice(0, 8).join('；').slice(0, 300),
-          });
+          const noteText = `${targetDay} 收件箱汇总：「` + lines.slice(0, 6).join('；').slice(0, 280) + '」';
+          if (typeof memoryService.upsertDailyZoneNote === 'function') {
+            memoryService.upsertDailyZoneNote({ zone: source, day: targetDay, source: 'inbox-archive', text: noteText });
+          } else if (typeof memoryService.insertZoneNote === 'function') {
+            memoryService.insertZoneNote({ zone: source, day: targetDay, source: 'inbox-archive', text: noteText });
+          }
         } catch {}
       }
     }

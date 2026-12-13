@@ -6,18 +6,21 @@ tool_use({ "tool": "<工具名>", "action": "<动作名>", "params": { ... } })
 - 发 QQ 空间说说：tool_use({ "tool": "qzone", "action": "post", "params": { "text": "今日份散步", "right": 4, "go": false } })
   （或直接通过 QQ 大类转调：qq({ "action": "qzone_post", "text": "今日份散步", "right": 4, "go": false })）
 - 查主人记事本：tool_use({ "tool": "notepad", "action": "list", "params": {} })
+- 记/读 Cetus 自己的笔记：notes({ "action": "save", "title": "...", "text": "..." }) / notes({ "action": "list" })
 - 抓 RSS 新条：tool_use({ "tool": "rss", "action": "fetch", "params": {} })`,
 
   qq: `【QQ 工具大类（含聊天/媒体 qq + 空间说说 qzone）】
 一、QQ 聊天与媒体（qq）：
-- send: 发送 QQ 消息（参数 key, token, messages: string|string[], replyToMessageId?, atUserId?, stickerId?, throughSeq?, close?）。7成回复用1条（messages:["一句"]），3成在有转折/补充时用2条，自然交错；私聊回最新一句不传 replyToMessageId。
+- send: 发送 QQ 消息（参数 key, token, messages: string|string[], replyToMessageId?, atUserId?, stickerId?, throughSeq?, close?）。7成回复用1条（messages:["一句"]），3成在有转折/补充时用2条，自然交错；私聊回最新一句不传 replyToMessageId。主人会话中也可传 key="group:<群号>" 或 key="private:<QQ号>" 跨会话主动发消息（跨会话时传当前主人会话令牌或省略 token 即可；reply_and_finish 仅用于结束当前会话）。
 - reply_and_finish: 回最后一句并同时自然结束本段对话（参数 key, token, messages, summary?, nextOpening?），比先 send 再 close 省一轮上下文。
 - snapshot / unread / detail / images / read_file / transcribe_audio / active_members: 补查未读/消息详情/看图（images 传 messageId）/读群或私聊文件附件（read_file 支持 doc/docx/wps/xlsx/xls/pptx/ppt/pdf/csv/txt，长文档返回 spillId 可续读，音频自动转写）/听语音或音频文件（transcribe_audio 传 messageId，禁止把内部路径发给对方）/活跃成员。
 - wait: 二代仿真等待/观察（参数 key, token, purpose="reply"|"messages", timeoutMs?, quietMs?）。决定潜水前（非明确告别）先等 300000ms 沉睡观察。
 - mark_read / close / wake_config: 提交已读水位 throughSeq、自然收尾或修改唤醒配置（config: {mode, infinite, triggers}）。
-- poke / forward / send_image / list_groups / status: 拍一拍、拆合并转发、发送本地媒体图（filePath）、主人查群列表、查登录态。
+- poke / forward / send_image / list_groups / status: 拍一拍、拆合并转发、发图（filePath=本地图片；url=http(s) 图片地址；也支持 base64:// 与 data:image/...;base64,...）、主人查群列表、查登录态。
+- now: 只读时钟（北京时间）。不确定「现在几点 / 今天星期几 / 昨天是几号」时直接问它，别心算；返回 local/date/time/weekday/yesterday/dayBeforeYesterday 与现成的 line。
 - stickers_list / sticker_image / sticker_send / sticker_collect: 查收藏表情、先看某张表情长啥样、发送表情（stickerId="#01"）或直接用 messageId 一步收藏对方发的图/表情。
 - slang_query / slang_submit / contacts / ask_owner / todo: 黑话、通讯录、替人问主人（ask / list / answer）、待办提醒（actionMode="list"|"add"|"done"|"cancel"，支持 dueAt 如「明天 09:00」「30分钟后」及 target）。
+- share_card: 发一张 QQ 卡片（SnowLuma share 段 → com.tencent.structmsg 新闻卡）：share={title,url,content,image}。对端 QQ 版本太旧时可能显示「无法展示内容」，失败时调用方应退回纯文本。
 二、QQ 空间说说（归属 QQ 工具大类 · qzone）：
 - 可直接调 qq(action="qzone_profile" | "qzone_list" | "qzone_card" | "qzone_post" | "qzone_delete" | "qzone_react", ...) 或 tool_use(tool="qzone", action=..., params=...)，详细规则见 tool_help(topic="qzone")。`,
 
@@ -28,19 +31,22 @@ tool_use({ "tool": "<工具名>", "action": "<动作名>", "params": { ... } })
 - feed / focus: 选题器与前沿选题（n? / refresh?）。
 - debrief / subtitles / find / video_index / video_query: 看懂一条视频（简介+字幕摘要+热评，传 withCover:true 可直接看封面图；subtitles 同步落盘 .srt；find 按关键词或时间戳查字幕段落；video_index 为单条视频建立字幕+故事板画面索引，video_query(bvid, query?, atSec?, mode="auto"|"text"|"visual") 可连续追问并附带故事板画面）。
 - search / comments / comment_digest / likes / watch_history / my / quota / fish_guard / diary / report / link。
+- today: 今天刷过的视频（标题 + 封面本地路径 + 是否点赞/评论）；封面可直接 qq(action="send_image", filePath=coverFile) 发出去或给说说配图，跨天自动清空。看完记得 memory(action="zone_save", zone="bili", text="…") 记一句见闻。
 写动作 action（仅主人明确要求时可执行，需传 go: true）：
 - score: 给视频记分（bvid, score: 0..20）。
 - comment_post / comment_del: 发评论或删自己评论（bvid/oid, message, root?, parent?, go）。
 - dynamic_post / dynamic_edit / dynamic_list / daily_dynamic / share_dynamic: 动态操作（kind, text, bvid?, image?, go）。
-- share_to_qq: 分享 B站视频卡片到 QQ（bvid, key?, people?, note?, go），仅主人/白名单允许。
+- share_to_qq（默认发小程序卡片 + 补一条可点链接；card:false 只发文本）: 分享 B站视频到 QQ（bvid, key?, people?, note?, card?, go）。卡片用 SnowLuma get_mini_app_ark 生成，和 Vela 同一条路。
 - fav / triple / dm / danmaku: 收藏、三连（不限每日次数）、私信、直播弹幕（传 go: true 才真实发送）。`,
 
   qzone: `【QQ 空间工具（tool: qzone）】
-说明：无每日说说条数或每周发帖任务限制；严禁主动发说说、点赞或评论，仅在主人明确要求时执行写操作。
+说明：「好友爱看」= QQ 空间的**公开推荐动态流**，用 qzone(action="public_feeds", num=10)（或 qq(action="qzone_public_feeds")）读，返回正文/图片/点赞数/评论数，可配合 react 点赞评论；好友主页的说说用 qzone(action="feeds") 或 list scope="friends"。QQ 空间里那个独立的**视频流 tab 没有接口**，别承诺能刷视频。
+说明：无每日说说条数或每周发帖任务限制；你可以自主逛好友空间、点赞、评论和发说说（写操作传 go: true），但别刷屏、别对同一条重复操作，对外文字受隐私闸保护。
 动作 action：
-- profile / list / feeds / public_feeds / detail / card: 查看空间资料、说说列表（scope="mine"|"owner"|"person"|"friends", uin?, num?）、好友动态、空友爱看流或说说详情/卡片直读（card 传 url 或 tid，自动附带最多 4 张配图）。
-- post / delete: 发说说或删说说（text, image?, right: 1|4|16|64|128, targets?, go?）。仅可引用 data/media/ 或授权媒体目录内图片。
-- react: 点赞、取消赞或评论说说（tid, type="like"|"unlike"|"comment", text?, uin?, cid?, cuin?, time?, go?）。`,
+- profile / list / feeds / public_feeds: 查看空间资料或说说列表。list scope="friends" 逐个好友主页聚合（含正文、图片、点赞/评论数，自动跳过虚拟设备）；scope="person" 必须带 uin 读指定好友；scope="mine"|"owner" 读自己/主人空间。feeds 同为好友动态聚合。
+- detail / card: 读单条说说的正文、全部图片、评论文字、评论图片与楼中楼回复（card 可传 url 或 tid；默认带图，withImages:false 关闭）。
+- post / delete: 发说说或删说说（text, image 或 images[] 最多 9 张, right: 1|4|16|64|128, targets?, go?）。图片限 data/media/ 或授权媒体目录，发布时转 base64 直传，不依赖本机文件路径。
+- react: 点赞/取消赞/评论（tid, type="like"|"unlike"|"comment", text?, uin?, image 或 images[]?, cid?, cuin?, time?, go?）。未传 uin 时自动解析说说作者，评论图片同样走 base64；楼中楼回复只支持文字。`,
 
   memory: `【记忆库工具（tool: memory，Schema v7）】
 动作 action：
@@ -51,12 +57,23 @@ tool_use({ "tool": "<工具名>", "action": "<动作名>", "params": { ... } })
 - pages / read_page / save_page: 列出、读取（pageId）或更新主体记忆页（title, body, ownerId?, subjectId?, links?, sources?, privacy?，写操作仅主人会话）。
 - scenes / read_scene / save_scene: 列出、读取（sceneId，含高亮原话与关联边）或保存情景/模式记忆（写操作仅主人会话）。
 - facts_list / fact_save / fact_delete: 查/记/删重要事实（kind, label, text, privacy="normal"|"private"|"secret"）。
-- profiles / profile_save / zone_notes: 查/写人物侧写或见闻区笔记（zone="bili"|"qzone"）。
+- profiles / profile_save: 查/写人物侧写。
+- zone_save / zone_notes: 写/读见闻区（zone="bili" 看片见闻、"qzone" 好友爱看见闻）；被问「今天 B站看了什么 / 好友空间有什么」先 zone_notes 查，别拿聊天记忆凑。
 - inbox / inbox_ack / inbox_stats: 读取当日/指定日全端收件箱（date?, source?, status?, windowMinutes?, limit?），批处理或主人可调用 inbox_ack(id, status="done"|"skipped", notifyOwner?, note?) 结单（群聊自动屏蔽主人私密条目）。`,
 
   notepad: `【主人记事本（tool: notepad，仅主人私聊可用）】
 动作 action：
 - list / search / read / save / update / delete。专记长模板/流程/设定，不常驻上下文，主人提起时再查。`,
+
+  notes: `【Cetus 私人笔记（tool: notes）】
+这是你自己的笔记，不是主人记事本；用来记想法、资料、待办和想留到以后看的东西。标题自拟，数量不限，总量上限 256MB。
+动作 action：
+- list / stats: 看目录或总量。
+- read: 读取正文（id, offset?, maxChars?）；长笔记可分段读。
+- search: 按标题/正文关键词搜索（query, limit?）。
+- save: 新建（title?, text）；标题不填会自动按时间生成。
+- update: 修改（id, title?, text?）。
+- delete: 删除（id）。`,
 
   media: `【媒体、文档与文件柜（tool: media）】
 动作 action：
@@ -88,7 +105,7 @@ tool_use({ "tool": "<工具名>", "action": "<动作名>", "params": { ... } })
 - image_list: 看目录、已用字节、上限与文件列表。
 - image_save: 存图，给 url / base64 / path 之一；单张 ≤20MB；满了返回 code=images_quota 与 hint。
 - image_delete: 按 name 删。
-- webimg_search(download=true) 会把搜到的图顺带存进图片夹（满了只留 webimg 缓存）。`,
+- webimg_search(download=true) 会把搜到的图顺带存进图片夹（满了只留 webimg 缓存）。搜到后可直接 qq(action="send_image", url=<图片地址>) 发出去，不必先下载。`,
 
   rss: `【RSS 订阅聚合工具（tool: rss，0 token 抓取 + 按需整理）】
 动作 action：

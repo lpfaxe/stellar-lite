@@ -2,10 +2,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { sendJson, readJsonBody } from '../http-util.js';
 import { atomicWriteJson } from '../../core/config.js';
-import { mergeContacts, normalizeFriends, toggleAllowPrivate } from '../../tools/qq/contacts.js';
+import { mergeContacts, mergeGroups, normalizeFriends, normalizeGroups, toggleAllowGroup, toggleAllowPrivate } from '../../tools/qq/contacts.js';
 import { listCabinetNames, saveToCabinet, CABINET_INDEX } from '../../tools/media/file-cabinet.js';
 import { assertPathInside } from '../../core/security/guards.js';
 import { cancelBiliQrLogin, pollBiliQrLogin, startBiliQrLogin, verifyBiliAccount } from '../../tools/bili/qr-login.js';
+import { listToday, localDay, poolRoot } from '../../tools/bili/watch-pool.mjs';
+import { listToday as listSeenToday, localDay as seenDay, poolRoot as seenPoolRoot } from '../../tools/qzone/seen-pool.mjs';
 import {
   findQqExecutable,
   getSnowLumaSnapshot,
@@ -22,10 +24,34 @@ function readJson(file, fallback) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return fallback; }
 }
 
+function readContactsStore(file) {
+  const cur = readJson(file, { contacts: [], groups: [] });
+  if (Array.isArray(cur)) {
+    return { contacts: cur.filter((c) => c && String(c.uin || '').trim()), groups: [], syncedAt: 0 };
+  }
+  const contacts = Array.isArray(cur?.contacts) ? cur.contacts.filter((c) => c && String(c.uin || '').trim()) : [];
+  const groups = Array.isArray(cur?.groups)
+    ? cur.groups
+        .map((g) => {
+          const gid = String(g?.groupId ?? g?.group_id ?? g?.uin ?? '').trim();
+          return gid ? { ...g, groupId: gid } : null;
+        })
+        .filter(Boolean)
+    : [];
+  return { contacts, groups, syncedAt: Number(cur?.syncedAt) || 0 };
+}
+
 function readContacts(file) {
-  const cur = readJson(file, { contacts: [] });
-  const list = Array.isArray(cur) ? cur : (cur.contacts || []);
-  return Array.isArray(list) ? list.filter((c) => c && String(c.uin || '').trim()) : [];
+  return readContactsStore(file).contacts;
+}
+
+function writeContactsStore(file, store, backupsDir) {
+  const payload = {
+    contacts: Array.isArray(store?.contacts) ? store.contacts : [],
+    groups: Array.isArray(store?.groups) ? store.groups : [],
+  };
+  if (store?.syncedAt) payload.syncedAt = store.syncedAt;
+  atomicWriteJson(file, payload, { backupsDir });
 }
 
 function whitelistOf(cfg) {
@@ -33,6 +59,7 @@ function whitelistOf(cfg) {
   return {
     allowAllWhenEmpty: Boolean(qq.allowAllWhenEmpty),
     allowPrivates: Array.isArray(qq.allowPrivates) ? qq.allowPrivates.map((v) => String(v)) : [],
+    allowGroups: Array.isArray(qq.allowGroups) ? qq.allowGroups.map((v) => String(v)) : [],
     ownerQQ: String(cfg?.ownerQQ || ''),
   };
 }
@@ -80,7 +107,7 @@ export async function handleChannelsRoutes({ req, res, url, app, auth }) {
   }
 
   if (url.pathname === '/api/qq/summary' && req.method === 'GET') {
-    const contacts = readContacts(path.join(paths.stateDir, 'contacts.json'));
+    const store = readContactsStore(path.join(paths.stateDir, 'contacts.json'));
     const todos = readJson(path.join(paths.stateDir, 'todos.json'), { items: [] });
     return sendJson(res, 200, {
       ok: true,
@@ -93,7 +120,8 @@ export async function handleChannelsRoutes({ req, res, url, app, auth }) {
       })),
       stickersCount: stickers.list().length,
       slangCount: slang.query('').length,
-      contacts,
+      contacts: store.contacts,
+      groups: store.groups,
       whitelist: whitelistOf(getConfig()),
       todos: todos.items || [],
     });
@@ -128,14 +156,13 @@ export async function handleChannelsRoutes({ req, res, url, app, auth }) {
     if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
     const body = await readJsonBody(req);
     const file = path.join(paths.stateDir, 'contacts.json');
-    const cur = readJson(file, { contacts: [] });
-    const list = Array.isArray(cur) ? cur : (cur.contacts || []);
+    const store = readContactsStore(file);
     const uin = String(body.uin || '').trim();
     if (!/^\d{4,15}$/.test(uin)) return sendJson(res, 400, { ok: false, message: '请输入合法 QQ 号' });
-    const next = list.filter((c) => String(c.uin) !== uin);
+    const next = store.contacts.filter((c) => String(c.uin) !== uin);
     next.unshift({ uin, name: String(body.name || uin).slice(0, 40), relation: String(body.relation || '好友').slice(0, 20), allowPrivate: Boolean(body.allowPrivate) });
-    atomicWriteJson(file, { contacts: next }, { backupsDir: paths.editBackupsDir });
-    return sendJson(res, 200, { ok: true, contacts: next });
+    writeContactsStore(file, { ...store, contacts: next }, paths.editBackupsDir);
+    return sendJson(res, 200, { ok: true, contacts: next, groups: store.groups });
   }
 
   if (url.pathname === '/api/qq/contacts/delete' && req.method === 'POST') {
@@ -143,19 +170,18 @@ export async function handleChannelsRoutes({ req, res, url, app, auth }) {
     const body = await readJsonBody(req);
     const uin = String(body.uin || '').trim();
     const file = path.join(paths.stateDir, 'contacts.json');
-    const cur = readJson(file, { contacts: [] });
-    const list = Array.isArray(cur) ? cur : (cur.contacts || []);
-    const next = list.filter((c) => String(c.uin) !== uin);
-    atomicWriteJson(file, { contacts: next }, { backupsDir: paths.editBackupsDir });
-    return sendJson(res, 200, { ok: true, contacts: next });
+    const store = readContactsStore(file);
+    const next = store.contacts.filter((c) => String(c.uin) !== uin);
+    writeContactsStore(file, { ...store, contacts: next }, paths.editBackupsDir);
+    return sendJson(res, 200, { ok: true, contacts: next, groups: store.groups });
   }
 
   if (url.pathname === '/api/qq/contacts/sync' && req.method === 'POST') {
     if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
     const file = path.join(paths.stateDir, 'contacts.json');
-    let raw;
+    let rawFriends;
     try {
-      raw = await onebot.getFriendList();
+      rawFriends = await onebot.getFriendList();
     } catch (err) {
       app.logger.audit('qq.contacts_sync_failed', { error: String(err?.message || err).slice(0, 200) });
       return sendJson(res, 502, {
@@ -165,11 +191,41 @@ export async function handleChannelsRoutes({ req, res, url, app, auth }) {
         hint: '确认 SnowLuma 已登录、3002 端口可访问，再点一次「一键同步通讯录」；这一步只读，不会给任何人发消息。',
       });
     }
-    const normalized = normalizeFriends(raw);
-    const merged = mergeContacts(readContacts(file), normalized.friends, { allowPrivates: whitelistOf(getConfig()).allowPrivates });
+    let rawGroups = [];
+    let groupError = '';
+    if (typeof onebot.getGroupList === 'function') {
+      try {
+        rawGroups = await onebot.getGroupList();
+      } catch (err) {
+        groupError = String(err?.message || err).slice(0, 200);
+        app.logger.audit('qq.groups_sync_failed', { error: groupError });
+      }
+    }
+    const store = readContactsStore(file);
+    const wl = whitelistOf(getConfig());
+    const normalized = normalizeFriends(rawFriends);
+    const merged = mergeContacts(store.contacts, normalized.friends, { allowPrivates: wl.allowPrivates });
+
+    let mergedGroups = { groups: store.groups, added: 0, updated: 0, unchanged: store.groups.length };
+    let groupSkipped = 0;
+    if (!groupError) {
+      const normalizedGroups = normalizeGroups(rawGroups);
+      groupSkipped = normalizedGroups.skipped;
+      mergedGroups = mergeGroups(store.groups, normalizedGroups.groups, { allowGroups: wl.allowGroups });
+    }
+
     const syncedAt = Date.now();
-    atomicWriteJson(file, { contacts: merged.contacts, syncedAt }, { backupsDir: paths.editBackupsDir });
-    app.logger.audit('qq.contacts_sync', { added: merged.added, updated: merged.updated, skipped: normalized.skipped, total: merged.contacts.length });
+    writeContactsStore(file, { contacts: merged.contacts, groups: mergedGroups.groups, syncedAt }, paths.editBackupsDir);
+    app.logger.audit('qq.contacts_sync', {
+      added: merged.added,
+      updated: merged.updated,
+      skipped: normalized.skipped,
+      total: merged.contacts.length,
+      groupAdded: mergedGroups.added,
+      groupUpdated: mergedGroups.updated,
+      groupTotal: mergedGroups.groups.length,
+      ...(groupError ? { groupError } : {}),
+    });
     return sendJson(res, 200, {
       ok: true,
       added: merged.added,
@@ -177,9 +233,16 @@ export async function handleChannelsRoutes({ req, res, url, app, auth }) {
       unchanged: merged.unchanged,
       skipped: normalized.skipped,
       total: merged.contacts.length,
+      groupAdded: mergedGroups.added,
+      groupUpdated: mergedGroups.updated,
+      groupUnchanged: mergedGroups.unchanged,
+      groupSkipped,
+      groupTotal: mergedGroups.groups.length,
+      ...(groupError ? { groupError } : {}),
       syncedAt,
       contacts: merged.contacts,
-      whitelist: whitelistOf(getConfig()),
+      groups: mergedGroups.groups,
+      whitelist: wl,
     });
   }
 
@@ -198,12 +261,65 @@ export async function handleChannelsRoutes({ req, res, url, app, auth }) {
     const nextAllow = toggleAllowPrivate(wl.allowPrivates, uin, enabled);
     const nextCfg = updateConfig({ qq: { allowPrivates: nextAllow } });
     const file = path.join(paths.stateDir, 'contacts.json');
-    const list = readContacts(file);
-    const nextList = list.map((c) => (String(c.uin) === uin ? { ...c, allowPrivate: enabled } : c));
-    if (nextList.length) atomicWriteJson(file, { contacts: nextList }, { backupsDir: paths.editBackupsDir });
+    const store = readContactsStore(file);
+    const nextList = store.contacts.map((c) => (String(c.uin) === uin ? { ...c, allowPrivate: enabled } : c));
+    if (nextList.length || store.groups.length) writeContactsStore(file, { ...store, contacts: nextList }, paths.editBackupsDir);
     const nextWl = whitelistOf(nextCfg);
     app.logger.audit('qq.contacts_whitelist', { uin, enabled, count: nextWl.allowPrivates.length });
-    return sendJson(res, 200, { ok: true, uin, enabled, contacts: nextList, whitelist: nextWl });
+    return sendJson(res, 200, { ok: true, uin, enabled, contacts: nextList, groups: store.groups, whitelist: nextWl });
+  }
+
+  if (url.pathname === '/api/qq/groups' && req.method === 'POST') {
+    if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
+    const body = await readJsonBody(req);
+    const groupId = String(body.groupId ?? body.group_id ?? '').trim();
+    if (!/^\d{4,15}$/.test(groupId)) return sendJson(res, 400, { ok: false, message: '请输入合法 QQ 群号（4~15 位数字）' });
+    const file = path.join(paths.stateDir, 'contacts.json');
+    const store = readContactsStore(file);
+    const prev = store.groups.find((g) => String(g.groupId) === groupId);
+    const wl = whitelistOf(getConfig());
+    const nextGroups = store.groups.filter((g) => String(g.groupId) !== groupId);
+    nextGroups.unshift({
+      groupId,
+      name: String(body.name || prev?.name || groupId).slice(0, 40),
+      memberCount: Number(prev?.memberCount) || 0,
+      relation: String(body.relation || prev?.relation || '群聊').slice(0, 20),
+      allowGroup: body.allowGroup !== undefined ? Boolean(body.allowGroup) : (prev ? Boolean(prev.allowGroup) : wl.allowGroups.includes(groupId)),
+      source: prev?.source || 'manual',
+    });
+    writeContactsStore(file, { ...store, groups: nextGroups }, paths.editBackupsDir);
+    return sendJson(res, 200, { ok: true, groups: nextGroups, contacts: store.contacts });
+  }
+
+  if (url.pathname === '/api/qq/groups/delete' && req.method === 'POST') {
+    if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
+    const body = await readJsonBody(req);
+    const groupId = String(body.groupId ?? body.group_id ?? '').trim();
+    const file = path.join(paths.stateDir, 'contacts.json');
+    const store = readContactsStore(file);
+    const nextGroups = store.groups.filter((g) => String(g.groupId) !== groupId);
+    writeContactsStore(file, { ...store, groups: nextGroups }, paths.editBackupsDir);
+    return sendJson(res, 200, { ok: true, groups: nextGroups, contacts: store.contacts });
+  }
+
+  if (url.pathname === '/api/qq/groups/whitelist' && req.method === 'POST') {
+    if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
+    const body = await readJsonBody(req);
+    const groupId = String(body.groupId ?? body.group_id ?? '').trim();
+    const enabled = Boolean(body.enabled);
+    if (!/^\d{4,15}$/.test(groupId)) {
+      return sendJson(res, 400, { ok: false, code: 'whitelist.invalid_group_id', message: 'QQ 群号格式不对', hint: '用 4~15 位数字的 QQ 群号重试。' });
+    }
+    const wl = whitelistOf(getConfig());
+    const nextAllowGroups = toggleAllowGroup(wl.allowGroups, groupId, enabled);
+    const nextCfg = updateConfig({ qq: { allowGroups: nextAllowGroups } });
+    const file = path.join(paths.stateDir, 'contacts.json');
+    const store = readContactsStore(file);
+    const nextGroups = store.groups.map((g) => (String(g.groupId) === groupId ? { ...g, allowGroup: enabled } : g));
+    if (store.contacts.length || nextGroups.length) writeContactsStore(file, { ...store, groups: nextGroups }, paths.editBackupsDir);
+    const nextWl = whitelistOf(nextCfg);
+    app.logger.audit('qq.groups_whitelist', { groupId, enabled, count: nextWl.allowGroups.length });
+    return sendJson(res, 200, { ok: true, groupId, enabled, groups: nextGroups, whitelist: nextWl });
   }
 
   if (url.pathname === '/api/qq/send-manual' && req.method === 'POST') {
@@ -250,6 +366,51 @@ export async function handleChannelsRoutes({ req, res, url, app, auth }) {
     const next = stickers.list().filter((s) => String(s.id) !== id);
     atomicWriteJson(stickers.file, { version: 1, entries: next });
     return sendJson(res, 200, { ok: true, deleted: id, count: next.length });
+  }
+
+  if (url.pathname === '/api/bili/today' && req.method === 'GET') {
+    const day = String(url.searchParams.get('day') || '').trim() || localDay();
+    const items = listToday(paths, { day });
+    return sendJson(res, 200, {
+      ok: true,
+      day,
+      count: items.length,
+      items: items.map((x) => ({
+        bvid: x.bvid,
+        title: x.title || '',
+        author: x.author || '',
+        url: x.url || ('https://www.bilibili.com/video/' + x.bvid),
+        at: x.at || x.watchedAt || 0,
+        liked: Boolean(x.liked),
+        commented: Boolean(x.commented),
+        commentText: x.commentText || '',
+        hasCover: Boolean(x.coverFile),
+        coverUrl: x.coverFile ? '/api/bili/cover?day=' + encodeURIComponent(day) + '&bvid=' + encodeURIComponent(x.bvid) : '',
+      })),
+    });
+  }
+
+  if (url.pathname === '/api/bili/cover' && req.method === 'GET') {
+    const day = String(url.searchParams.get('day') || '').trim() || localDay();
+    const bvid = String(url.searchParams.get('bvid') || '').trim();
+    const hit = listToday(paths, { day }).find((x) => String(x.bvid) === bvid);
+    if (!hit?.coverFile) return sendJson(res, 404, { ok: false, error: '没有这张封面（可能已跨天清空）' });
+    try {
+      assertPathInside(hit.coverFile, [poolRoot(paths)]);
+    } catch {
+      return sendJson(res, 400, { ok: false, error: '封面路径不合法' });
+    }
+    let buf;
+    try { buf = fs.readFileSync(hit.coverFile); } catch { return sendJson(res, 404, { ok: false, error: '封面文件读取失败' }); }
+    const ext = path.extname(hit.coverFile).toLowerCase();
+    res.writeHead(200, {
+      'Content-Type': ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg',
+      'Content-Length': String(buf.length),
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+    });
+    res.end(buf);
+    return true;
   }
 
   if (url.pathname === '/api/bili/summary' && req.method === 'GET') {
@@ -329,6 +490,68 @@ export async function handleChannelsRoutes({ req, res, url, app, auth }) {
         go: Boolean(body.go),
       }, { isOwner: true, trusted: true });
       return sendJson(res, 200, r);
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, message: err?.message ?? String(err) });
+    }
+  }
+
+  if (url.pathname === '/api/qzone/today' && req.method === 'GET') {
+    const day = String(url.searchParams.get('day') || '').trim() || seenDay();
+    const items = listSeenToday(paths, { day });
+    return sendJson(res, 200, {
+      ok: true,
+      day,
+      count: items.length,
+      items: items.map((x) => ({
+        tid: x.tid,
+        nick: x.nick || '',
+        uin: x.uin || '',
+        content: x.content || '',
+        time: x.time || 0,
+        at: x.at || 0,
+        likeCount: x.likeCount || 0,
+        commentCount: x.commentCount || 0,
+        liked: Boolean(x.liked),
+        commented: Boolean(x.commented),
+        commentText: x.commentText || '',
+        images: (x.images || []).map((f, i) => '/api/qzone/seen-image?tid=' + encodeURIComponent(x.tid) + '&i=' + i),
+        imageCount: (x.images || []).length,
+      })),
+    });
+  }
+
+  if (url.pathname === '/api/qzone/seen-image' && req.method === 'GET') {
+    const day = String(url.searchParams.get('day') || '').trim() || seenDay();
+    const tid = String(url.searchParams.get('tid') || '').trim();
+    const idx = Math.max(0, Number(url.searchParams.get('i')) || 0);
+    const hit = listSeenToday(paths, { day }).find((x) => String(x.tid) === tid);
+    const file = hit?.images?.[idx];
+    if (!file) return sendJson(res, 404, { ok: false, error: '没有这张图（可能已跨天清空）' });
+    try {
+      assertPathInside(file, [seenPoolRoot(paths)]);
+    } catch {
+      return sendJson(res, 400, { ok: false, error: '图片路径不合法' });
+    }
+    let buf;
+    try { buf = fs.readFileSync(file); } catch { return sendJson(res, 404, { ok: false, error: '图片读取失败' }); }
+    const ext = path.extname(file).toLowerCase();
+    res.writeHead(200, {
+      'Content-Type': ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg',
+      'Content-Length': String(buf.length),
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+    });
+    res.end(buf);
+    return true;
+  }
+
+  if (url.pathname === '/api/qzone/thread' && req.method === 'GET') {
+    const tid = String(url.searchParams.get('tid') || '').trim();
+    if (!tid) return sendJson(res, 400, { ok: false, error: '需要 tid' });
+    try {
+      const detail = await registry.execute('qzone', { action: 'detail', tid, withImages: false }, { isOwner: true, trusted: true });
+      const item = detail?.item || {};
+      return sendJson(res, 200, { ok: true, tid, comments: item.comments || [], commentCount: item.commentCount || 0, content: item.content || '' });
     } catch (err) {
       return sendJson(res, 400, { ok: false, message: err?.message ?? String(err) });
     }

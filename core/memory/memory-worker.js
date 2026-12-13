@@ -559,10 +559,10 @@ export function buildDreamPrompt(cand) {
   for (const f of cand.fragments) lines.push('- #' + f.id + ' [' + (f.facet || 'note') + '] ' + f.text);
   lines.push('');
   lines.push('## 要求');
-  lines.push('1) 标题要一眼看出「跟谁、说了什么」，≤20 字，不要「聊天记录」「日常」这种空话；摘要 ≤60 字，只写原文有的事。');
+  lines.push('1) 标题要一眼看出「跟谁、说了什么」，≤20 字，不要「聊天记录」「日常」这种空话；摘要 ≤60 字，只写原文有的事。可选附带 keywords（3~5 个同义/上位检索词，如提到大闸蟹/虾标 ["海鲜","甲壳类"]，便于换词召回）。');
   lines.push('2) pages 是「对这个人/这件事，现在怎么看」的结论页：一页只写一个主体，≤300 字，必须带 topic 来源 id；证据不足就少写，不要编。');
   lines.push('3) 零碎必须路由：长期偏好 → status=promoted 并在 note 写 fact:标签；一次性但还有用 → deferred；没用/已过时 → archived。');
-  lines.push('4) 只输出 JSON：{"topics":[{"id":"tp_...","title":"...","summary":"..."}],"pages":[{"topic":"tp_...","title":"...","body":"...","links":["..."]}],"fragments":[{"id":123,"status":"promoted|deferred|archived","note":"..."}],"reason":"一句话"}');
+  lines.push('4) 只输出 JSON：{"topics":[{"id":"tp_...","title":"...","summary":"...","keywords":["..."]}],"pages":[{"topic":"tp_...","title":"...","body":"...","links":["..."],"keywords":["..."]}],"fragments":[{"id":123,"status":"promoted|deferred|archived","note":"..."}],"reason":"一句话"}');
   return lines.join('\n');
 }
 
@@ -762,7 +762,15 @@ export async function runDream(opts = {}) {
     const id = String((item && item.id) || '');
     if (!byId.has(id)) continue;
     try {
-      const r = updateTopicTitle({ topicId: id, title: item.title, summary: item.summary, source: 'dream', reason: 'dream', db });
+      const r = updateTopicTitle({
+        topicId: id,
+        title: item.title,
+        summary: item.summary,
+        keywords: Array.isArray(item.keywords) ? item.keywords : [],
+        source: 'dream',
+        reason: 'dream',
+        db,
+      });
       if (r.ok) renamed += 1;
     } catch (e) { errors.push('title ' + id + ': ' + (e && e.message ? e.message : e)); }
   }
@@ -778,7 +786,17 @@ export async function runDream(opts = {}) {
         subjectId = sub ? sub.id : '';
       }
       if (!subjectId) continue;
-      const r = upsertPage({ subjectId, title: item.title, body: item.body, links: item.links, sources: [tid], updatedBy: 'dream', reason: 'dream', db });
+      const r = upsertPage({
+        subjectId,
+        title: item.title,
+        body: item.body,
+        links: item.links,
+        sources: [tid],
+        keywords: Array.isArray(item.keywords) ? item.keywords : [],
+        updatedBy: 'dream',
+        reason: 'dream',
+        db,
+      });
       if (r.ok) pages += 1;
     } catch (e) { errors.push('page ' + tid + ': ' + (e && e.message ? e.message : e)); }
   }

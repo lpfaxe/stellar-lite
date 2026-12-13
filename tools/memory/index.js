@@ -1,4 +1,4 @@
-import { ownerIdForKey, formatTopicForModel, tokenizeSearchQuery } from '../../core/memory/memory-db.js';
+import { ownerIdForKey, formatTopicForModel, tokenizeSearchQuery, expandSearchTokens, extractHitSnippet } from '../../core/memory/memory-db.js';
 
 function isAllowedForNonOwner(item) {
   return item && String(item.privacy || 'normal') === 'normal';
@@ -10,6 +10,8 @@ export function createMemoryTool({ memoryService, getConfig, inboxStore = null }
     const act = String(args.action || '').trim().toLowerCase();
     const sessionOid = ownerIdForKey(ctx.conversationKey || '') || 'self';
     const isOwnerScope = Boolean(ctx.isOwner);
+    // 自主时间（没有对话对象）里，她能读自己所有对话话题；写入、晋升与 facts 的 privacy 过滤一律不变。
+    const freeSelfScope = Boolean(ctx.autonomySelf) && !String(ctx.conversationKey || '').trim();
     const oid = isOwnerScope ? String(args.ownerId || sessionOid) : sessionOid;
 
     if (act === 'regions') {
@@ -20,7 +22,7 @@ export function createMemoryTool({ memoryService, getConfig, inboxStore = null }
       const regionId = String(args.regionId || '').trim();
       const subjectId = String(args.subjectId || '').trim();
       const topics = memoryService.listTopics({
-        ownerId: isOwnerScope && args.ownerId === '' ? '' : oid,
+        ownerId: freeSelfScope || (isOwnerScope && args.ownerId === '') ? '' : oid,
         regionId,
         days: Number(args.days) || 14,
         limit: Number(args.limit) || 20,
@@ -28,7 +30,7 @@ export function createMemoryTool({ memoryService, getConfig, inboxStore = null }
       const rawPages = memoryService.listPages({
         regionId,
         subjectId,
-        ownerId: subjectId ? '' : oid,
+        ownerId: subjectId || freeSelfScope ? '' : oid,
         limit: 10,
       });
       const pages = isOwnerScope ? rawPages : rawPages.filter(isAllowedForNonOwner);
@@ -44,19 +46,26 @@ export function createMemoryTool({ memoryService, getConfig, inboxStore = null }
     if (act === 'search') {
       const q = String(args.query || args.q || '').trim();
       if (!q) throw new Error('memory search 需要 query');
-      const scope = isOwnerScope ? (args.scope || 'owner') : 'current';
+      const scope = isOwnerScope ? (args.scope || 'owner') : (freeSelfScope ? 'all' : 'current');
       const limit = Number(args.limit) || 6;
-      const base = memoryService.search({ ownerId: oid, q, scope, ownerQQ: String(cfg.ownerQQ || ''), limit });
-      const tokens = tokenizeSearchQuery(q);
+      const base = memoryService.search({ ownerId: freeSelfScope ? '' : oid, q, scope, ownerQQ: String(cfg.ownerQQ || ''), limit });
+      const { coreTokens, expandedTokens } = expandSearchTokens(tokenizeSearchQuery(q), { limit: 6 });
       const needle = q.toLowerCase();
       const matchText = (hayRaw) => {
         const hay = String(hayRaw || '').toLowerCase();
         if (hay.includes(needle)) return 10;
-        if (!tokens.length) return 0;
+        if (!coreTokens.length && !expandedTokens.length) return 0;
         let hits = 0;
-        for (const t of tokens) if (hay.includes(t)) hits += 1;
+        for (const t of coreTokens) if (hay.includes(t)) hits += 1.5;
+        for (const t of expandedTokens) if (hay.includes(t)) hits += 0.8;
         return hits;
       };
+      const compactTopics = Array.isArray(base.topics)
+        ? base.topics.map((t) => ({
+            ...t,
+            body: t.snippet || extractHitSnippet(t.body, [...coreTokens, ...expandedTokens], 55),
+          }))
+        : [];
       const allPages = memoryService.listPages({ ownerId: scope === 'all' || scope === 'owner' ? '' : oid, limit: 60 });
       const pages = allPages
         .filter((p) => isOwnerScope || isAllowedForNonOwner(p))
@@ -67,7 +76,7 @@ export function createMemoryTool({ memoryService, getConfig, inboxStore = null }
         .map(({ p }) => ({ id: p.id, title: p.title, version: p.version, privacy: p.privacy }));
       const scenesRaw = memoryService.listScenes({
         ownerId: scope === 'all' || scope === 'owner' ? '' : oid,
-        q: tokens.length === 1 ? tokens[0] : '',
+        q: coreTokens.length === 1 ? coreTokens[0] : '',
         limit: 60,
       });
       const scenes = scenesRaw
@@ -77,16 +86,21 @@ export function createMemoryTool({ memoryService, getConfig, inboxStore = null }
         .sort((a, b) => b.score - a.score)
         .slice(0, limit)
         .map(({ s }) => ({ id: s.id, title: s.title, kind: s.kind, cues: s.cues, summary: s.summary }));
-      return { ...base, pages, scenes };
+      const facts = isOwnerScope ? base.facts : (base.facts || []).filter((f) => String(f?.privacy || 'normal') === 'normal');
+      return { topics: compactTopics, facts, pages, scenes };
     }
 
     if (act === 'read_topic') {
       const topicId = String(args.topicId || args.id || '').trim();
       if (!topicId) throw new Error('read_topic 需要 topicId');
-      const topic = memoryService.readTopic(topicId, { full: Boolean(args.full), maxChars: Number(args.maxChars) || 2000 });
+      const topic = memoryService.readTopic(topicId, {
+        full: Boolean(args.full),
+        maxChars: Math.min(4000, Number(args.maxChars) || 1800),
+        query: String(args.query || args.q || '').trim(),
+      });
       if (!topic) return { found: false, topicId };
       const topicOwnerId = String(topic.topic?.owner_id ?? topic.owner_id ?? '');
-      if (!isOwnerScope && topicOwnerId !== String(sessionOid)) {
+      if (!isOwnerScope && !freeSelfScope && topicOwnerId !== String(sessionOid)) {
         throw new Error('无权在非主人会话读取其他人的记忆话题');
       }
       return { found: true, text: topic.formatted || formatTopicForModel(topic) };
@@ -228,6 +242,18 @@ export function createMemoryTool({ memoryService, getConfig, inboxStore = null }
         source: 'manual',
         editedBy: 'owner',
       });
+    }
+
+    if (act === 'zone_save') {
+      const zone = String(args.zone || 'bili').trim().toLowerCase();
+      const text = String(args.text || '').replace(/\s+/g, ' ').trim();
+      if (!text) throw new Error('zone_save 需要 text（一句话总结你看到了什么/怎么想的）');
+      if (text.length < 6) throw new Error('总结太短了，别只写「看了几个视频」——写清看了什么、你怎么想的');
+      const day = String(args.day || '').trim() || undefined;
+      const items = Array.isArray(args.items) ? args.items : (args.items ? [args.items] : []);
+      const res = memoryService.insertZoneNote({ zone, day, text, items, source: 'tool' });
+      if (!res?.ok) throw new Error('写入见闻失败：' + (res?.reason || 'unknown'));
+      return { ok: true, id: res.id, zone, duplicated: Boolean(res.duplicated), note: '已记进「' + (zone === 'bili' ? 'B站' : '好友爱看') + '」见闻区。' };
     }
 
     if (act === 'zone_notes') {

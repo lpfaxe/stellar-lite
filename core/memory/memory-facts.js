@@ -45,7 +45,7 @@ function cleanSlot(v) {
 function splitFactList(val) {
   return String(val || '')
     .split(/(?:和|跟|与|以及|、)+/)
-    .map((s) => tidy(s).replace(/^都/, '').trim())
+    .map((s) => tidy(s).replace(/^都+|都+$/g, '').trim())
     .filter((s) => s.length >= 2 && !NOISE_VALUE_RE.test(s) && !NOISE_SUBSTR_RE.test(s))
     .slice(0, 3);
 }
@@ -77,7 +77,7 @@ function extractClauseFacts(clause, fullText) {
   }
 
   // 过敏（放最前：支持「对A和B都过敏」拆成多槽位，不互相覆盖）
-  const allergyRaw = valueAfter(clause, /我(?:对|吃|碰到|闻到)?([^，,。；;!！?？]{1,18})过敏/);
+  const allergyRaw = valueAfter(clause, /我(?:对|吃|碰到|闻到)?([^，,。；;!！?？]{1,18}?)都?过敏/);
   if (allergyRaw) {
     const items = splitFactList(allergyRaw);
     for (const item of items.length ? items : [allergyRaw]) {

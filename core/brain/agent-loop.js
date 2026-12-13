@@ -26,7 +26,7 @@ function isReadOnlyToolCall(toolName, args = {}) {
 }
 
 export class AgentLoop {
-  constructor({ paths, getConfig, memoryService, socialStore, inboxStore = null, spillStore = null, sessionStore, usageLedger, turnTraceStore, registry, llmClient, logger, getBiliSelf, getQqSelf, isStopped, outboxPush }) {
+  constructor({ paths, getConfig, memoryService, socialStore, inboxStore = null, spillStore = null, sessionStore, usageLedger, turnTraceStore, registry, llmClient, logger, getBiliSelf, getQqSelf, isStopped, outboxPush, mind = null }) {
     this.paths = paths;
     this.getConfig = getConfig;
     this.memoryService = memoryService;
@@ -43,8 +43,11 @@ export class AgentLoop {
     this.getQqSelf = getQqSelf || (() => null);
     this.isStopped = isStopped || (() => false);
     this.outboxPush = outboxPush || null;
+    this.mind = mind || null;
     this.lastFailureFile = paths?.stateDir ? path.join(paths.stateDir, 'last-turn-failure.json') : '';
     this.seenToolDocs = new Map();
+    // 回合结束钩子：让自主引擎知道这一轮有没有真的做事，也让真实对话把退避清零。
+    this.onTurnEnd = null;
   }
 
   getLastFailure() {
@@ -82,6 +85,7 @@ export class AgentLoop {
     eventType = 'chat',
     eventSummary = '',
     queryText = '',
+    autonomySelf = false,
     extraImages = [],
     maxRounds,
     toolsEnabled = true,
@@ -112,20 +116,30 @@ export class AgentLoop {
     });
     const tools = toolsEnabled ? this.registry.openAiTools() : [];
     const sess = this.sessionStore.load(sessionKey);
+    const recentUserTexts = (sess.messages || [])
+      .filter((m) => m && m.role === 'user')
+      .slice(-2)
+      .map((m) => (typeof m.content === 'string' ? m.content : (Array.isArray(m.content) ? m.content.filter((c) => c?.type === 'text').map((c) => c.text).join(' ') : '')))
+      .filter(Boolean);
 
     const { userText, persistedUserText } = buildEventUserTurn({
       cfg,
+      paths: this.paths,
       memoryService: this.memoryService,
       socialStore: this.socialStore,
       inboxStore: toolsEnabled ? this.inboxStore : null,
       sessionKey,
       conversationKey,
       audience,
+      peerId,
       eventType,
       eventSummary,
       queryText,
       sessionSummary: sess.summary,
       selfId: qqSelf?.uin || '',
+      recentUserTexts,
+      mind: this.mind,
+      autonomySelf: Boolean(autonomySelf),
     });
 
     const userContent = Array.isArray(extraImages) && extraImages.length
@@ -146,6 +160,7 @@ export class AgentLoop {
     // 磁盘持久化仅存干净的事件原文，不把每次动态生成的记忆索引与状态块写进历史
     const persistedUserMsg = {
       role: 'user',
+      at: Date.now(),
       content: Array.isArray(extraImages) && extraImages.length
         ? `${persistedUserText}\n[附带 ${extraImages.length} 张图片]`
         : persistedUserText,
@@ -262,6 +277,7 @@ export class AgentLoop {
           audience,
           isOwner: Boolean(isOwner),
           trusted: Boolean(trusted),
+          autonomySelf: Boolean(autonomySelf),
           inboxTriage: Boolean(inboxTriage),
           peerId,
         };
@@ -285,8 +301,24 @@ export class AgentLoop {
             const rawRes = await this.registry.execute(toolName, args, ctx);
             const effectiveTool = toolName === 'tool_use' ? String(args?.tool || '').trim() : toolName;
             const effectiveAction = String(args?.action || args?.params?.action || '').toLowerCase();
-            if (effectiveTool === 'qq' && ['send', 'reply_and_finish', 'send_image', 'sticker_send'].includes(effectiveAction)) {
-              qqReplied = true;
+            if (effectiveTool === 'qq' && ['send', 'reply_and_finish', 'send_image', 'sticker_send', 'share_card'].includes(effectiveAction)) {
+              const p = args?.params && typeof args.params === 'object' ? args.params : args;
+              const rawTarget = String(
+                p?.key
+                || p?.target
+                || (p?.groupId || p?.group_id ? `group:${String(p.groupId || p.group_id).trim()}` : ''),
+              ).trim();
+              const normTarget = rawTarget.replace(/^(group|private)_(\d{4,15})$/i, (_, pre, id) => `${pre.toLowerCase()}:${id}`);
+              if (!conversationKey || !normTarget || normTarget === conversationKey) {
+                qqReplied = true;
+              }
+            } else if (effectiveTool === 'bili' && effectiveAction === 'share_to_qq') {
+              if (rawRes && typeof rawRes === 'object' && rawRes.ok === true && !rawRes.dryRun && !rawRes.pendingApproval) {
+                const sharedTo = String(rawRes.sharedTo || '').trim();
+                if (!conversationKey || !sharedTo || sharedTo === conversationKey) {
+                  qqReplied = true;
+                }
+              }
             }
             let res = rawRes;
             if (rawRes && typeof rawRes === 'object' && Array.isArray(rawRes.__visionImages) && rawRes.__visionImages.length) {
@@ -452,6 +484,41 @@ export class AgentLoop {
       cacheHitRate,
       heaviestTool: heaviest ? { tool: `${heaviest.tool}.${heaviest.action}`, chars: heaviest.resultChars } : null,
     });
+
+    const PASSIVE_INDEX_CALLS = new Set(['memory:regions', 'memory:catalog']);
+    const meaningfulTools = [];
+    let okToolCalls = 0;
+    let failedToolCalls = 0;
+    for (const t of toolTrace) {
+      if (t.ok) okToolCalls += 1;
+      else failedToolCalls += 1;
+      if (!t.ok) continue;
+      const effTool = t.tool === 'tool_use' ? String(t.args?.tool || '').trim() : t.tool;
+      const effAction = t.tool === 'tool_use'
+        ? String(t.args?.action || t.args?.params?.action || '').trim().toLowerCase()
+        : String(t.action || '').trim().toLowerCase();
+      if (effTool === 'tool_help' || PASSIVE_INDEX_CALLS.has(`${effTool}:${effAction}`)) continue;
+      meaningfulTools.push(effAction ? `${effTool}.${effAction}` : effTool);
+    }
+
+    if (typeof this.onTurnEnd === 'function') {
+      try {
+        this.onTurnEnd({
+          sessionKey,
+          conversationKey,
+          autonomySelf: Boolean(autonomySelf),
+          toolCalls: toolTrace.length,
+          okToolCalls,
+          failedToolCalls,
+          meaningfulToolCalls: meaningfulTools.length,
+          successTools: meaningfulTools,
+          replyText: String(finalAssistant?.content || ''),
+          costCny: Number(totalCostCny.toFixed(6)),
+        });
+      } catch (err) {
+        this.logger?.warn('brain', 'turn.end_hook.failed', { error: err?.message || String(err) });
+      }
+    }
 
     this.logger?.info('brain', 'turn.complete', {
       sessionKey,

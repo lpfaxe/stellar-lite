@@ -103,7 +103,8 @@ export function assertPathInside(candidate, allowedRoots = []) {
   throw new Error('路径超出允许访问目录');
 }
 
-export function checkPermission(ctx = {}, required = 'public') {
+export function checkPermission(ctx = {}, required = 'public', { allowAutonomySelf = false } = {}) {
+  if (allowAutonomySelf && ctx.autonomySelf) return true;
   const tier = ctx.isOwner ? 'owner' : (ctx.trusted ? 'trusted' : 'public');
   const rank = { public: 0, trusted: 1, owner: 2 };
   if ((rank[tier] ?? 0) < (rank[required] ?? 0)) {

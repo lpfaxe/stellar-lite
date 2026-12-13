@@ -1,6 +1,41 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { buildStaticPersonaBlock } from '../persona/index.js';
 import { readSafetyBoundary } from '../security/safety-policy.js';
 import { closurePromptBlock, assessConversationClosure } from '../social-v2/index.js';
+import { nowLine, contextPrefix } from '../time-format.js';
+
+let _contactsCache = { file: '', mtimeMs: -1, contactMap: new Map(), groupMap: new Map() };
+
+function readContactsCached(stateDir) {
+  const empty = { contactMap: new Map(), groupMap: new Map() };
+  if (!stateDir) return empty;
+  const file = path.join(stateDir, 'contacts.json');
+  try {
+    if (!fs.existsSync(file)) return empty;
+    const st = fs.statSync(file);
+    if (_contactsCache.file === file && _contactsCache.mtimeMs === st.mtimeMs) {
+      return { contactMap: _contactsCache.contactMap, groupMap: _contactsCache.groupMap };
+    }
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const contactMap = new Map();
+    const groupMap = new Map();
+    const contacts = Array.isArray(raw) ? raw : (Array.isArray(raw?.contacts) ? raw.contacts : []);
+    for (const c of contacts) {
+      const uin = String(c?.uin || '').trim();
+      if (uin) contactMap.set(uin, c);
+    }
+    const groups = Array.isArray(raw?.groups) ? raw.groups : [];
+    for (const g of groups) {
+      const gid = String(g?.groupId ?? g?.group_id ?? g?.uin ?? '').trim();
+      if (gid) groupMap.set(gid, g);
+    }
+    _contactsCache = { file, mtimeMs: st.mtimeMs, contactMap, groupMap };
+    return { contactMap, groupMap };
+  } catch {
+    return empty;
+  }
+}
 
 export function estimateTokens(text) {
   const s = String(text || '');
@@ -61,17 +96,23 @@ export function buildStaticSystemPrompt({ paths, cfg, toolOverviewText = '', bil
  */
 export function buildEventUserTurn({
   cfg,
+  paths = null,
   memoryService,
   socialStore,
   inboxStore = null,
   sessionKey = '',
   conversationKey = '',
   audience = 'group',
+  peerId = '',
   eventType = 'chat',
   eventSummary = '',
   queryText = '',
   sessionSummary = '',
   selfId = '',
+  recentUserTexts = [],
+  now = null,
+  mind = null,
+  autonomySelf = false,
 } = {}) {
   const maxMemChars = Number(cfg.context?.memoryIndexMaxChars) || 600;
   const memIndex = memoryService
@@ -79,17 +120,31 @@ export function buildEventUserTurn({
         conversationKey: conversationKey || sessionKey,
         queryText: queryText || eventSummary,
         audience,
+        peerId,
         maxChars: maxMemChars,
         selfId,
+        sessionKey,
+        recentUserTexts,
       })
     : '';
 
   const blocks = [];
+  // 「现在」放在动态 user 块最前面：静态 system prompt 必须字节不变（KV-Cache 命中），
+  // 所以时间只能给在这里。整行带星期与昨天/前天锚点，跨天时不用自己算日期。
+  // now 可注入：测试与历史回放要固定时间，生产默认当前时刻。
+  const clockNow = Number(now) || Date.now();
+  blocks.push(nowLine(clockNow));
   if (sessionSummary) {
     blocks.push(`【前情摘要】\n${sessionSummary}`);
   }
   if (memIndex) {
     blocks.push(`【记忆索引（详情用 memory 工具按需查）】\n${memIndex}`);
+  }
+  if (mind?.snapshotForPrompt && cfg?.mind?.enabled !== false && cfg?.mind?.injectInChat !== false && !String(eventSummary || '').includes('【你此刻的状态】')) {
+    const includePrivate = audience === 'owner' || Boolean(autonomySelf);
+    const mindMax = Math.max(100, Math.min(600, Number(cfg?.mind?.chatPromptMaxChars) || 300));
+    const mindSnap = mind.snapshotForPrompt({ maxChars: mindMax, includePrivate });
+    if (mindSnap) blocks.push(`【你此刻的状态】\n${mindSnap}`);
   }
 
   if (socialStore && conversationKey && (conversationKey.startsWith('group:') || conversationKey.startsWith('private:'))) {
@@ -104,16 +159,37 @@ export function buildEventUserTurn({
       lastAiReplyAt: st.lastAiReplyAt || 0,
     });
     const closureLine = closurePromptBlock(assess, { record: st.closure });
-    const latestUnread = unread.slice(-5).map((m) =>
-      `[seq=${m.seq} mid=${m.messageId || '-'}] ${m.sender}(${m.userId || '-'}): ${String(m.plain || m.text || '').slice(0, 180)}`,
-    );
+    const { contactMap, groupMap } = readContactsCached(paths?.stateDir || '');
+    const isGroupConv = conversationKey.startsWith('group:');
+    const groupInfo = isGroupConv ? groupMap.get(conversationKey.slice(6)) : null;
+    const ownerQq = String(cfg?.ownerQQ || '').trim();
+    const formatRoleTag = (uid) => {
+      const s = String(uid || '').trim();
+      if (!s) return '';
+      if (ownerQq && s === ownerQq) return '[主人]';
+      const c = contactMap.get(s);
+      if (!c) return '';
+      const nm = String(c.name || '').trim();
+      const rel = String(c.relation || '').trim();
+      if (nm && rel && nm !== s) return `[${nm}/${rel}]`;
+      if (nm && nm !== s) return `[${nm}]`;
+      if (rel) return `[${rel}]`;
+      return '';
+    };
+    const latestUnread = unread.slice(-5).map((m) => {
+      const tag = formatRoleTag(m.userId);
+      const who = `${tag ? tag + ' ' : ''}${m.sender}(${m.userId || '-'})`;
+      // 未读行带上「今天/昨天 HH:mm」：否则模型分不清一句「刚发的」到底隔了多久。
+      const when = Number(m.at) ? contextPrefix(m.at, clockNow) : '';
+      return `${when}[seq=${m.seq} mid=${m.messageId || '-'}] ${who}: ${String(m.plain || m.text || '').slice(0, 180)}`;
+    });
     const socialBits = [
-      `【QQ 会话状态】key=${conversationKey} | 会话令牌=${st.agentToken} | 未读=${unread.length} | readThroughSeq=${st.readThroughSeq} | 模式=${wc.mode || 'sleep'}`,
+      `【QQ 会话状态】key=${conversationKey}${groupInfo?.name ? ` | 群名=${groupInfo.name}` : ''} | 会话令牌=${st.agentToken} | 未读=${unread.length} | readThroughSeq=${st.readThroughSeq} | 模式=${wc.mode || 'sleep'}`,
       st.activeTopic ? `进行中话题=${st.activeTopic}` : '',
       st.pendingThought ? `待说想法=${st.pendingThought}` : '',
       closureLine ? closureLine.replace(/\n+/g, ' ') : '',
       latestUnread.length ? `最新未读：\n${latestUnread.join('\n')}` : '',
-      '提示：回话用 qq(action="reply_and_finish")（一步回完并收尾最省轮次）或 qq(action="send")；回复节奏约 7 成发单条（messages:["一句"]），约 3 成在真有转折补充时发两条，自然交错别固定每轮两句。私聊回最新一句不要传 replyToMessageId！图片调 images(messageId)，收表情直接 sticker_collect(messageId)，文件附件调 read_file(messageId)；不主动发说说或外发动态，仅在主人明确要求时操作；失败时用真人口吻自然说，禁说接口/SSRF/内网等术语。',
+      '提示：回话用 qq(action="reply_and_finish")（一步回完并收尾最省轮次）或 qq(action="send")；回复节奏约 7 成发单条（messages:["一句"]），约 3 成在真有转折补充时发两条，自然交错别固定每轮两句。私聊回最新一句不要传 replyToMessageId！图片调 images(messageId)，发图用 qq(action="send_image", filePath=本地图片 或 url=图片地址)，收表情直接 sticker_collect(messageId)，文件附件调 read_file(messageId)；空间/动态写操作传 go: true（可自主逛空间、点赞评论，但别刷屏、别重复）；失败时用真人口吻自然说，禁说接口/SSRF/内网等术语。',
     ].filter(Boolean);
     blocks.push(socialBits.join('\n'));
   }
@@ -153,7 +229,7 @@ export function buildEventUserTurn({
   };
 }
 
-export function inspectContextBreakdown({ paths, cfg, registry, memoryService, socialStore, inboxStore = null, sessionStore, sessionKey = 'owner:private' } = {}) {
+export function inspectContextBreakdown({ paths, cfg, registry, memoryService, socialStore, inboxStore = null, sessionStore, sessionKey = 'owner:private', mind = null } = {}) {
   const staticPack = buildStaticSystemPrompt({
     paths,
     cfg,
@@ -176,6 +252,7 @@ export function inspectContextBreakdown({ paths, cfg, registry, memoryService, s
     eventType: 'preview',
     eventSummary: '（上下文预算预览样例消息）',
     sessionSummary: sess.summary,
+    mind,
   });
 
   const historyStr = JSON.stringify(sess.messages || []);

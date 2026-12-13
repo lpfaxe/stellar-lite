@@ -1,8 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { assertOutboundSafe, checkPermission, assertPathInside } from '../../core/security/guards.js';
 import { validateFetchUrl, safeFetchBuffer, looksLikeImageBuffer } from '../../core/security/safe-fetch.js';
+import { characterPaths } from '../../core/paths.js';
 import { extractDocument } from '../media/doc-extract.js';
 import { parseTodoDueAt } from './todo-time.js';
 import {
@@ -24,6 +24,8 @@ function detectImageMime(buf) {
 }
 import { atomicWriteJson } from '../../core/config.js';
 import { closeGate, assessConversationClosure, makeClosureRecord } from '../../core/social-v2/index.js';
+import { normalizeAutonomyConfig } from '../../core/autonomy/store.js';
+import { nowInfo } from '../../core/time-format.js';
 
 function readJsonList(file, fallback = []) {
   if (!fs.existsSync(file)) return fallback;
@@ -35,7 +37,7 @@ function readJsonList(file, fallback = []) {
   }
 }
 
-export function createQqTool({ paths, getConfig, socialStore, waitQueue, stickers, slang, memoryService, onebot, outboxPush, spillStore = null, inboxStore = null, eventBus = null, getEventBus = null }) {
+export function createQqTool({ paths, getConfig, socialStore, waitQueue, stickers, slang, memoryService, onebot, outboxPush, spillStore = null, inboxStore = null, eventBus = null, getEventBus = null, autonomyStore = null }) {
   const contactsFile = path.join(paths.stateDir, 'contacts.json');
   const todosFile = path.join(paths.stateDir, 'todos.json');
   const askOwnerFile = path.join(paths.stateDir, 'owner-questions.json');
@@ -46,13 +48,128 @@ export function createQqTool({ paths, getConfig, socialStore, waitQueue, sticker
     }
   }
 
+  function autonomyTargetAllowed(targetKey, cfg = {}) {
+    const raw = String(targetKey || '');
+    const idx = raw.indexOf(':');
+    if (idx < 0) return false;
+    const kind = raw.slice(0, idx);
+    const id = raw.slice(idx + 1);
+    const deny = new Set((Array.isArray(cfg.qq?.denyUsers) ? cfg.qq.denyUsers : []).map(String));
+    if (deny.has(id)) return false;
+    if (kind === 'group') return (Array.isArray(cfg.qq?.allowGroups) ? cfg.qq.allowGroups : []).map(String).includes(id);
+    if (kind === 'private') {
+      const list = [cfg.ownerQQ, ...(Array.isArray(cfg.qq?.allowPrivates) ? cfg.qq.allowPrivates : [])].filter(Boolean).map(String);
+      return list.includes(id);
+    }
+    return false;
+  }
+
+  function normalizeConversationKey(raw) {
+    const s = String(raw || '').trim();
+    if (!s) return '';
+    const fixed = s.replace(/^(group|private)_(\d{4,15})$/i, (_, p, id) => `${p.toLowerCase()}:${id}`);
+    if (!/^(private|group):[A-Za-z0-9_-]{1,64}$/.test(fixed)) {
+      throw new Error(`会话 key 格式无效（${s}）：必须为 "group:<群号>" 或 "private:<QQ号>"`);
+    }
+    return fixed;
+  }
+
+  function requireSessionAuth(targetKey, targetSt, token, ctx = {}) {
+    const currentKey = String(ctx.conversationKey || '').trim();
+    if (!currentKey && ctx.autonomySelf) {
+      if (!autonomyTargetAllowed(targetKey, getConfig())) {
+        throw new Error('自主活动只能联系白名单内的联系人/群');
+      }
+      return;
+    }
+    const isCross = Boolean(currentKey && targetKey !== currentKey);
+    if (isCross) {
+      if (!ctx.isOwner) {
+        throw new Error('权限不足：非主人会话不允许跨会话操作其他群聊或私聊');
+      }
+      if (!token) return;
+      if (String(token) === String(targetSt.agentToken)) return;
+      const curSt = socialStore.get(currentKey);
+      if (String(token) === String(curSt.agentToken)) return;
+      throw new Error('会话令牌无效：跨会话发送时请传当前主人会话令牌或省略 token');
+    }
+    if (!currentKey && ctx.isOwner) {
+      if (!token || String(token) === String(targetSt.agentToken)) return;
+    }
+    requireToken(targetSt, token);
+  }
+
+  function allowedSendImageDirs() {
+    const curCfg = getConfig();
+    const charImgDir = path.join(characterPaths(paths, curCfg.characterId || 'deepseek').dir, 'images');
+    return [paths.mediaDir, paths.filesDir, charImgDir];
+  }
+
+  function outboundImageMaxBytes() {
+    return 8 * 1024 * 1024;
+  }
+
+  async function loadOutboundImage(source) {
+    const raw = String(source || '').trim();
+    if (!raw) {
+      throw new Error('send_image 需要图片来源：filePath=本地图片，url=http(s) 图片地址，也支持 base64:// 或 data:image/...;base64,...');
+    }
+    const maxBytes = outboundImageMaxBytes();
+    const checked = (buf, from) => {
+      if (!buf || !buf.length) throw new Error('图片内容为空：' + from);
+      if (buf.length > maxBytes) throw new Error('图片约 ' + (buf.length / 1048576).toFixed(1) + 'MB，超过上限 ' + Math.round(maxBytes / 1048576) + 'MB');
+      if (!looksLikeImageBuffer(buf)) throw new Error('目标不是有效图片（只支持 PNG/JPEG/GIF/WebP）：' + from);
+      return { buffer: buf, from };
+    };
+    if (raw.startsWith('base64://') || raw.startsWith('data:image/')) {
+      let b64 = '';
+      if (raw.startsWith('base64://')) {
+        b64 = raw.slice('base64://'.length);
+      } else {
+        const comma = raw.indexOf(',');
+        const head = comma > 0 ? raw.slice(0, comma) : '';
+        if (comma < 0 || !head.includes(';base64')) throw new Error('data URI 需为 data:image/...;base64,... 格式');
+        b64 = raw.slice(comma + 1);
+      }
+      const buf = Buffer.from(b64, 'base64');
+      return checked(buf, 'base64');
+    }
+    if (raw.startsWith('http://') || raw.startsWith('https://')) {
+      try {
+        const res = await safeFetchBuffer(raw, maxBytes, { timeoutMs: 15000 });
+        return checked(res && res.buffer, raw);
+      } catch (err) {
+        throw new Error('图片地址抓取失败：' + (err && err.message ? err.message : String(err)));
+      }
+    }
+    const safePath = assertPathInside(raw, allowedSendImageDirs());
+    return checked(fs.readFileSync(safePath), safePath);
+  }
+
+  function resolveStickerImageSeg(fileSpec) {
+    const raw = String(fileSpec || '').trim();
+    if (/^(?:base64:\/\/|https?:\/\/)/i.test(raw)) {
+      return { type: 'image', data: { file: raw } };
+    }
+    try {
+      const safePath = assertPathInside(raw, [paths.stateDir, paths.mediaDir, paths.filesDir]);
+      if (fs.existsSync(safePath)) {
+        const buf = fs.readFileSync(safePath);
+        if (looksLikeImageBuffer(buf)) {
+          return { type: 'image', data: { file: `base64://${buf.toString('base64')}` } };
+        }
+      }
+    } catch {}
+    return { type: 'image', data: { file: raw } };
+  }
+
   function protectedIdsOf(cfg) {
     const ids = [];
     if (cfg.ownerQQ) ids.push(String(cfg.ownerQQ));
     return ids;
   }
 
-  async function dispatchTextOrSegments(key, text, { replyToMessageId = '', atUserId = '' } = {}) {
+  async function dispatchTextOrSegments(key, text, { replyToMessageId = '', atUserId = '', extraSegments = [] } = {}) {
     const cfg = getConfig();
     assertOutboundSafe(text, {
       protectedIds: protectedIdsOf(cfg),
@@ -63,7 +180,10 @@ export function createQqTool({ paths, getConfig, socialStore, waitQueue, sticker
     const segs = [];
     if (replyToMessageId) segs.push({ type: 'reply', data: { id: String(replyToMessageId) } });
     if (atUserId) segs.push({ type: 'at', data: { qq: String(atUserId) } });
-    segs.push({ type: 'text', data: { text: String(text) } });
+    if (String(text || '').trim()) segs.push({ type: 'text', data: { text: String(text) } });
+    for (const seg of Array.isArray(extraSegments) ? extraSegments : []) {
+      if (seg && seg.type) segs.push(seg);
+    }
 
     const isGroup = key.startsWith('group:');
     const targetId = key.replace(/^(group|private):/, '');
@@ -86,7 +206,14 @@ export function createQqTool({ paths, getConfig, socialStore, waitQueue, sticker
   return async function executeQq(args = {}, ctx = {}) {
     const cfg = getConfig();
     const act = String(args.action || '').trim().toLowerCase();
-    const key = String(args.key || ctx.conversationKey || '').trim();
+    const explicitKeyRaw = String(
+      args.key
+      || (act !== 'todo' ? (args.target || '') : '')
+      || (args.groupId || args.group_id ? `group:${String(args.groupId || args.group_id).trim()}` : ''),
+    ).trim();
+    let key = explicitKeyRaw
+      ? normalizeConversationKey(explicitKeyRaw)
+      : String(ctx.conversationKey || '').trim();
     if (!act) throw new Error('qq 工具缺少 action 参数（可用 tool_help(topic="qq") 查看）');
 
     if (act === 'contacts') {
@@ -233,6 +360,12 @@ export function createQqTool({ paths, getConfig, socialStore, waitQueue, sticker
       return await onebot.checkLoginStatus({ fresh: true });
     }
 
+    if (act === 'now') {
+      // 只读时钟：模型心算「现在几点 / 昨天几号 / 今天星期几」经常错，直接给准确的。
+      // 不吃权限、不写数据、不发消息，任何会话都能问。
+      return { ok: true, ...nowInfo(args.at ? Number(args.at) : undefined) };
+    }
+
     if (act === 'list_groups') {
       checkPermission(ctx, 'owner');
       if (!cfg.snowluma?.enabled) return { simulated: true, groups: [] };
@@ -244,9 +377,10 @@ export function createQqTool({ paths, getConfig, socialStore, waitQueue, sticker
       };
     }
 
-    if (!key) throw new Error('该 QQ 操作需要传入会话 key');
+    if (!key) throw new Error('该 QQ 操作需要传入会话 key（格式如 group:<群号> 或 private:<QQ号>）');
+    key = normalizeConversationKey(key);
     const st = socialStore.get(key);
-    requireToken(st, args.token);
+    requireSessionAuth(key, st, args.token, ctx);
 
     if (act === 'snapshot' || act === 'unread') {
       const afterSeq = Number(args.afterSeq) || 0;
@@ -401,7 +535,7 @@ export function createQqTool({ paths, getConfig, socialStore, waitQueue, sticker
       const found = stickers.list().find((s) => s.id === sid);
       if (!found) throw new Error('未找到编号为 ' + sid + ' 的收藏表情');
       if (!cfg.snowluma?.enabled) return { simulated: true, sticker: found.id };
-      const seg = { type: 'image', data: { file: found.file } };
+      const seg = resolveStickerImageSeg(found.file);
       const targetId = key.replace(/^(group|private):/, '');
       return key.startsWith('group:') ? await onebot.sendGroupMsg(targetId, [seg]) : await onebot.sendPrivateMsg(targetId, [seg]);
     }
@@ -485,12 +619,11 @@ export function createQqTool({ paths, getConfig, socialStore, waitQueue, sticker
     }
 
     if (act === 'send_image') {
-      if (!args.filePath) throw new Error('send_image 需要 filePath（必须在允许媒体/文件柜目录内）');
-      const safePath = assertPathInside(args.filePath, [paths.mediaDir, paths.filesDir]);
-      const buf = fs.readFileSync(safePath);
-      if (!looksLikeImageBuffer(buf)) throw new Error('目标文件不是有效图片');
-      if (!cfg.snowluma?.enabled) return { ok: true, simulated: true, filePath: safePath };
-      const seg = { type: 'image', data: { file: pathToFileURL(safePath).href } };
+      const imageSource = String(args.filePath || args.url || args.image || args.imageUrl || args.path || args.base64 || '').trim();
+      const loaded = await loadOutboundImage(imageSource);
+      const buf = loaded.buffer;
+      if (!cfg.snowluma?.enabled) return { ok: true, simulated: true, filePath: loaded.from, source: loaded.from };
+      const seg = { type: 'image', data: { file: `base64://${buf.toString('base64')}` } };
       const targetId = key.replace(/^(group|private):/, '');
       const res = key.startsWith('group:') ? await onebot.sendGroupMsg(targetId, [seg]) : await onebot.sendPrivateMsg(targetId, [seg]);
       socialStore.appendInbound(key, {
@@ -500,7 +633,12 @@ export function createQqTool({ paths, getConfig, socialStore, waitQueue, sticker
         plain: '[图片]',
         messageId: res?.message_id || '',
       });
-      return { ok: true, sent: 1, messageId: res?.message_id || '' };
+      memoryService?.appendSelf({
+        conversationKey: key,
+        speakerName: cfg.selfName || 'Cetus',
+        text: '[图片]',
+      });
+      return { ok: true, sent: 1, messageId: res?.message_id || '', source: loaded.from };
     }
 
     if (act === 'read_file') {
@@ -888,7 +1026,55 @@ export function createQqTool({ paths, getConfig, socialStore, waitQueue, sticker
       return { ok: true, closed: true, closure: rec };
     }
 
+    if (act === 'share_card') {
+      checkPermission(ctx, 'owner', { allowAutonomySelf: true });
+      const share = args.share && typeof args.share === 'object' ? args.share : {};
+      const title = String(share.title || args.title || '').trim();
+      const url = String(share.url || args.url || '').trim();
+      if (!title || !url) throw new Error('share_card 需要 title 与 url');
+      if (!key) throw new Error('share_card 需要目标会话 key');
+      const content = String(share.content || args.content || '').slice(0, 200);
+      const image = String(share.image || args.image || '').trim();
+      const cfgNow = getConfig();
+      assertOutboundSafe([title, content].join(' '), {
+        protectedIds: protectedIdsOf(cfgNow),
+        surface: 'QQ 卡片',
+        allowKnownIds: key === `private:${cfgNow.ownerQQ}`,
+      });
+      const mini = share.miniApp && typeof share.miniApp === 'object' ? share.miniApp : null;
+      let segments;
+      let mode = 'share';
+      if (mini) {
+        // Vela 同款：让 SnowLuma 生成小程序卡片（get_mini_app_ark），再以 json 段发出。
+        // 自己拼 structmsg 会被 QQ 判「发送者版本过低」，上游生成的 ARK 不会。
+        const ark = await onebot.call('get_mini_app_ark', {
+          type: String(mini.type || 'bili'),
+          title: String(mini.title || title).slice(0, 60),
+          desc: String(mini.desc || content).slice(0, 120),
+          pic_url: String(mini.picUrl || image || ''),
+          jump_url: String(mini.jumpUrl || url),
+        });
+        const card = ark?.data ?? ark;
+        if (!card || typeof card !== 'object') throw new Error('没拿到卡片数据（get_mini_app_ark 返回异常）');
+        segments = [{ type: 'json', data: { data: JSON.stringify(card) } }];
+        mode = 'miniApp';
+      } else {
+        segments = [{ type: 'share', data: { url, title, content, image } }];
+      }
+      const r = await dispatchTextOrSegments(key, '', { extraSegments: segments });
+      // 卡片后补一条可点链接（Vela 同款兜底：部分 QQ 会把小程序卡显示成「内测中」）
+      const linkText = String(share.linkText || '').trim();
+      if (linkText && r.sent) {
+        try { await dispatchTextOrSegments(key, linkText, {}); } catch {}
+      }
+      return { ok: true, action: 'share_card', mode, key, title, url, sent: r.sent === true, simulated: r.simulated === true, messageId: r.messageId || '' };
+    }
+
     if (act === 'send' || act === 'reply_and_finish') {
+      const autonomyCfg = ctx.autonomySelf && autonomyStore ? normalizeAutonomyConfig(getConfig().autonomy) : null;
+      if (autonomyCfg && !autonomyStore.canInitiate(key, { maxPerPersonPerDay: autonomyCfg.maxPerPersonPerDay, maxTotalPerDay: autonomyCfg.maxTotalPerDay }).allowed) {
+        throw new Error('自主联系额度已用完（每人/全局每日上限），这次不发送');
+      }
       const rawMsgs = args.messages !== undefined ? (Array.isArray(args.messages) ? args.messages : [args.messages]) : (args.text ? [args.text] : []);
       const list = rawMsgs.map((x) => String(x ?? '').trim()).filter(Boolean);
       const stickerId = String(args.stickerId || '').trim();
@@ -931,6 +1117,9 @@ export function createQqTool({ paths, getConfig, socialStore, waitQueue, sticker
         });
         results.push(r);
       }
+      if (autonomyCfg) {
+        autonomyStore.record({ targetKey: key, status: 'enqueued', reason: 'autonomy_free', count: true, now: Date.now() });
+      }
 
       // 一步复合动作：可选顺手发送一张表情包
       let stickerSent = null;
@@ -940,14 +1129,15 @@ export function createQqTool({ paths, getConfig, socialStore, waitQueue, sticker
         if (!cfg.snowluma?.enabled) {
           stickerSent = { simulated: true, sticker: found.id };
         } else {
-          const seg = { type: 'image', data: { file: found.file } };
+          const seg = resolveStickerImageSeg(found.file);
           const targetId = key.replace(/^(group|private):/, '');
           stickerSent = key.startsWith('group:') ? await onebot.sendGroupMsg(targetId, [seg]) : await onebot.sendPrivateMsg(targetId, [seg]);
         }
       }
 
       const autoSeq = args.throughSeq ?? (st.unread?.[st.unread.length - 1]?.seq ?? st.readThroughSeq);
-      const shouldClose = act === 'reply_and_finish' || args.close === true;
+      const isCross = Boolean(ctx.conversationKey && key !== ctx.conversationKey);
+      const shouldClose = (act === 'reply_and_finish' && !isCross) || args.close === true;
       if (shouldClose) {
         const rec = makeClosureRecord({
           reason: args.reason || 'natural',

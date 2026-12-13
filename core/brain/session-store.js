@@ -1,9 +1,16 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { atomicWriteJson } from '../config.js';
+import { partsOf } from '../time-format.js';
 
 function safeFileKey(sessionKey) {
   return String(sessionKey || 'default').replace(/[^a-zA-Z0-9_.-]/g, '_');
+}
+
+function formatHistoryStamp(ms) {
+  const p = partsOf(ms);
+  const pad2 = (n) => String(n).padStart(2, '0');
+  return `[${pad2(p.mo)}-${pad2(p.da)} ${pad2(p.H)}:${pad2(p.Mi)}] `;
 }
 
 /**
@@ -34,14 +41,31 @@ export function prepareHistoryForModel(messages = [], { keepRecentToolTurns = 2,
   }
 
   return list.map((m, idx) => {
-    if (idx < recentCutoffIdx && m?.role === 'tool' && typeof m.content === 'string' && m.content.length > collapseThreshold) {
-      const toolName = idToTool.get(m.tool_call_id) || 'tool';
+    const raw = m && typeof m === 'object' ? m : {};
+    const hasAt = Object.prototype.hasOwnProperty.call(raw, 'at');
+    const msgAt = raw.at;
+    let out = raw;
+    if (hasAt) {
+      const { at: _removed, ...rest } = raw;
+      out = rest;
+    }
+    if (
+      out.role === 'user'
+      && Number.isFinite(Number(msgAt))
+      && Number(msgAt) > 0
+      && typeof out.content === 'string'
+      && !/^\[\d{2}-\d{2} \d{2}:\d{2}\]/.test(out.content)
+    ) {
+      out = { ...out, content: `${formatHistoryStamp(msgAt)}${out.content}` };
+    }
+    if (idx < recentCutoffIdx && out?.role === 'tool' && typeof out.content === 'string' && out.content.length > collapseThreshold) {
+      const toolName = idToTool.get(out.tool_call_id) || 'tool';
       return {
-        ...m,
-        content: `[已折叠历史工具结果(${toolName})，原长 ${m.content.length} 字，如需细节请重新调用]`,
+        ...out,
+        content: `[已折叠历史工具结果(${toolName})，原长 ${out.content.length} 字，如需细节请重新调用]`,
       };
     }
-    return m;
+    return out;
   });
 }
 

@@ -6,6 +6,8 @@ import { renderChat } from './pages/chat.js';
 import { renderConnect } from './pages/connect.js';
 import { renderTools } from './pages/tools.js';
 import { renderBrain } from './pages/brain.js';
+import { renderMind } from './pages/mind.js';
+import { renderNotes } from './pages/notes.js';
 import { renderChannels } from './pages/channels.js';
 import { renderMemory } from './pages/memory.js';
 import { renderOps } from './pages/ops.js';
@@ -13,10 +15,12 @@ import { renderAccess } from './pages/access.js';
 import { renderTown } from './pages/town.js';
 import { renderMedia } from './pages/media.js';
 import { renderInbox } from './pages/inbox.js';
+import { renderBiliToday } from './pages/bili.js';
 
 const PAGES = {
   overview: { title: '首页', sub: 'Cetus 状态、今日概况与快捷互动', render: renderOverview },
   chat: { title: '对话', sub: '与 Cetus 直接对话（独立沙箱或主人私聊视角）', render: renderChat },
+  bili: { title: 'B站今日', sub: '今天刷过的视频：标题、封面、点赞与评论状态（当天留、跨天自动清）', render: renderBiliToday },
   inbox: { title: '收件箱', sub: 'QQ / B站 / QQ 空间 / 鱼缸小镇统一消息流与待办核对', render: renderInbox },
   memory: { title: '记忆与人设', sub: '分层记忆检索、重要事实、人物侧写与主人记事本', render: renderMemory },
   connect: { title: '连接与能力', sub: 'QQ / B站 / 小镇连接状态、能力分层与思考深度偏好', render: renderConnect },
@@ -24,7 +28,9 @@ const PAGES = {
   tools: { title: '分层工具中心', sub: '工具数不设上限 · 常用工具列固定管理与大类分级测试台', dev: true, render: renderTools },
   channels: { title: '高级通道与策略', sub: '全量防误触开关面板、OneBot 连接与白名单底层配置', dev: true, render: renderChannels },
   brain: { title: '大脑与四件套', sub: '角色卡、安全边界、上下文 Token 构成、模型参数与 Traces', dev: true, render: renderBrain },
-  town: { title: '鱼缸小镇调试', sub: '真实接口状态、只读查询、动作提交与调用日志', dev: true, render: renderTown },
+  mind: { title: '心智与自主发起', sub: '情绪、自我叙事、schema、习惯、意图与自主发起控制', dev: true, render: renderMind },
+  notes: { title: 'Cetus 笔记', sub: '她自己记的笔记，只读查看', dev: true, render: renderNotes },
+  town: { title: '鱼缸小镇', sub: 'Cetus 在鱼缸岛的位置、资产、串门聊天、鲸遇动态、周边地图与收藏', render: renderTown },
   ops: { title: '日志、备份与导入', sub: '结构化运行日志、快照回滚与旧版数据只读导入', dev: true, render: renderOps },
   access: { title: '安全与访问控制', sub: '访问口令、一次性远控链接与可写 IP 白名单', dev: true, render: renderAccess },
 };
@@ -122,12 +128,24 @@ async function refreshStatusBar() {
 
     const effortTag = s.model?.reasoningEffort ? ` · ${esc(s.model.reasoningEffort)}` : '';
 
+    const townPill = (() => {
+      const t = s.town;
+      if (t?.running && t?.connected) {
+        return `<span class="pill ok" data-go-page="town" style="cursor:pointer" title="点击进入鱼缸小镇"><i></i>小镇 ${esc(t.townName || '在线')} · 答${esc(t.answered || 0)}</span>`;
+      }
+      if (t?.enabled) {
+        return `<span class="pill warn" data-go-page="town" style="cursor:pointer" title="点击进入鱼缸小镇"><i></i>小镇 连接中</span>`;
+      }
+      return `<span class="pill" data-go-page="town" style="cursor:pointer" title="点击进入鱼缸小镇"><i></i>小镇 待机</span>`;
+    })();
+
     const list = [
       s.lastFailure
         ? `<span class="pill err" title="${esc(String(s.lastFailure?.error || ''))}"><i></i>最近回合失败</span>`
         : `<span class="pill ${s.model?.apiKeySet ? 'ok' : 'warn'}"><i></i>${esc(s.model?.model || 'dsv4.1')}${effortTag}</span>`,
       qqPill,
       `<span class="pill ${s.bili?.enabled ? 'ok' : ''}"><i></i>B站 ${s.bili?.enabled ? '就绪' : '关闭'}</span>`,
+      townPill,
       ...(s.inbox?.needsReview > 0
         ? [`<span class="pill err"><i></i>收件箱 复核${esc(s.inbox.needsReview)}</span>`]
         : (s.inbox?.pending > 0 ? [`<span class="pill warn"><i></i>收件箱 ${esc(s.inbox.pending)}</span>`] : [])),
@@ -181,6 +199,11 @@ applyDevModeUi();
 
 document.querySelectorAll('[data-page]').forEach((btn) => {
   btn.addEventListener('click', () => openPage(btn.dataset.page));
+});
+
+document.getElementById('statusPills')?.addEventListener('click', (e) => {
+  const pill = e.target.closest?.('[data-go-page]');
+  if (pill?.dataset?.goPage) openPage(pill.dataset.goPage);
 });
 
 document.querySelectorAll('.js-dev-toggle').forEach((btn) => {

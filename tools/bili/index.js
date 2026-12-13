@@ -9,6 +9,7 @@ import { FOCUS_TOPICS, parseSearchItem, selectFocusPicks } from './focus-core.mj
 import { biliGet, biliPostForm, extractBvid, fetchBiliView, getWbiKeys, readBiliCredentials, signWbiParams } from './api.js';
 import { buildSubtitleOutline, fetchAndCacheSubtitles, searchSubtitleBody } from './subtitles.js';
 import { buildBiliVideoIndex, queryBiliVideoIndex } from './video-index.js';
+import { listToday, localDay, patchItem, saveCover, upsertItem } from './watch-pool.mjs';
 
 function readJson(file, fallback) {
   if (!fs.existsSync(file)) return fallback;
@@ -39,13 +40,26 @@ export function createBiliTool({ paths, getConfig, qqToolExec, memoryService, so
   function getQuotaToday() {
     const day = localDayKey();
     const q = readJson(stateFiles.quota, { days: {} });
-    const d = q.days?.[day] || { comments: 0, dynamics: 0, shares: 0, dm: 0, danmaku: 0 };
+    const d = {
+      comments: 0,
+      dynamics: 0,
+      shares: 0,
+      dm: 0,
+      danmaku: 0,
+      autoComments: 0,
+      autoDynamics: 0,
+      commentedBvids: [],
+      ...(q.days?.[day] || {}),
+    };
+    if (!Array.isArray(d.commentedBvids)) d.commentedBvids = [];
     return { day, data: q, today: d };
   }
 
-  function bumpQuota(field) {
+  function bumpQuota(field, { autoField = '', bvid = '' } = {}) {
     const { day, data, today } = getQuotaToday();
     today[field] = (today[field] || 0) + 1;
+    if (autoField) today[autoField] = (today[autoField] || 0) + 1;
+    if (bvid && !today.commentedBvids.includes(bvid)) today.commentedBvids.push(bvid);
     data.days = data.days || {};
     data.days[day] = today;
     atomicWriteJson(stateFiles.quota, data);
@@ -74,7 +88,7 @@ export function createBiliTool({ paths, getConfig, qqToolExec, memoryService, so
       throw new Error('B站通道已被控制台关闭');
     }
     const act = String(args.action || '').trim().toLowerCase();
-    if (BILI_WRITE_ACTIONS.has(act) && ctx && ctx.isOwner === false) {
+    if (BILI_WRITE_ACTIONS.has(act) && ctx && ctx.isOwner === false && !ctx.autonomySelf) {
       if (BILI_APPROVAL_ACTIONS.has(act) && approvalsStore && approvalsStore.isEnabled()) {
         if (args.go !== true) {
           return {
@@ -144,6 +158,17 @@ export function createBiliTool({ paths, getConfig, qqToolExec, memoryService, so
       const wh = readJson(stateFiles.watchHistory, { items: [] });
       const limit = Math.max(1, Math.min(50, Number(args.limit) || 20));
       return { items: (wh.items || []).slice(0, limit) };
+    }
+
+    if (act === 'today') {
+      const items = listToday(paths);
+      return {
+        day: localDay(),
+        count: items.length,
+        dir: path.join(paths.biliDir, 'watch-pool', localDay()),
+        note: '这是今天刷过的视频（标题+封面路径）。封面可以直接用 qq(action="send_image", filePath=coverFile) 发出去，或挑一张给说说/动态配图；跨天自动清空。',
+        items,
+      };
     }
 
     if (act === 'search') {
@@ -247,11 +272,31 @@ export function createBiliTool({ paths, getConfig, qqToolExec, memoryService, so
         } catch {}
       }
 
-      // 记录观看历史与见闻
+      // 记录观看历史、今日图片池与见闻
       const wh = readJson(stateFiles.watchHistory, { items: [] });
       const day = localDayKey();
       wh.items = [{ bvid, aid, title: view.title, author: view.owner?.name || '', day, at: Date.now() }, ...(wh.items || []).filter((x) => x.bvid !== bvid)].slice(0, 300);
       atomicWriteJson(stateFiles.watchHistory, wh);
+
+      // 今日「刷过的视频」池：标题 + 封面（当天留、跨天自动清），控制台「今天刷了什么」页与发图都从这里取。
+      const picUrl = view.pic ? (String(view.pic).startsWith('http') ? String(view.pic) : 'https:' + String(view.pic)) : '';
+      let coverFile = '';
+      if (picUrl) {
+        try {
+          const dl = await safeFetchBuffer(picUrl, 2 * 1024 * 1024);
+          coverFile = saveCover(paths, day, bvid, dl.buffer, dl.mime || 'image/jpeg');
+        } catch {}
+      }
+      upsertItem(paths, {
+        bvid,
+        title: view.title,
+        author: view.owner?.name || '',
+        cover: picUrl,
+        coverFile,
+        url: `https://www.bilibili.com/video/${bvid}`,
+        watchedAt: Date.now(),
+      }, { day });
+
       memoryService?.insertZoneNote({
         zone: 'bili',
         day,
@@ -404,11 +449,23 @@ export function createBiliTool({ paths, getConfig, qqToolExec, memoryService, so
       if (!oid) throw new Error('缺少 bvid 或 oid');
       const dry = requireDryOrGo(args, { oid, bvid, message: msg, root: args.root || '', parent: args.parent || '' });
       if (dry) return dry;
+      const isAutoWrite = Boolean(ctx?.autonomySelf && !ctx?.isOwner) && args.force !== true;
+      if (isAutoWrite) {
+        const { day: qDay, today } = getQuotaToday();
+        if (bvid && (today.commentedBvids.includes(bvid) || listToday(paths, { day: qDay }).some((x) => x.bvid === bvid && x.commented === true))) {
+          return { ok: true, skipped: true, duplicate: true, bvid, note: '今天已经评论过这个视频，自动跳过不重复评论' };
+        }
+        const maxAutoComments = cfg.bili?.autonomyDailyComments === undefined ? 5 : Math.max(0, Number(cfg.bili.autonomyDailyComments) || 0);
+        if (maxAutoComments > 0 && (today.autoComments || 0) >= maxAutoComments) {
+          throw new Error('今日自主 B站评论已达上限（' + (today.autoComments || 0) + '/' + maxAutoComments + ' 条）');
+        }
+      }
       const form = { type: '1', oid: String(oid), message: msg };
       if (args.root) form.root = String(args.root);
       if (args.parent) form.parent = String(args.parent);
       const res = await biliPostForm('https://api.bilibili.com/x/v2/reply/add', form, { cookieHeader: cookie, csrf: creds?.bili_jct });
-      bumpQuota('comments');
+      bumpQuota('comments', { autoField: isAutoWrite ? 'autoComments' : '', bvid });
+      if (bvid) patchItem(paths, bvid, { commented: true, commentedAt: Date.now(), commentText: msg.slice(0, 200) });
       return { ok: true, oid, rpid: res?.rpid_str || res?.rpid || '' };
     }
 
@@ -443,6 +500,14 @@ export function createBiliTool({ paths, getConfig, qqToolExec, memoryService, so
       checkOut(text, cfg, 'B站动态');
       const dry = requireDryOrGo(args, { kind: args.kind || act, text, bvid: args.bvid || '' });
       if (dry) return dry;
+      const isAutoWrite = Boolean(ctx?.autonomySelf && !ctx?.isOwner) && args.force !== true;
+      if (isAutoWrite) {
+        const { today } = getQuotaToday();
+        const maxAutoDynamics = cfg.bili?.autonomyDailyDynamics === undefined ? 2 : Math.max(0, Number(cfg.bili.autonomyDailyDynamics) || 0);
+        if (maxAutoDynamics > 0 && (today.autoDynamics || 0) >= maxAutoDynamics) {
+          throw new Error('今日自主 B站动态已达上限（' + (today.autoDynamics || 0) + '/' + maxAutoDynamics + ' 条）');
+        }
+      }
       if (!cookie || !creds?.bili_jct) throw new Error('发动态需要登录 B站凭据');
       const body = {
         dyn_req: {
@@ -463,18 +528,18 @@ export function createBiliTool({ paths, getConfig, qqToolExec, memoryService, so
       const dyn = readJson(stateFiles.dynamics, { items: [] });
       dyn.items.unshift({ id: dynId, kind: args.kind || act, bvid: args.bvid || '', text, at: Date.now() });
       atomicWriteJson(stateFiles.dynamics, { items: dyn.items.slice(0, 100) });
-      bumpQuota('dynamics');
+      bumpQuota('dynamics', { autoField: isAutoWrite ? 'autoDynamics' : '' });
       return { ok: true, dynId, text };
     }
 
     if (act === 'share_to_qq') {
-      checkPermission(ctx, 'owner');
+      checkPermission(ctx, 'owner', { allowAutonomySelf: true });
       if (cfg.capabilities?.shareToFriends === false) throw new Error('分享到 QQ 已被控制台关闭');
       const bvid = extractBvid(args.bvid || '');
       if (!bvid) throw new Error('share_to_qq 需要有效的 bvid');
       const targetKey = String(args.key || (cfg.ownerQQ ? `private:${cfg.ownerQQ}` : '')).trim();
       if (!targetKey) throw new Error('未指定接收方 key 且未配置 ownerQQ');
-      if (!ctx.isOwner && targetKey !== `private:${cfg.ownerQQ}`) {
+      if (!ctx.isOwner && !ctx.autonomySelf && targetKey !== `private:${cfg.ownerQQ}`) {
         throw new Error('非主人会话不允许向任意第三方群或好友主动分享视频');
       }
       const note = String(args.note || '').trim();
@@ -484,9 +549,37 @@ export function createBiliTool({ paths, getConfig, qqToolExec, memoryService, so
       if (dry) return dry;
       if (!qqToolExec) throw new Error('QQ 工具未就绪');
       const st = args.socialToken || socialStore?.get?.(targetKey)?.agentToken || '';
+      // 卡片默认走 SnowLuma `get_mini_app_ark` 生成的小程序卡（Vela 同款，实测能显示）：
+      // 自己拼 structmsg 会被 QQ 判「发送者版本过低」；card:false 可强制只发文本。
+      if (args.card !== false) {
+        try {
+          const view = await fetchBiliView(bvid, { cookieHeader: cookie });
+          const pic = view.pic ? (String(view.pic).startsWith('http') ? String(view.pic) : 'https:' + String(view.pic)) : '';
+          const content = [note, view.owner?.name ? 'UP：' + view.owner.name : ''].filter(Boolean).join(' · ').slice(0, 120);
+          await qqToolExec({
+            action: 'share_card',
+            key: targetKey,
+            token: st,
+            share: {
+              title: view.title || `B站视频 ${bvid}`,
+              url,
+              content,
+              image: pic,
+              // Vela 同款：让 SnowLuma 生成小程序卡片；自己拼 structmsg 会被 QQ 判「发送者版本过低」
+              miniApp: { type: 'bili', title: view.title || `B站视频 ${bvid}`, desc: content, picUrl: pic, jumpUrl: url },
+              linkText: note ? note + '\n视频链接：' + url : '视频链接：' + url,
+            },
+          }, ctx);
+          bumpQuota('shares');
+          return { ok: true, sharedTo: targetKey, bvid, url, card: true, mode: 'miniApp', note: '小程序卡片已发出（点开若提示「小程序已下架」是 B站 侧限制）' };
+        } catch (err) {
+          // 卡片失败 → 继续走文本，下面会重试；把原因带回去方便排查
+          args.__cardError = err?.message ? String(err.message).slice(0, 200) : String(err).slice(0, 200);
+        }
+      }
       await qqToolExec({ action: 'send', key: targetKey, token: st, messages: [messageText] }, ctx);
       bumpQuota('shares');
-      return { ok: true, sharedTo: targetKey, bvid, url };
+      return { ok: true, sharedTo: targetKey, bvid, url, card: false, ...(args.__cardError ? { cardError: args.__cardError } : {}) };
     }
 
     if (act === 'triple') {
@@ -499,11 +592,20 @@ export function createBiliTool({ paths, getConfig, qqToolExec, memoryService, so
       if (!bvid) return { ok: true, status: tri.days?.[day] || null };
       const dry = requireDryOrGo(args, { day, bvid, coin: 1 });
       if (dry) return dry;
+      const isAutoWrite = Boolean(ctx?.autonomySelf && !ctx?.isOwner) && args.force !== true;
+      if (isAutoWrite) {
+        const doneToday = Array.isArray(tri.days?.[day]?.items) && tri.days[day].items.some((x) => x.bvid === bvid);
+        const seenLiked = listToday(paths, { day }).some((x) => x.bvid === bvid && x.liked === true);
+        if (doneToday || seenLiked) {
+          return { ok: true, skipped: true, duplicate: true, bvid, note: '今天已经给这个视频三连过了，自动跳过' };
+        }
+      }
       await biliPostForm('https://api.bilibili.com/x/web-interface/archive/like/triple', { bvid }, { cookieHeader: cookie, csrf: creds?.bili_jct });
       const prevItems = Array.isArray(tri.days?.[day]?.items) ? tri.days[day].items : [];
       const item = { bvid, like: true, coin: 1, fav: true, at: Date.now() };
       tri.days[day] = { bvid, like: true, coin: 1, fav: true, done: true, at: item.at, items: [item, ...prevItems.filter((x) => x.bvid !== bvid)].slice(0, 50) };
       atomicWriteJson(stateFiles.triple, tri);
+      patchItem(paths, bvid, { liked: true, likedAt: Date.now() });
       return { ok: true, day, bvid, done: true };
     }
 
@@ -526,7 +628,7 @@ export function createBiliTool({ paths, getConfig, qqToolExec, memoryService, so
     }
 
     if (act === 'dm') {
-      checkPermission(ctx, 'owner');
+      checkPermission(ctx, 'owner', { allowAutonomySelf: true });
       const receiverMid = String(args.receiverMid || args.mid || '').replace(/\D/g, '');
       const text = String(args.text || args.message || '').trim();
       if (!receiverMid || !text) throw new Error('dm 需要 receiverMid 和 text');

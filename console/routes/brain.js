@@ -20,6 +20,7 @@ export async function handleBrainRoutes({ req, res, url, app, auth }) {
       socialStore,
       sessionStore,
       sessionKey,
+      mind: app.mind || null,
     });
     return sendJson(res, 200, { ok: true, ...breakdown });
   }
@@ -224,6 +225,91 @@ export async function handleBrainRoutes({ req, res, url, app, auth }) {
       });
     }
     return sendJson(res, result.ok ? 200 : 400, result);
+  }
+
+  if (url.pathname === '/api/brain/mind' && req.method === 'GET') {
+    if (!app.mind) return sendJson(res, 503, { ok: false, message: '心智层未初始化' });
+    return sendJson(res, 200, { ok: true, ...app.mind.status() });
+  }
+
+  if (url.pathname === '/api/brain/mind/feedback' && req.method === 'POST') {
+    if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
+    if (!app.mind) return sendJson(res, 503, { ok: false, message: '心智层未初始化' });
+    const body = await readJsonBody(req);
+    const kind = ['praise', 'reprimand', 'ignore'].includes(String(body.kind || '')) ? String(body.kind) : 'ignore';
+    const result = app.mind.noteFeedback({
+      kind,
+      text: String(body.text || '').slice(0, 500),
+      targetKey: String(body.targetKey || '').slice(0, 80),
+      behavior: String(body.behavior || '').slice(0, 80),
+      source: String(body.source || 'owner').slice(0, 40),
+    });
+    app.logger.audit('mind.feedback', { kind, behavior: body.behavior || '', text: String(body.text || '').slice(0, 80) });
+    return sendJson(res, 200, { ok: true, result, status: app.mind.status() });
+  }
+
+  if (url.pathname === '/api/brain/mind/reflect' && req.method === 'POST') {
+    if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
+    if (!app.mind) return sendJson(res, 503, { ok: false, message: '心智层未初始化' });
+    try {
+      const result = await app.mind.reflectDaily({ ask: app.askDream, force: true, source: 'manual' });
+      app.logger.audit('mind.reflect', { day: result?.reflection?.day || '', deltaNote: result?.reflection?.deltaNote || '' });
+      return sendJson(res, 200, { ok: true, ...result, status: app.mind.status() });
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, message: err?.message ?? String(err) });
+    }
+  }
+
+  if (url.pathname === '/api/brain/mind/rollback' && req.method === 'POST') {
+    if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
+    if (!app.mind) return sendJson(res, 503, { ok: false, message: '心智层未初始化' });
+    const body = await readJsonBody(req);
+    const id = String(body?.id || '').trim();
+    if (!id) return sendJson(res, 400, { ok: false, message: 'id 不能为空' });
+    try {
+      const result = app.mind.rollbackReflection(id);
+      app.logger.audit('mind.rollback', { id });
+      return sendJson(res, 200, { ok: true, ...result, status: app.mind.status() });
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, message: err?.message ?? String(err) });
+    }
+  }
+
+  if (url.pathname === '/api/brain/autonomy' && req.method === 'GET') {
+    if (!app.autonomy) return sendJson(res, 503, { ok: false, message: '自主发起引擎未初始化' });
+    return sendJson(res, 200, { ok: true, ...app.autonomy.status() });
+  }
+
+  if (url.pathname === '/api/brain/autonomy' && req.method === 'POST') {
+    if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
+    if (!app.autonomy) return sendJson(res, 503, { ok: false, message: '自主发起引擎未初始化' });
+    const body = await readJsonBody(req);
+    const allowed = ['enabled', 'mode', 'dryRun', 'maxPerPersonPerDay', 'maxTotalPerDay', 'idleMinutes', 'quietHours', 'tickMinutes', 'minConfidence', 'minGapMinutes', 'maxTargets'];
+    const patch = {};
+    for (const k of allowed) {
+      if (Object.prototype.hasOwnProperty.call(body, k)) patch[k] = body[k];
+    }
+    if (patch.quietHours !== undefined) {
+      if (!Array.isArray(patch.quietHours) || patch.quietHours.length !== 2) {
+        return sendJson(res, 400, { ok: false, message: 'quietHours 必须是 [开始, 结束] 两个 HH:MM' });
+      }
+      patch.quietHours = patch.quietHours.map((v) => String(v || '').trim());
+    }
+    const next = updateConfig({ autonomy: patch });
+    app.logger.audit('autonomy.config', { patch });
+    return sendJson(res, 200, { ok: true, autonomy: next.autonomy, status: app.autonomy.status() });
+  }
+
+  if (url.pathname === '/api/brain/autonomy/run' && req.method === 'POST') {
+    if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
+    if (!app.autonomy) return sendJson(res, 503, { ok: false, message: '自主发起引擎未初始化' });
+    const body = await readJsonBody(req);
+    if (body?.dryRun === false && getConfig().autonomy?.dryRun !== false) {
+      return sendJson(res, 409, { ok: false, message: '当前配置仍是 dry-run；要真实发起请先 POST /api/brain/autonomy {"dryRun": false}' });
+    }
+    const result = await app.autonomy.runNow({ dryRun: body?.dryRun !== false });
+    app.logger.audit('autonomy.run', { dryRun: body?.dryRun !== false, action: result?.action || '', reason: result?.reason || '' });
+    return sendJson(res, 200, { ok: true, ...result });
   }
 
   return false;

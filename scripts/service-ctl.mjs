@@ -5,14 +5,9 @@ import { fileURLToPath } from 'node:url';
 import { createPaths, ensureDataDirs } from '../core/paths.js';
 import { readConfig } from '../core/config.js';
 import { isStellarLiteProcessCmd } from './keepalive-watchdog.mjs';
+import { runHandoff, runPush } from './maint/sync.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-
-async function loadMaintSync() {
-  const syncPath = path.join(ROOT, 'scripts', 'maint', 'sync.mjs');
-  if (!fs.existsSync(syncPath)) return null;
-  return await import('./maint/sync.mjs');
-}
 const START_VBS = path.join(ROOT, 'start-service.vbs');
 const AUTOSTART_NAME = 'StellarLite-Keepalive.vbs';
 
@@ -180,10 +175,7 @@ export async function startService({ waitMs = 15_000, skipMaint = false } = {}) 
     console.log('[maint] 远程维护交接：先在服务器跑记忆维护，再启动本地服务…');
     let maintRes;
     try {
-      const maintMod = await loadMaintSync();
-      maintRes = maintMod?.runHandoff
-        ? await maintMod.runHandoff({ mode: 'pre-start', log: (line) => console.log(line) })
-        : { ok: false, code: 'maint.not-installed', error: '当前分支未包含远程维护模块', hint: '如需云服务器部署与远程维护，请切换到 feat/server-deploy 分支并运行 npm install' };
+      maintRes = await runHandoff({ mode: 'pre-start', log: (line) => console.log(line) });
     } catch (err) {
       maintRes = { ok: false, code: 'maint.hook-crash', error: String(err?.message ?? err), hint: '看 scripts/maint/sync.mjs 的输出' };
     }
@@ -250,10 +242,7 @@ export async function stopService({ pushMaint = true } = {}) {
   if (maintCfg.enabled === true && pushMaint && !skipMaintEffective) {
     console.log('[maint] 收工前把记忆库快照推给服务器（夜里由服务器维护）…');
     try {
-      const maintMod = await loadMaintSync();
-      push = maintMod?.runPush
-        ? await maintMod.runPush({ log: (line) => console.log(line) })
-        : { ok: false, code: 'maint.not-installed', error: '当前分支未包含远程维护模块', hint: '如需云服务器部署与远程维护，请切换到 feat/server-deploy 分支并运行 npm install' };
+      push = await runPush({ log: (line) => console.log(line) });
     } catch (err) {
       push = { ok: false, code: 'maint.hook-crash', error: String(err?.message ?? err), hint: '看 scripts/maint/sync.mjs 的输出' };
     }

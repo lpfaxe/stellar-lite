@@ -2,6 +2,18 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { priceUsage, peakNote, ratesAt, DEFAULT_PRICE_TABLE, totalTokensOf } from './model-prices.js';
 
+export const HARD_DAILY_LIMIT_CNY = 1.5;
+
+export function effectiveDailyLimit(cfg = {}) {
+  const configured = Number(cfg?.budget?.dailyCny);
+  const configuredHard = Number(cfg?.budget?.hardDailyCny);
+  const hardCap = Number.isFinite(configuredHard) && configuredHard > 0
+    ? Math.min(HARD_DAILY_LIMIT_CNY, configuredHard)
+    : HARD_DAILY_LIMIT_CNY;
+  const base = Number.isFinite(configured) && configured > 0 ? configured : hardCap;
+  return Math.min(hardCap, base);
+}
+
 export function localDayKey(at = Date.now()) {
   const d = new Date(at);
   const p = (n) => String(n).padStart(2, '0');
@@ -169,7 +181,7 @@ export class UsageLedger {
     const totalInput = buckets.cacheHit + buckets.cacheMiss;
     const cacheHitRate = totalInput > 0 ? buckets.cacheHit / totalInput : 0;
     const nowRates = ratesAt(this.cfg.model?.model || 'dsv4.1', now, DEFAULT_PRICE_TABLE);
-    const dailyLimit = Number(this.cfg.budget?.dailyCny) || 15;
+    const dailyLimit = effectiveDailyLimit(this.cfg);
 
     const summary = {
       day: today,
@@ -194,8 +206,9 @@ export class UsageLedger {
   checkBudget(category = 'other', peerId = '') {
     const sum = this.todaySummary();
     const budget = this.cfg.budget || {};
-    if (budget.dailyCny > 0 && sum.totalCostCny >= budget.dailyCny) {
-      return { allowed: false, reason: `今日总预算（¥${budget.dailyCny}）已用尽（¥${sum.totalCostCny.toFixed(2)}）` };
+    const hardLimit = effectiveDailyLimit(this.cfg);
+    if (hardLimit > 0 && sum.totalCostCny >= hardLimit) {
+      return { allowed: false, hard: true, reason: `今日硬性预算（¥${hardLimit}）已用尽（已花 ¥${sum.totalCostCny.toFixed(2)}），程序已中止后续模型调用` };
     }
     const catLimit = category === 'qq' ? budget.qqDailyCny : (category === 'bili' ? budget.biliDailyCny : budget.otherDailyCny);
     if (catLimit > 0 && (sum.byCategory[category] || 0) >= catLimit) {
