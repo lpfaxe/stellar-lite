@@ -55,27 +55,38 @@ import {
   formatSceneForModel,
   touchSceneHit,
   logSceneRetrieval,
+  creditMemoryUsage,
+  appendMediaCaption as appendMediaCaptionDb,
+  setMemorySuppressed,
+  markMemorySuperseded,
+  memoryLifecycleStats,
   setSceneForgetLevel,
   sceneStats,
   syncFriendFacts,
   tokenizeSearchQuery,
   expandSearchTokens,
   isPureGreetingQuery,
+  analyzeQueryText,
   extractHitSnippet,
   jobState,
 } from './memory-db.js';
 import { extractFacts, looksFactful } from './memory-facts.js';
+import { isNoiseOnlyText } from './text-cleaner.js';
+import { rememberRecall, queueSceneCredit, flushSceneLog } from './memory-scene-log.js';
 import {
   runSplit,
   runDream,
   runReview,
   runProfiles,
   runSceneMaintenance,
+  runConsolidate,
+  runSummaryAudit,
   dreamBacklog,
 } from './memory-worker.js';
+import { dualTrackRetrieve, formatCompactSummaryPack } from './retrieval-v2.js';
 
 const SCENE_CACHE_TTL_MS = 60_000;
-const JOB_NAMES = ['split', 'dream', 'review', 'window', 'profile', 'scene-forget'];
+const JOB_NAMES = ['split', 'consolidate', 'dream', 'review', 'window', 'profile', 'scene-forget'];
 
 function rewriteLegacyToolNames(text) {
   return String(text || '')
@@ -110,6 +121,12 @@ export class MemoryService {
     this.dbFile = this._resolveDbFile(cfg);
     this.sceneCache = new Map();
     this.foldState = new Map();
+    this.turnRecalled = new Map();
+    this._maintenanceRunning = false;
+    this._lightIndexFailCount = 0;
+    this._lightIndexLastError = '';
+    this._lightIndexLastErrorAt = 0;
+    this._lightIndexWarnAt = 0;
     this._ensureSchema();
   }
 
@@ -203,6 +220,75 @@ export class MemoryService {
     }
   }
 
+  recordTurnRecalledIds(conversationKey = '', ids = []) {
+    const ck = String(conversationKey || '').trim();
+    if (!ck) return 0;
+    const clean = (Array.isArray(ids) ? ids : [ids])
+      .map((x) => String(x || '').trim())
+      .filter((x) => /^(?:tp_|sc_)/.test(x));
+    if (!clean.length) return 0;
+    const now = Date.now();
+    const prev = this.turnRecalled.get(ck);
+    const idsSet = prev && (now - prev.at < 30 * 60 * 1000) ? prev.ids : new Set();
+    for (const id of clean) idsSet.add(id);
+    if (this.turnRecalled.size >= 200 && !this.turnRecalled.has(ck)) {
+      const oldest = this.turnRecalled.keys().next().value;
+      if (oldest !== undefined) this.turnRecalled.delete(oldest);
+    }
+    this.turnRecalled.set(ck, { at: now, ids: idsSet });
+    return idsSet.size;
+  }
+
+  creditTurnUsage({ conversationKey = '', ownerId = '', explicitIds = [], readIds = [], replyText = '', now = Date.now() } = {}) {
+    try {
+      const ck = String(conversationKey || '').trim();
+      const oid = String(ownerId || ownerIdForKey(ck) || '').trim();
+      const conn = this.db();
+      const rec = ck ? this.turnRecalled.get(ck) : null;
+      const recalledSet = rec && (now - rec.at < 30 * 60 * 1000) ? rec.ids : null;
+
+      const rawExplicit = [...new Set((Array.isArray(explicitIds) ? explicitIds : []).map((x) => String(x || '').trim()).filter((x) => /^(?:tp_|sc_)/.test(x)))];
+      // 有本轮召回记录时，强制校验显式 ID 必须来自真实召回/读取集合，防止模型幻觉编 ID 抬权
+      const validExplicit = recalledSet && recalledSet.size > 0
+        ? rawExplicit.filter((id) => recalledSet.has(id))
+        : rawExplicit;
+      const explicitSet = new Set(validExplicit);
+
+      const rawRead = [...new Set((Array.isArray(readIds) ? readIds : []).map((x) => String(x || '').trim()).filter((x) => /^(?:tp_|sc_)/.test(x)))];
+      const remainingRead = rawRead.filter((id) => !explicitSet.has(id));
+
+      const explicitRes = validExplicit.length
+        ? creditMemoryUsage({ conversationKey: ck, ownerId: oid, ids: validExplicit, source: 'tool_ids', now, db: conn })
+        : { ok: true, creditedTopics: 0, creditedScenes: 0, skippedCooldown: 0 };
+      const readRes = remainingRead.length
+        ? creditMemoryUsage({ conversationKey: ck, ownerId: oid, ids: remainingRead, source: 'read_topic', now, db: conn })
+        : { ok: true, creditedTopics: 0, creditedScenes: 0, skippedCooldown: 0 };
+
+      let fallbackQueued = 0;
+      if (!validExplicit.length && !remainingRead.length && ck && String(replyText || '').trim()) {
+        const fb = queueSceneCredit({ conversationKey: ck, text: String(replyText) });
+        fallbackQueued = Number(fb?.queued) || 0;
+        if (fallbackQueued > 0) {
+          flushSceneLog({ db: conn }).catch(() => {});
+        }
+      }
+      if (explicitRes.creditedScenes || readRes.creditedScenes) this.sceneCache.clear();
+      return { ok: true, explicit: explicitRes, read: readRes, fallbackQueued };
+    } catch (err) {
+      this.logger?.warn?.('brain', 'memory.credit_turn.error', { error: err?.message ?? String(err) });
+      return { ok: false, error: err?.message ?? String(err) };
+    }
+  }
+
+  appendMediaCaption({ conversationKey = '', caption = '', now = Date.now() } = {}) {
+    try {
+      return appendMediaCaptionDb({ conversationKey, caption, now, db: this.db() });
+    } catch (err) {
+      this.logger?.warn?.('brain', 'memory.media_caption.error', { error: err?.message ?? String(err) });
+      return { ok: false, error: err?.message ?? String(err) };
+    }
+  }
+
   _getScenePayloadCached(ownerId, conn) {
     const key = String(ownerId || '').trim();
     if (!key) return { subject: null, scenes: [], edges: [] };
@@ -241,10 +327,11 @@ export class MemoryService {
       };
 
       const qText = String(queryText || '').trim();
-      const greeting = isPureGreetingQuery(qText);
+      const queryAnalysis = analyzeQueryText(qText);
+      const greeting = queryAnalysis.greeting || (qText.length > 0 && isNoiseOnlyText(qText));
       // 近 2 轮实体补全：代词追问/短句实词不足时，拼接最近 2 条非寒暄用户文本一起检索
       let effectiveQuery = qText;
-      const isVagueFollowup = qText.length <= 16 && (/(?:那个|这个|刚才|上面|前面|后来|之后|结果|那家|这家)/.test(qText) || tokenizeSearchQuery(qText).length < 2);
+      const isVagueFollowup = qText.length <= 16 && (/(?:那个|这个|刚才|上面|前面|后来|之后|结果|那家|这家)/.test(qText) || queryAnalysis.tokens.length < 2);
       if (!greeting && isVagueFollowup && Array.isArray(recentUserTexts) && recentUserTexts.length) {
         const ctxExtra = recentUserTexts
           .map((t) => String(t || '').replace(/^\[[^\]]+\]\s*/, '').replace(/\s+/g, ' ').trim())
@@ -301,20 +388,24 @@ export class MemoryService {
           })
         : '';
 
-      const cat = catalog({ ownerId: oid, limit: 20, db: conn });
-      const safePages = Array.isArray(cat.pages)
-        ? cat.pages.filter((p) => isPageAllowedForAudience(p, { audience, ownerId: oid }))
-        : [];
-      const staticPre = [profText, factText].filter(Boolean).join('\n');
-      const remainForCat = Math.max(120, cap - Math.min(cap - 120, staticPre.length));
-      const catText = rewriteLegacyToolNames(formatCatalogForModel({ ...cat, persona: '', pages: safePages }, {
-        titles: 6,
-        maxChars: remainForCat,
-        regionNames: true,
-        compactHint: true,
-        ownerQQ: String(this.cfg.ownerQQ || ''),
-        selfId: String(selfId || ''),
-      }));
+      // 目录只在空查询预览时注入；普通提问/寒暄不输出目录，不为折叠哈希白跑全目录统计。
+      let catText = '';
+      if (!qText) {
+        const cat = catalog({ ownerId: oid, limit: 20, db: conn });
+        const safePages = Array.isArray(cat.pages)
+          ? cat.pages.filter((p) => isPageAllowedForAudience(p, { audience, ownerId: oid }))
+          : [];
+        const staticPre = [profText, factText].filter(Boolean).join('\n');
+        const remainForCat = Math.max(120, cap - Math.min(cap - 120, staticPre.length));
+        catText = rewriteLegacyToolNames(formatCatalogForModel({ ...cat, persona: '', pages: safePages }, {
+          titles: 6,
+          maxChars: remainForCat,
+          regionNames: true,
+          compactHint: true,
+          ownerQQ: String(this.cfg.ownerQQ || ''),
+          selfId: String(selfId || ''),
+        }));
+      }
 
       // 会话内增量折叠：静态侧写+事实+目录无变化时，中间第 2~8 轮折叠为 1 行锚点，第 1 / 9 / 变化时全量刷新
       const staticPayload = [profText, factText, catText].filter(Boolean).join('\n');
@@ -336,77 +427,78 @@ export class MemoryService {
         if (factText) pushPart(factText);
       }
 
-      // 动态记忆段（纯寒暄静音跳过）：情景联想 + 高相关摘要级预召回（最多 2 条）
+      // 动态记忆段（纯寒暄静音跳过，普通对话不再硬塞无关目录，命中回忆才给带日期紧凑概要包）
       if (!greeting && effectiveQuery) {
         const rawPayload = this._getScenePayloadCached(oid, conn);
-        const safeScenes = (rawPayload.scenes || []).filter((s) => isSceneAllowedForAudience(s, { audience }));
-        if (safeScenes.length) {
-          const recall = rankScenesForQuery(
-            effectiveQuery,
-            { subject: rawPayload.subject, scenes: safeScenes, edges: rawPayload.edges || [] },
-            { limit: 3, related: 2 },
+        const queryTokens = effectiveQuery === qText ? queryAnalysis.tokens : tokenizeSearchQuery(effectiveQuery);
+        const res = dualTrackRetrieve({
+          db: conn,
+          ownerId: oid,
+          query: effectiveQuery,
+          audience,
+          ownerQQ: String(this.cfg?.ownerQQ || ''),
+          sceneLimit: 2,
+          topicLimit: 4,
+          minRelevance: 0.25,
+          scenePayload: rawPayload,
+          precomputedQueryTokens: queryTokens,
+        });
+
+        if (res.scenes.length || res.relatedScenes.length) {
+          const recallText = formatSceneRecallForModel(
+            { hits: res.scenes, related: res.relatedScenes },
+            { maxChars: Math.max(120, Math.floor(cap * 0.35)) },
           );
-          if (recall.hits.length || recall.related.length) {
-            const recallText = formatSceneRecallForModel(recall, {
-              maxChars: Math.max(120, Math.floor(cap * 0.35)),
-            });
-            if (recallText) {
-              pushPart(recallText);
-              try {
-                logSceneRetrieval({
-                  scenes: recall.hits.map((h, i) => ({ id: h.id, rank: i + 1, score: h.score })),
-                  conversationKey,
-                  ownerId: oid,
-                  source: 'wake',
-                  db: conn,
-                });
-              } catch {}
-            }
+          if (recallText) {
+            pushPart(recallText);
+            try {
+              logSceneRetrieval({
+                scenes: res.scenes.map((h, i) => ({ id: h.id, rank: i + 1, score: h.score })),
+                conversationKey,
+                ownerId: oid,
+                source: 'wake',
+                db: conn,
+              });
+              rememberRecall(conversationKey, oid, res.scenes, Date.now());
+              this.recordTurnRecalledIds(conversationKey, res.scenes.map((h) => h.id));
+            } catch {}
           }
         }
 
-        const recallTokens = effectiveQuery.length >= 2 ? tokenizeSearchQuery(effectiveQuery) : [];
-        const { expandedTokens } = expandSearchTokens(recallTokens, { limit: 4 });
-        if (recallTokens.length >= 1 || expandedTokens.length >= 1) {
-          const hits = this.search({
-            ownerId: oid,
-            q: effectiveQuery,
-            scope: audience === 'owner' ? 'owner' : 'current',
-            ownerQQ: String(this.cfg?.ownerQQ || ''),
-            limit: 2,
-          });
-          const topicHits = Array.isArray(hits?.topics)
-            ? hits.topics.filter((h) => (h.ref_type === 'topic' || h.ref_type === 'page') && (Number(h.score) || 1.5) >= 1.5).slice(0, 2)
-            : [];
-          if (topicHits.length) {
-            const items = topicHits.map((h) => {
-              const dt = h.at ? new Date(Number(h.at)).toISOString().slice(5, 10) : '';
-              const snip = h.snippet || extractHitSnippet(h.body, [...recallTokens, ...expandedTokens], 22);
-              const brief = String(snip || '').slice(0, 42);
-              return `${h.ref_type === 'page' ? 'page' : 'topic'}:${h.ref_id}${dt ? `(${dt})` : ''} ${brief}`.trim();
-            });
-            pushPart('相关记忆索引（用 memory(action="read_topic") 查详情）：' + items.join('；'));
-          }
+        const pack = formatCompactSummaryPack(res, { maxChars: Math.max(180, Math.min(340, Math.floor(cap * 0.45))) });
+        if (pack) {
+          pushPart(pack);
+          this.recordTurnRecalledIds(conversationKey, res.topics.map((t) => t.id));
         }
       }
 
-      if (!foldStatic && catText) {
+      // 仅在空问句预览时附带目录；常规聊天与纯寒暄不做无关目录倾倒，显著节约动态 token
+      if (!foldStatic && !qText && catText) {
         pushPart(catText);
       }
 
       const text = parts.join('\n').trim();
       return text.length > cap ? text.slice(0, cap).trimEnd() + '…' : text;
-    } catch {
+    } catch (error) {
+      this._lightIndexFailCount += 1;
+      this._lightIndexLastError = error && error.message ? error.message : String(error);
+      this._lightIndexLastErrorAt = Date.now();
+      if (this._lightIndexLastErrorAt - this._lightIndexWarnAt >= 60000) {
+        this._lightIndexWarnAt = this._lightIndexLastErrorAt;
+        try {
+          this.logger?.warn?.('brain', 'memory.light_index_failed', { error: this._lightIndexLastError, failures: this._lightIndexFailCount });
+        } catch {}
+      }
       return '';
     }
   }
 
-  search({ ownerId = '', q = '', scope = 'current', about = '', ownerQQ = '', limit = 6 } = {}) {
+  search({ ownerId = '', q = '', scope = 'current', about = '', ownerQQ = '', limit = 6, includeSuperseded = false } = {}) {
     const conn = this.db();
     const effectiveOwnerQQ = String(ownerQQ || this.cfg?.ownerQQ || '');
     const sc = String(scope || 'current').trim().toLowerCase();
     const audience = (sc === 'owner' || sc === 'all') ? 'owner' : 'other';
-    const textHits = searchMemoryDb({ q, ownerId, scope, about, ownerQQ: effectiveOwnerQQ, audience, limit, db: conn }) || [];
+    const textHits = searchMemoryDb({ q, ownerId, scope, about, ownerQQ: effectiveOwnerQQ, audience, limit, includeSuperseded, db: conn }) || [];
     const factHits = searchFacts({ q, ownerId, scope, limit, db: conn }) || [];
     return {
       topics: textHits,
@@ -414,9 +506,75 @@ export class MemoryService {
     };
   }
 
-  readTopic(topicId, { full = false, maxChars = 2000, query = '' } = {}) {
+  dualTrackSearch({ ownerId = '', query = '', audience = 'group', now = Date.now(), sceneLimit = 2, topicLimit = 4, minRelevance = 0.2, includeSuperseded = false } = {}) {
     const conn = this.db();
-    const res = readTopic(topicId, { full, maxChars, query, db: conn });
+    const payload = this._getScenePayloadCached(ownerId, conn);
+    return dualTrackRetrieve({
+      db: conn,
+      ownerId,
+      query,
+      audience,
+      ownerQQ: String(this.cfg?.ownerQQ || ''),
+      now,
+      sceneLimit,
+      topicLimit,
+      minRelevance,
+      includeSuperseded,
+      scenePayload: payload,
+    });
+  }
+
+  setSuppressed({ refType = 'topic', id = '', suppressed = true } = {}) {
+    const res = setMemorySuppressed({ refType, id, suppressed, db: this.db() });
+    if (res.ok) this._invalidateCache();
+    return res;
+  }
+
+  markSuperseded({ refType = 'topic', oldId = '', newId = '' } = {}) {
+    const res = markMemorySuperseded({ refType, oldId, newId, db: this.db() });
+    if (res.ok) this._invalidateCache();
+    return res;
+  }
+
+  shouldRealtimeConsolidate({ now = Date.now() } = {}) {
+    const rtCfg = this.cfg?.memory?.realtimeConsolidate || {};
+    if (rtCfg.enabled === false) return { due: false, reason: 'disabled', pending: 0 };
+    const minPending = Math.max(2, Number(rtCfg.minPendingTopics) || 5);
+    const idleMs = Math.max(60_000, (Number(rtCfg.idleMinutes) || 15) * 60_000);
+    const conn = this.db();
+    const lc = memoryLifecycleStats({ db: conn });
+    const pending = Number(lc.pendingConsolidate) || 0;
+    if (pending < minPending) return { due: false, reason: 'below-threshold', pending, minPending };
+    let lastMsgAt = 0;
+    try {
+      const r = conn.prepare('SELECT MAX(at) AS m FROM cache_msg').get();
+      lastMsgAt = Number(r?.m) || 0;
+    } catch {}
+    if (lastMsgAt > 0 && (Number(now) - lastMsgAt) < idleMs) {
+      return { due: false, reason: 'active-chat', pending, idleRemainingMs: idleMs - (Number(now) - lastMsgAt) };
+    }
+    return { due: true, pending };
+  }
+
+  async runRealtimeConsolidate({ ask = null, log = null, now = Date.now(), maxTopics = 8 } = {}) {
+    if (this._maintenanceRunning) return { ok: false, reason: 'maintenance_running' };
+    if (typeof ask !== 'function') return { ok: false, skipped: 'model-unavailable' };
+    this._maintenanceRunning = true;
+    try {
+      const conn = this.db();
+      const logFn = typeof log === 'function' ? log : () => {};
+      const split = runSplit({ db: conn, log: logFn, now });
+      const consolidate = await runConsolidate({ ask, db: conn, log: logFn, now, force: true, maxTopics, realtime: true });
+      this._invalidateCache();
+      return { ok: Boolean(consolidate.ok), split, consolidate };
+    } finally {
+      this._maintenanceRunning = false;
+    }
+  }
+
+  readTopic(topicId, { full = false, maxChars = 2000, query = '', ownerId = '' } = {}) {
+    const conn = this.db();
+    const res = readTopic(topicId, { full, maxChars, query, ownerId, db: conn });
     if (!res) return null;
     return { ...res, formatted: formatTopicForModel(res, { maxChars }) };
   }
@@ -710,8 +868,12 @@ export class MemoryService {
       subjects: one('SELECT COUNT(*) FROM memory_subject'),
       facts: one('SELECT COUNT(*) FROM fact'),
       zones: one('SELECT COUNT(*) FROM zone_note'),
+      lifecycle: memoryLifecycleStats({ db: conn }),
       dbBytes,
       dbFile: this.dbFile,
+      lightIndexFailures: this._lightIndexFailCount,
+      lightIndexLastError: this._lightIndexLastError,
+      lightIndexLastErrorAt: this._lightIndexLastErrorAt,
     };
   }
 
@@ -729,7 +891,17 @@ export class MemoryService {
     };
   }
 
-  async runMaintenance({
+  async runMaintenance(args = {}) {
+    if (this._maintenanceRunning) return { ok: false, reason: 'maintenance_running' };
+    this._maintenanceRunning = true;
+    try {
+      return await this._runMaintenanceUnlocked(args);
+    } finally {
+      this._maintenanceRunning = false;
+    }
+  }
+
+  async _runMaintenanceUnlocked({
     ask = null,
     log = null,
     runDreamJob = false,
@@ -747,21 +919,35 @@ export class MemoryService {
     const split = runSplit({ db: conn, log: logFn, now });
     let sceneMaint = null;
     try {
-      sceneMaint = runSceneMaintenance({ now, db: conn, log: logFn });
+      sceneMaint = runSceneMaintenance({ now, db: conn, decay: this.cfg?.memory?.decay, log: logFn });
     } catch (error) {
       sceneMaint = { ok: false, error: error?.message ?? String(error) };
     }
 
     const contactsSync = this.syncContactsToFacts(contactsFile);
 
+    const preserveTimeline = this.cfg?.memory?.preserveTimeline !== false;
+    const useV2Consolidate = this.cfg?.memory?.consolidateV2 !== false && preserveTimeline;
     let dream = null;
-    if (runDreamJob && typeof ask === 'function') {
-      dream = await runDream({ ask, db: conn, log: logFn, now, force: Boolean(force), window });
-    }
-
     let review = null;
-    if ((runReviewJob || runDreamJob) && typeof ask === 'function') {
-      review = await runReview({ ask, db: conn, log: logFn, now, force: Boolean(force && runReviewJob), window });
+    let consolidate = null;
+    let audit = null;
+
+    if (useV2Consolidate && (runDreamJob || runReviewJob) && typeof ask === 'function') {
+      consolidate = await runConsolidate({ ask, db: conn, log: logFn, now, force: Boolean(force), window });
+      dream = consolidate;
+      try {
+        audit = await runSummaryAudit({ ask, db: conn, log: logFn, now });
+      } catch (e) {
+        audit = { ok: false, error: e?.message ?? String(e) };
+      }
+    } else {
+      if (runDreamJob && typeof ask === 'function') {
+        dream = await runDream({ ask, db: conn, log: logFn, now, force: Boolean(force), window });
+      }
+      if ((runReviewJob || runDreamJob) && typeof ask === 'function') {
+        review = await runReview({ ask, db: conn, log: logFn, now, force: Boolean(force && runReviewJob), window, preserveTimeline });
+      }
     }
 
     let profile = null;
@@ -778,6 +964,8 @@ export class MemoryService {
       contactsSync,
       dream,
       review,
+      consolidate,
+      audit,
       profile,
       backlog: dreamBacklog({ db: conn }),
     };

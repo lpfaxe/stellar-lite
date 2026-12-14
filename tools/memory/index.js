@@ -1,4 +1,5 @@
-import { ownerIdForKey, formatTopicForModel, tokenizeSearchQuery, expandSearchTokens, extractHitSnippet } from '../../core/memory/memory-db.js';
+import { ownerIdForKey, formatTopicForModel } from '../../core/memory/memory-db.js';
+import { formatCompactSummaryPack } from '../../core/memory/retrieval-v2.js';
 
 function isAllowedForNonOwner(item) {
   return item && String(item.privacy || 'normal') === 'normal';
@@ -47,50 +48,87 @@ export function createMemoryTool({ memoryService, getConfig, inboxStore = null }
       const q = String(args.query || args.q || '').trim();
       if (!q) throw new Error('memory search 需要 query');
       const scope = isOwnerScope ? (args.scope || 'owner') : (freeSelfScope ? 'all' : 'current');
-      const limit = Number(args.limit) || 6;
-      const base = memoryService.search({ ownerId: freeSelfScope ? '' : oid, q, scope, ownerQQ: String(cfg.ownerQQ || ''), limit });
-      const { coreTokens, expandedTokens } = expandSearchTokens(tokenizeSearchQuery(q), { limit: 6 });
-      const needle = q.toLowerCase();
-      const matchText = (hayRaw) => {
-        const hay = String(hayRaw || '').toLowerCase();
-        if (hay.includes(needle)) return 10;
-        if (!coreTokens.length && !expandedTokens.length) return 0;
-        let hits = 0;
-        for (const t of coreTokens) if (hay.includes(t)) hits += 1.5;
-        for (const t of expandedTokens) if (hay.includes(t)) hits += 0.8;
-        return hits;
-      };
-      const compactTopics = Array.isArray(base.topics)
-        ? base.topics.map((t) => ({
-            ...t,
-            body: t.snippet || extractHitSnippet(t.body, [...coreTokens, ...expandedTokens], 55),
-          }))
-        : [];
-      const allPages = memoryService.listPages({ ownerId: scope === 'all' || scope === 'owner' ? '' : oid, limit: 60 });
-      const pages = allPages
-        .filter((p) => isOwnerScope || isAllowedForNonOwner(p))
-        .map((p) => ({ p, score: matchText(`${p.title || ''} ${p.body || ''}`) }))
-        .filter((x) => x.score > 0)
-        .sort((a, b) => b.score - a.score)
-        .slice(0, limit)
-        .map(({ p }) => ({ id: p.id, title: p.title, version: p.version, privacy: p.privacy }));
-      const scenesRaw = memoryService.listScenes({
-        ownerId: scope === 'all' || scope === 'owner' ? '' : oid,
-        q: coreTokens.length === 1 ? coreTokens[0] : '',
-        limit: 60,
+      const limit = Math.max(1, Math.min(12, Number(args.limit) || 6));
+      const audience = (scope === 'owner' || scope === 'all') ? 'owner' : 'group';
+      const searchOid = freeSelfScope ? '' : oid;
+      const dt = memoryService.dualTrackSearch({
+        ownerId: searchOid,
+        query: q,
+        audience,
+        sceneLimit: Math.min(4, limit),
+        topicLimit: limit,
+        minRelevance: 0.18,
+        includeSuperseded: Boolean(args.includeSuperseded && isOwnerScope),
       });
-      const scenes = scenesRaw
-        .filter((s) => isOwnerScope || isAllowedForNonOwner(s))
-        .map((s) => ({ s, score: matchText(`${s.title || ''} ${(s.cues || []).join(' ')} ${s.summary || ''} ${s.pattern || ''}`) }))
-        .filter((x) => x.score > 0)
-        .sort((a, b) => b.score - a.score)
-        .slice(0, limit)
-        .map(({ s }) => ({ id: s.id, title: s.title, kind: s.kind, cues: s.cues, summary: s.summary }));
+      const base = memoryService.search({
+        ownerId: searchOid,
+        q,
+        scope,
+        ownerQQ: String(cfg.ownerQQ || ''),
+        limit,
+        includeSuperseded: Boolean(args.includeSuperseded && isOwnerScope),
+      });
+      const compactTopics = dt.topics.map((t) => ({
+        ref_type: 'topic',
+        ref_id: t.id,
+        owner_id: t.owner_id,
+        day_key: t.day_key,
+        title: t.title,
+        body: t.summary || '',
+        sceneTitle: t.sceneTitle || '',
+        life_state: t.life_state || 'probation',
+        score: Number((t.finalScore || 0).toFixed(3)),
+      }));
+      const scenes = dt.scenes.map((s) => ({
+        id: s.id,
+        title: s.title,
+        kind: s.kind,
+        cues: s.cues,
+        summary: s.summary,
+        score: Number((s.finalScore || 0).toFixed(3)),
+      }));
       const facts = isOwnerScope ? base.facts : (base.facts || []).filter((f) => String(f?.privacy || 'normal') === 'normal');
-      return { topics: compactTopics, facts, pages, scenes };
+      return {
+        topics: compactTopics,
+        facts,
+        pages: dt.pages,
+        scenes,
+        zones: dt.zones,
+        timeWindow: dt.timeWindow,
+        compactSummary: formatCompactSummaryPack(dt, { maxChars: 340 }),
+      };
     }
 
     if (act === 'read_topic') {
+      const batchIds = Array.isArray(args.ids || args.topicIds)
+        ? [...new Set((args.ids || args.topicIds).map((x) => String(x || '').trim()).filter(Boolean))].slice(0, 3)
+        : [];
+      if (batchIds.length) {
+        const perCap = Math.max(600, Math.min(1800, Math.floor((Number(args.maxChars) || 2400) / batchIds.length)));
+        const items = [];
+        for (const tid of batchIds) {
+          const topic = memoryService.readTopic(tid, {
+            full: Boolean(args.full),
+            maxChars: perCap,
+            query: String(args.query || args.q || '').trim(),
+          });
+          if (!topic) {
+            items.push({ topicId: tid, found: false });
+            continue;
+          }
+          const topicOwnerId = String(topic.topic?.owner_id ?? topic.owner_id ?? '');
+          if (!isOwnerScope && !freeSelfScope && topicOwnerId !== String(sessionOid)) {
+            throw new Error('无权在非主人会话读取其他人的记忆话题');
+          }
+          items.push({ topicId: tid, found: true, text: topic.formatted || formatTopicForModel(topic, { maxChars: perCap }) });
+        }
+        return {
+          found: items.some((x) => x.found),
+          count: items.filter((x) => x.found).length,
+          items,
+          text: items.filter((x) => x.found).map((x) => x.text).join('\n\n---\n\n'),
+        };
+      }
       const topicId = String(args.topicId || args.id || '').trim();
       if (!topicId) throw new Error('read_topic 需要 topicId');
       const topic = memoryService.readTopic(topicId, {
@@ -104,6 +142,23 @@ export function createMemoryTool({ memoryService, getConfig, inboxStore = null }
         throw new Error('无权在非主人会话读取其他人的记忆话题');
       }
       return { found: true, text: topic.formatted || formatTopicForModel(topic) };
+    }
+
+    if (act === 'suppress') {
+      if (!isOwnerScope) throw new Error('只有主人会话可屏蔽记忆条目');
+      const targetId = String(args.id || args.topicId || args.sceneId || '').trim();
+      if (!targetId) throw new Error('suppress 需要 id / topicId / sceneId');
+      const refType = args.sceneId || args.kind === 'scene' || targetId.startsWith('sc_') ? 'scene' : 'topic';
+      return memoryService.setSuppressed({ refType, id: targetId, suppressed: args.suppressed !== false });
+    }
+
+    if (act === 'supersede') {
+      if (!isOwnerScope) throw new Error('只有主人会话可标记旧记忆被覆盖');
+      const oldId = String(args.oldId || '').trim();
+      const newId = String(args.newId || args.id || '').trim();
+      if (!oldId || !newId) throw new Error('supersede 需要 oldId 与 newId');
+      const refType = args.kind === 'scene' || oldId.startsWith('sc_') ? 'scene' : 'topic';
+      return memoryService.markSuperseded({ refType, oldId, newId });
     }
 
     if (act === 'promote_topic') {

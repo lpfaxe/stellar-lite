@@ -166,6 +166,17 @@ export class OneBotClient {
     return this.call('send_group_msg', { group_id: Number(groupId) || String(groupId), message });
   }
 
+  // SnowLuma upload_private_file：base64:// 由接收端落盘并上传，默认 upload_file=true 时发送 file 段。
+  // 回执仅保证 file_id（不等同于客户端已读）；超时/网络异常不得由本方法自动重试。
+  async uploadPrivateFile(userId, { file, name = 'artifact.xlsx' } = {}) {
+    return this.call('upload_private_file', {
+      user_id: Number(userId) || String(userId),
+      file: String(file || ''),
+      name: String(name || 'artifact.xlsx'),
+      upload_file: true,
+    });
+  }
+
   async getMsg(messageId) {
     return this.call('get_msg', { message_id: Number(messageId) || String(messageId) });
   }

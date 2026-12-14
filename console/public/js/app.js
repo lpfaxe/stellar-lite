@@ -1,4 +1,5 @@
 import { api } from './api.js';
+import { budgetFigures } from './budget-view.js';
 import { initTheme } from './theme.js';
 import { confirmDialog, esc, toast } from './ui.js';
 import { renderOverview } from './pages/overview.js';
@@ -14,6 +15,9 @@ import { renderOps } from './pages/ops.js';
 import { renderAccess } from './pages/access.js';
 import { renderTown } from './pages/town.js';
 import { renderMedia } from './pages/media.js';
+import { renderArtifacts } from './pages/artifacts.js';
+import { renderWork } from './pages/work.js';
+import { renderInitiative } from './pages/initiative.js';
 import { renderInbox } from './pages/inbox.js';
 import { renderBiliToday } from './pages/bili.js';
 
@@ -25,6 +29,9 @@ const PAGES = {
   memory: { title: '记忆与人设', sub: '分层记忆检索、重要事实、人物侧写与主人记事本', render: renderMemory },
   connect: { title: '连接与能力', sub: 'QQ / B站 / 小镇连接状态、能力分层与思考深度偏好', render: renderConnect },
   media: { title: '图片夹', sub: '图片预览、目录用量与清理（默认上限 256MB）', render: renderMedia },
+  artifacts: { title: '办公成果', sub: '受管的 Excel、Word、PowerPoint 产物、历史版本与交付核对', render: renderArtifacts },
+  work: { title: '工作台账', sub: '主人明确委托、验收标准、到期跟进与宿主核验的证据', render: renderWork },
+  initiative: { title: '自主总闸与新鲜事', sub: '统一治理到期工作与公开来源候选箱影子模式，绝不自动外发', render: renderInitiative },
   tools: { title: '分层工具中心', sub: '工具数不设上限 · 常用工具列固定管理与大类分级测试台', dev: true, render: renderTools },
   channels: { title: '高级通道与策略', sub: '全量防误触开关面板、OneBot 连接与白名单底层配置', dev: true, render: renderChannels },
   brain: { title: '大脑与四件套', sub: '角色卡、安全边界、上下文 Token 构成、模型参数与 Traces', dev: true, render: renderBrain },
@@ -149,7 +156,10 @@ async function refreshStatusBar() {
       ...(s.inbox?.needsReview > 0
         ? [`<span class="pill err"><i></i>收件箱 复核${esc(s.inbox.needsReview)}</span>`]
         : (s.inbox?.pending > 0 ? [`<span class="pill warn"><i></i>收件箱 ${esc(s.inbox.pending)}</span>`] : [])),
-      `<span class="pill ${s.peak ? 'warn' : 'ok'}"><i></i>今日 ¥${Number(s.costTodayCny || 0).toFixed(3)}</span>`,
+      (() => {
+        const b = budgetFigures(s);
+        return `<span class="pill ${s.peak ? 'warn' : 'ok'}" title="总花费包含主人聊天 ¥${b.ownerChat.toFixed(3)}（仅记账，不设上限）；计入限额 ¥${b.limited.toFixed(3)} / ¥${b.limit}"><i></i>今日 ¥${b.total.toFixed(3)}</span>`;
+      })(),
     ];
     pills.innerHTML = list.join('');
     return s;

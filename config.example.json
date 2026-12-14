@@ -126,7 +126,8 @@
       "web": true,
       "town": false,
       "rss": true,
-      "notes": true
+      "notes": true,
+      "office": true
     }
   },
   "rss": {
@@ -163,6 +164,19 @@
   "memory": {
     "worker": true,
     "model": true,
+    "preserveTimeline": true,
+    "decay": {
+      "probationDays": 7,
+      "probationHalfLifeDays": 5,
+      "topicHalfLifeDays": 21,
+      "sceneHalfLifeDays": 45,
+      "coldThreshold": 0.15
+    },
+    "realtimeConsolidate": {
+      "enabled": true,
+      "minPendingTopics": 5,
+      "idleMinutes": 15
+    },
     "window": {
       "hour": 6,
       "minute": 35,
@@ -211,6 +225,44 @@
     "maxTargets": 8,
     "minGapMinutes": 120,
     "mode": "free"
+  },
+  "governance": {
+    "autonomyDailyQQPerPerson": 5,
+    "autonomyDailyQQTotal": 5,
+    "autonomyDailyOfficeCreates": 5
+  },
+  "work": {
+    "enabled": false,
+    "tickIntervalMs": 15000,
+    "maxRunsPerDay": 6,
+    "maxConsecutiveFailures": 4,
+    "backoffMinutes": [1, 5, 15, 60],
+    "backoffJitterRatio": 0.2,
+    "progressDelayMinutes": 5
+  },
+  "coordinator": {
+    "enabled": false,
+    "dryRun": true,
+    "tickIntervalMs": 15000,
+    "maxModelRunsPerDay": 6,
+    "maxCandidatesPerScreen": 3,
+    "maxSourceFetchesPerTick": 2,
+    "minWorthScore": 0.6,
+    "maxAgeHours": 72,
+    "pollMinutes": 60,
+    "maxItems": 20,
+    "topics": [],
+    "excludeTopics": [],
+    "screenBackoffMinutes": [5, 15, 60, 120],
+    "sourceBackoffMinutes": [5, 15, 60, 180],
+    "backoffJitterRatio": 0.2
+  },
+  "friend": {
+    "enabled": false,
+    "maxSharesPerDay": 1,
+    "maxTotalProactiveMessagesPerDay": 2,
+    "noReplyCooldownHours": 36,
+    "failureBackoffMinutes": [30, 120, 360, 720]
   },
   "mind": {
     "enabled": true,

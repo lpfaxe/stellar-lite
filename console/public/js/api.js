@@ -15,7 +15,7 @@ async function request(url, opts = {}) {
     throw new Error('登录状态已过期');
   }
   if (!res.ok) {
-    throw new Error(data?.message || `HTTP ${res.status}`);
+    throw new Error(data?.message || data?.error || `HTTP ${res.status}`);
   }
   return data;
 }

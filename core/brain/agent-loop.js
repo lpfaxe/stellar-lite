@@ -3,6 +3,8 @@ import path from 'node:path';
 import { atomicWriteJson } from '../config.js';
 import { buildStaticSystemPrompt, buildEventUserTurn } from './context-assembler.js';
 import { prepareHistoryForModel } from './session-store.js';
+import { extractMediaCaption } from '../memory/text-cleaner.js';
+import { ownerIdForKey } from '../memory/memory-db.js';
 
 const READONLY_ACTIONS_BY_TOOL = {
   memory: new Set(['regions', 'catalog', 'search', 'read_topic', 'pages', 'read_page', 'scenes', 'read_scene', 'facts_list', 'profiles', 'zone_notes', 'inbox', 'inbox_stats']),
@@ -82,10 +84,17 @@ export class AgentLoop {
     isOwner = true,
     trusted = true,
     peerId = '',
+    ownerChat = false,
     eventType = 'chat',
     eventSummary = '',
     queryText = '',
     autonomySelf = false,
+    executionSource = '',
+    workItemId = '',
+    workRunId = '',
+    deadlineAt = 0,
+    maxCostCny = 0,
+    abortCheck = null,
     extraImages = [],
     maxRounds,
     toolsEnabled = true,
@@ -100,7 +109,7 @@ export class AgentLoop {
       return { ok: false, blocked: true, reason: '当前处于最低限度模式，跳过非 QQ 主动唤醒' };
     }
 
-    const budgetCheck = this.usageLedger.checkBudget(category, peerId);
+    const budgetCheck = this.usageLedger.checkBudget(category, peerId, { ownerChat: ownerChat === true });
     if (!budgetCheck.allowed) {
       return { ok: false, blocked: true, reason: budgetCheck.reason, silent: Boolean(budgetCheck.silent) };
     }
@@ -188,6 +197,11 @@ export class AgentLoop {
     let finalAssistant = null;
     let usedModel = cfg.model?.model || 'dsv4.1';
     let qqReplied = false;
+    const turnExplicitMemoryIds = new Set();
+    const turnReadMemoryIds = new Set();
+    const turnReplyTexts = [];
+    const turnVisionLabels = [];
+    let turnReplySummary = '';
 
     if (!this.seenToolDocs.has(sessionKey)) {
       if (this.seenToolDocs.size >= 200) {
@@ -198,10 +212,43 @@ export class AgentLoop {
     }
     const sessionSeenTools = this.seenToolDocs.get(sessionKey);
 
+    // M3：工作运行的单次预算由宿主钉死；每个模型轮和每批工具前都重新检查。
+    const workRunGuard = () => {
+      if (Number(deadlineAt) > 0 && Date.now() >= Number(deadlineAt)) {
+        return { code: 'work_deadline_exceeded', reason: '工作运行已超过单次时长预算', deadlineExceeded: true };
+      }
+      if (Number(maxCostCny) > 0 && totalCostCny >= Number(maxCostCny)) {
+        return { code: 'work_cost_cap_exceeded', reason: '工作运行已达到单次费用预算', costExceeded: true };
+      }
+      if (typeof abortCheck === 'function') {
+        let abort = false;
+        try { abort = Boolean(abortCheck()); } catch { abort = true; }
+        if (abort) return { code: 'work_aborted', reason: '工作运行收到宿主的取消或暂停信号' };
+      }
+      return null;
+    };
+    const haltForWorkGuard = (guard) => {
+      flushPersisted();
+      return {
+        ok: false, blocked: true, sessionKey, code: guard.code, reason: guard.reason,
+        deadlineExceeded: guard.deadlineExceeded === true, costExceeded: guard.costExceeded === true,
+        toolCalls: toolTrace.length, toolTrace, rounds: roundRecords.length, costCny: Number(totalCostCny.toFixed(6)),
+      };
+    };
+    const initialWorkGuard = workRunGuard();
+    if (initialWorkGuard) return { ok: false, blocked: true, ...initialWorkGuard, workNotStarted: true };
+
     try {
       for (let round = 0; round < roundsCap; round += 1) {
+        // 急停不只挡入口：慢回合进行中写入急停后，在下一模型轮之前立刻中止。
+        if (this.isStopped()) {
+          flushPersisted();
+          return { ok: false, blocked: true, reason: '系统处于紧急停止状态，已中止本轮', sessionKey, toolTrace, costCny: Number(totalCostCny.toFixed(6)) };
+        }
+        const roundGuard = workRunGuard();
+        if (roundGuard) return haltForWorkGuard(roundGuard);
         if (round > 0) {
-          const midBudget = this.usageLedger.checkBudget(category, peerId);
+          const midBudget = this.usageLedger.checkBudget(category, peerId, { ownerChat: ownerChat === true });
           if (!midBudget.allowed) {
             flushPersisted();
             return {
@@ -240,6 +287,7 @@ export class AgentLoop {
           sessionKey,
           category,
           peerId,
+          ownerChat: ownerChat === true,
           model: usedModel,
           usage: resp.usage,
         });
@@ -278,6 +326,9 @@ export class AgentLoop {
           isOwner: Boolean(isOwner),
           trusted: Boolean(trusted),
           autonomySelf: Boolean(autonomySelf),
+          executionSource: String(executionSource || '') || (autonomySelf ? 'autonomy' : ''),
+          workItemId: String(workItemId || ''),
+          workRunId: String(workRunId || ''),
           inboxTriage: Boolean(inboxTriage),
           peerId,
         };
@@ -298,6 +349,7 @@ export class AgentLoop {
           let toolOk = true;
           const localVision = [];
           try {
+            if (this.isStopped()) throw new Error('系统处于紧急停止状态，已拒绝本次工具调用');
             const rawRes = await this.registry.execute(toolName, args, ctx);
             const effectiveTool = toolName === 'tool_use' ? String(args?.tool || '').trim() : toolName;
             const effectiveAction = String(args?.action || args?.params?.action || '').toLowerCase();
@@ -311,6 +363,35 @@ export class AgentLoop {
               const normTarget = rawTarget.replace(/^(group|private)_(\d{4,15})$/i, (_, pre, id) => `${pre.toLowerCase()}:${id}`);
               if (!conversationKey || !normTarget || normTarget === conversationKey) {
                 qqReplied = true;
+              }
+              if (['send', 'reply_and_finish'].includes(effectiveAction)) {
+                if (Array.isArray(p?.usedMemoryIds)) {
+                  for (const mid of p.usedMemoryIds) {
+                    const s = String(mid || '').trim();
+                    if (s) turnExplicitMemoryIds.add(s);
+                  }
+                }
+                const sentList = p?.messages !== undefined ? (Array.isArray(p.messages) ? p.messages : [p.messages]) : (p?.text ? [p.text] : []);
+                for (const line of sentList) {
+                  const s = String(line || '').trim();
+                  if (s) turnReplyTexts.push(s);
+                }
+                if (p?.summary) turnReplySummary = String(p.summary);
+              }
+            } else if (effectiveTool === 'memory') {
+              const p = args?.params && typeof args.params === 'object' ? args.params : args;
+              if ((effectiveAction === 'read_topic' || effectiveAction === 'read_scene') && rawRes?.found) {
+                const rid = String(p?.topicId || p?.sceneId || p?.id || '').trim();
+                if (rid) {
+                  turnReadMemoryIds.add(rid);
+                  this.memoryService?.recordTurnRecalledIds?.(conversationKey, [rid]);
+                }
+              } else if (effectiveAction === 'search' && rawRes && typeof rawRes === 'object') {
+                const foundIds = [
+                  ...(Array.isArray(rawRes.topics) ? rawRes.topics.map((t) => t?.ref_id) : []),
+                  ...(Array.isArray(rawRes.scenes) ? rawRes.scenes.map((s) => s?.id) : []),
+                ].filter(Boolean);
+                if (foundIds.length) this.memoryService?.recordTurnRecalledIds?.(conversationKey, foundIds);
               }
             } else if (effectiveTool === 'bili' && effectiveAction === 'share_to_qq') {
               if (rawRes && typeof rawRes === 'object' && rawRes.ok === true && !rawRes.dryRun && !rawRes.pendingApproval) {
@@ -344,11 +425,19 @@ export class AgentLoop {
         };
 
         const canParallel = parsedCalls.length > 1 && parsedCalls.every((c) => isReadOnlyToolCall(c.toolName, c.args));
+        if (parsedCalls.length > 0) {
+          const preToolGuard = workRunGuard();
+          if (preToolGuard) return haltForWorkGuard(preToolGuard);
+        }
         const executed = canParallel
           ? await Promise.all(parsedCalls.map(execOne))
           : await (async () => {
               const arr = [];
-              for (const c of parsedCalls) arr.push(await execOne(c));
+              for (const c of parsedCalls) {
+                const sequentialGuard = workRunGuard();
+                if (sequentialGuard) return haltForWorkGuard(sequentialGuard);
+                arr.push(await execOne(c));
+              }
               return arr;
             })();
 
@@ -396,6 +485,7 @@ export class AgentLoop {
 
         // 真多模态看图：当前回合临时喂给模型 image_url，历史持久化只记紧凑文本，防止 base64 反复重发烧钱
         if (pendingVisionImages.length) {
+          for (const vi of pendingVisionImages) turnVisionLabels.push(vi.label || 'image');
           messages.push({
             role: 'user',
             content: [
@@ -435,8 +525,25 @@ export class AgentLoop {
             key: conversationKey,
             text: '我这边接口抽风了，稍等我再回你',
             error: failure.error,
+            executionPrincipal: autonomySelf ? 'autonomy' : 'owner',
           });
         } catch {}
+      }
+      if (typeof this.onTurnEnd === 'function') {
+        try {
+          this.onTurnEnd({
+            ok: false,
+            sessionKey,
+            conversationKey,
+            autonomySelf: Boolean(autonomySelf),
+            workRunId: String(workRunId || ''),
+            toolCalls: toolTrace.length,
+            meaningfulToolCalls: 0,
+            error: failure.error,
+          });
+        } catch (hookErr) {
+          this.logger?.warn('brain', 'turn.end_hook.failed', { error: hookErr?.message || String(hookErr) });
+        }
       }
       return {
         ok: false,
@@ -453,6 +560,32 @@ export class AgentLoop {
 
     flushPersisted();
     this._clearLastFailure();
+
+    // v8 引用回写与看图语义留痕（严格包裹 try/catch，绝不阻塞或破坏正常回复）
+    if (this.memoryService && conversationKey) {
+      const combinedReply = turnReplyTexts.join(' ').trim() || String(finalAssistant?.content || '').trim();
+      if (qqReplied || combinedReply || turnExplicitMemoryIds.size || turnReadMemoryIds.size) {
+        try {
+          this.memoryService.creditTurnUsage?.({
+            conversationKey,
+            ownerId: ownerIdForKey(conversationKey),
+            explicitIds: [...turnExplicitMemoryIds],
+            readIds: [...turnReadMemoryIds],
+            replyText: combinedReply,
+          });
+        } catch {}
+      }
+      if (turnVisionLabels.length > 0) {
+        try {
+          const cap = extractMediaCaption({
+            summary: turnReplySummary,
+            assistantText: combinedReply,
+            labels: turnVisionLabels,
+          });
+          if (cap) this.memoryService.appendMediaCaption?.({ conversationKey, caption: cap });
+        } catch {}
+      }
+    }
 
     if (qqReplied && this.inboxStore && Array.isArray(inboxIds) && inboxIds.length) {
       for (const id of inboxIds) {
@@ -504,9 +637,11 @@ export class AgentLoop {
     if (typeof this.onTurnEnd === 'function') {
       try {
         this.onTurnEnd({
+          ok: true,
           sessionKey,
           conversationKey,
           autonomySelf: Boolean(autonomySelf),
+          workRunId: String(workRunId || ''),
           toolCalls: toolTrace.length,
           okToolCalls,
           failedToolCalls,
@@ -538,6 +673,7 @@ export class AgentLoop {
       usage: totalUsage,
       llmAttempts,
       costCny: Number(totalCostCny.toFixed(6)),
+      rounds: roundRecords.length,
       cacheHitRate,
       systemBreakdown: breakdown,
     };

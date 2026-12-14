@@ -5,6 +5,7 @@ import { readConfig, saveConfigPatch } from './config.js';
 import { createLogger } from './logger.js';
 import { ensureSafetyBoundary } from './security/safety-policy.js';
 import { ApprovalStore } from './security/approvals.js';
+import { ExecutionGovernor } from './security/execution-governor.js';
 import { ensurePersonaCard } from './persona/index.js';
 import { MemoryService } from './memory/service.js';
 import { NotesStore } from './notes/store.js';
@@ -38,6 +39,13 @@ import { LiteScheduler } from '../triggers/scheduler.js';
 import { AutonomyEngine } from './autonomy/engine.js';
 import { AutonomyStore } from './autonomy/store.js';
 import { MindEngine } from './mind/engine.js';
+import { ArtifactStore } from './artifacts/store.js';
+import { createOfficeTool, OFFICE_TOOL_SPEC } from '../tools/office/index.js';
+import { WorkLedger } from './work/ledger.js';
+import { WorkRunner } from './work/runner.js';
+import { createWorkTool, WORK_TOOL_SPEC } from '../tools/work/index.js';
+import { InitiativeStore } from './initiative/store.js';
+import { InitiativeCoordinator } from './initiative/coordinator.js';
 
 export function createStellarLiteApp({ dataDir = '' } = {}) {
   const paths = ensureDataDirs(createPaths(dataDir));
@@ -89,11 +97,17 @@ export function createStellarLiteApp({ dataDir = '' } = {}) {
   const llmClient = new LlmClient(cfg, logger);
   const onebot = new OneBotClient(getConfig);
   const outbox = new OutboxQueue(paths.stateDir, logger);
+  const artifacts = new ArtifactStore({ root: paths.artifactsDir, getConfig, logger });
+  const workLedger = new WorkLedger({ filePath: path.join(paths.dataDir, 'work', 'work-ledger.db'), logger });
+  let workRunner = null;
+  const initiativeStore = new InitiativeStore({ filePath: path.join(paths.dataDir, 'initiative', 'initiative.db'), logger });
+  let initiativeCoordinator = null;
 
   let qqToolExec = null;
   let biliToolExec = null;
   let qzoneToolExec = null;
   let eventBus = null;
+  const governor = new ExecutionGovernor({ stateDir: paths.stateDir, getConfig, logger });
 
   const notifyOwner = async (text) => {
     const c = getConfig();
@@ -121,6 +135,8 @@ export function createStellarLiteApp({ dataDir = '' } = {}) {
     inboxStore,
     getEventBus: () => eventBus,
     autonomyStore,
+    governor,
+    artifacts,
   });
 
   biliToolExec = createBiliTool({
@@ -146,8 +162,10 @@ export function createStellarLiteApp({ dataDir = '' } = {}) {
 
   const townApi = createTownApi({ getConfig, paths, logger });
 
+  const officeToolExec = createOfficeTool({ paths, getConfig, artifacts });
   const registry = new ToolRegistry({
     getConfig,
+    governor,
     handlers: {
       qq: qqToolExec,
       bili: biliToolExec,
@@ -159,8 +177,11 @@ export function createStellarLiteApp({ dataDir = '' } = {}) {
       web: createWebTool({ getConfig }),
       town: createTownTool({ paths, getConfig, townApi, getBridge: () => townBridge }),
       rss: createRssTool({ paths, getConfig }),
+      office: officeToolExec,
     },
   });
+
+  registry.registerTool(OFFICE_TOOL_SPEC, officeToolExec);
 
   const agentLoop = new AgentLoop({
     paths,
@@ -187,6 +208,10 @@ export function createStellarLiteApp({ dataDir = '' } = {}) {
   });
 
   const townBridge = createTownBridge({ getConfig, paths, agentLoop, inboxStore, logger });
+
+  workRunner = new WorkRunner({ ledger: workLedger, artifacts, governor, usageLedger, getAgentLoop: () => agentLoop, getConfig, logger });
+  const workToolExec = createWorkTool({ ledger: workLedger, runner: workRunner, getConfig });
+  registry.registerTool(WORK_TOOL_SPEC, workToolExec);
 
   const askDream = async (promptOrOpts) => {
     if (eventBus?.isStopped()) throw new Error('系统已急停');
@@ -222,6 +247,19 @@ export function createStellarLiteApp({ dataDir = '' } = {}) {
   mind.askDream = askDream;
 
   eventBus = new EventBus({ stateDir: paths.stateDir, agentLoop, logger });
+  governor.setStopCheck(() => eventBus.isStopped());
+  initiativeCoordinator = new InitiativeCoordinator({
+    store: initiativeStore,
+    workLedger,
+    workRunner,
+    llmClient,
+    usageLedger,
+    governor,
+    onebot,
+    socialStore,
+    getConfig,
+    logger,
+  });
 
   const autonomy = new AutonomyEngine({
     paths,
@@ -240,7 +278,12 @@ export function createStellarLiteApp({ dataDir = '' } = {}) {
   // 自主时间与真实对话都通过这个钩子回到引擎：空白回合按“有没有有效产出”退避，真实回合立刻清零。
   agentLoop.onTurnEnd = (info = {}) => {
     try {
+      if (info.workRunId) return; // 到期工作运行由 WorkRunner 按证据结算，不计作自由自主回合。
       if (info.autonomySelf) {
+        if (info.ok === false) {
+          autonomy.noteFreeOutcome({ acted: false });
+          return;
+        }
         const acted = typeof info.meaningfulToolCalls === 'number'
           ? info.meaningfulToolCalls > 0
           : Number(info.toolCalls) > 0;
@@ -327,7 +370,7 @@ export function createStellarLiteApp({ dataDir = '' } = {}) {
   };
 
   const qqWs = new QqWsTrigger({ getConfig, socialStore, waitQueue, memoryService, inboxStore, eventBus, logger, onOwnerCommand, mind, onebot });
-  const scheduler = new LiteScheduler({ paths, getConfig, eventBus, outbox, onebot, memoryService, inboxStore, biliTool: biliToolExec, rssStore, askDream, mind, logger });
+  const scheduler = new LiteScheduler({ paths, getConfig, eventBus, outbox, onebot, memoryService, inboxStore, biliTool: biliToolExec, rssStore, askDream, mind, logger, governor });
 
   return {
     paths,
@@ -346,6 +389,12 @@ export function createStellarLiteApp({ dataDir = '' } = {}) {
     stickers,
     slang,
     usageLedger,
+    governor,
+    artifacts,
+    workLedger,
+    get workRunner() { return workRunner; },
+    initiativeStore,
+    get initiativeCoordinator() { return initiativeCoordinator; },
     sessionStore,
     turnTraceStore,
     rssStore,
@@ -367,7 +416,13 @@ export function createStellarLiteApp({ dataDir = '' } = {}) {
       qqWs.start();
       scheduler.start();
       mind.start();
-      autonomy.start();
+      // 单一总闸启用时，旧自由自主与独立工作 timer 不得并跑；配置冲突时两边都不跑。
+      if (getConfig()?.coordinator?.enabled === true) {
+        if (getConfig()?.autonomy?.enabled !== true) initiativeCoordinator.start();
+      } else {
+        autonomy.start();
+        workRunner.start();
+      }
       townBridge.start().catch((err) => logger.warn('town', 'town.bridge.start_failed', { error: err?.message || String(err) }));
       // DEP-1 启动自检：若可选依赖未落盘则记清晰提示日志，避免运行时无声降级
       const checkOptional = async () => {
@@ -376,6 +431,9 @@ export function createStellarLiteApp({ dataDir = '' } = {}) {
           ['@resvg/resvg-js', '@resvg/resvg-js'],
           ['pdfjs-dist', 'pdfjs-dist/legacy/build/pdf.mjs'],
           ['js-yaml', 'js-yaml'],
+          ['exceljs', 'exceljs'],
+          ['docx', 'docx'],
+          ['pptxgenjs', 'pptxgenjs'],
         ]) {
           try { await import(spec); } catch { missing.push(name); }
         }
@@ -393,10 +451,14 @@ export function createStellarLiteApp({ dataDir = '' } = {}) {
       qqWs.stop();
       scheduler.stop();
       autonomy.stop();
+      workRunner?.stop();
+      initiativeCoordinator?.stop();
       mind.stop();
       townBridge.stop().catch(() => {});
       try { socialStore.flush(); } catch {}
       memoryService.close();
+      try { workLedger.close(); } catch {}
+      try { initiativeStore.close(); } catch {}
     },
   };
 }

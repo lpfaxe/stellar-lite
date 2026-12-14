@@ -1,4 +1,5 @@
 import { api } from '../api.js';
+import { budgetFigures } from '../budget-view.js';
 import { confirmDialog, esc, fmtTime, toast } from '../ui.js';
 
 function fmtUptime(sec) {
@@ -50,7 +51,8 @@ export async function renderOverview(host, { refreshStatusBar, openPage, isDevMo
     return `<button type="button" class="chart-col${isPeak ? ' is-peak is-selected' : ''}" data-hour="${esc(h.hour)}" data-cost="${esc(val)}" data-turns="${esc(h.turns || 0)}" style="height:${pct}%" title="${esc(h.hour)}:00 · ¥${val.toFixed(4)}" aria-label="${esc(h.hour)}时 ¥${val.toFixed(4)}"></button>`;
   }).join('');
 
-  const pctBudget = Math.min(100, Math.round((cost.ratio || 0) * 100));
+  const budget = budgetFigures(cost);
+  const pctBudget = budget.pct;
   const currentEffort = String(status.model?.reasoningEffort || 'high');
   const alerts = [];
   if (status.lastFailure) {
@@ -96,7 +98,7 @@ export async function renderOverview(host, { refreshStatusBar, openPage, isDevMo
           <button type="button" class="btn sm js-go-page" data-target="chat">发起对话</button>
         </div>
         <div class="hero-kpis">
-          <div class="hero-kpi"><small>今日花费</small><b>¥${Number(cost.totalCostCny || 0).toFixed(3)}</b><span class="muted">上限 ¥${esc(cost.dailyLimitCny)}</span></div>
+          <div class="hero-kpi"><small>今日花费</small><b>¥${budget.total.toFixed(3)}</b><span class="muted" title="主人直接聊天只记录花费，不占用每日限额">计入限额 ¥${budget.limited.toFixed(3)} / ¥${esc(budget.limit)} · 主人聊天 ¥${budget.ownerChat.toFixed(3)} 仅记账</span></div>
           <div class="hero-kpi"><small>记忆话题</small><b>${esc(status.memory?.topics || 0)}</b><span class="muted">待归档 ${esc(status.memory?.cacheNew || 0)} 条</span></div>
           <div class="hero-kpi"><small>可用能力</small><b>${esc(toolsRes.totalTools || 11)} 项</b><span class="muted">常用列 ${esc(toolsRes.frequentCount || 7)} 项</span></div>
         </div>
@@ -196,7 +198,7 @@ export async function renderOverview(host, { refreshStatusBar, openPage, isDevMo
   host.innerHTML = `
     ${alertHtml}
     <section class="grid-4">
-      <div class="stat-tile"><small>今日累计花费</small><b>¥${Number(cost.totalCostCny || 0).toFixed(3)}</b><span class="muted">上限 ¥${esc(cost.dailyLimitCny)}（${pctBudget}%）</span></div>
+      <div class="stat-tile"><small>今日累计花费</small><b>¥${budget.total.toFixed(3)}</b><span class="muted" title="主人直接聊天只记录花费，不占用每日限额">计入限额 ¥${budget.limited.toFixed(3)} / ¥${esc(budget.limit)}（${pctBudget}%）· 主人聊天 ¥${budget.ownerChat.toFixed(3)} 仅记账</span></div>
       <div class="stat-tile"><small>缓存命中率</small><b>${Math.round((cost.cacheHitRate || 0) * 100)}%</b><span class="muted">今日共 ${esc(cost.turns || 0)} 次模型往返</span></div>
       <div class="stat-tile"><small>记忆库话题</small><b>${esc(status.memory?.topics || 0)}</b><span class="muted">待切分消息 ${esc(status.memory?.cacheNew || 0)} 条</span></div>
       <div class="stat-tile"><small>QQ 登录态 / 补发</small><b>${status.qq?.loggedIn ? esc(status.qq.nickname || status.qq.selfId) : (status.qq?.snowlumaEnabled ? '未登录' : '未启用')}</b><span class="muted">${status.qq?.selfId ? `${esc(status.qq.selfId)} · ` : ''}HTTP ${status.qq?.httpOnline ? '通' : '断'} / WS ${status.qq?.wsConnected ? '通' : '断'} · 待发 ${esc((outbox.items || []).length)}</span></div>

@@ -49,12 +49,12 @@ const BUILTIN_TOOL_SPECS = [
     subLabel: '分层说明书',
     overview: `tool_help: 按大类或工具名查询详细参数、动作清单与使用规则（专题：${helpTopicsOverview()}）。`,
     description: '按需查询任一大类或领域工具的详细动作名、参数与约束规则（list 返回完整分层目录，或传 topic）。',
-    actions: ['list', 'tool_use', 'qq', 'qzone', 'bili', 'memory', 'notepad', 'notes', 'media', 'media_image', 'web', 'town', 'rss'],
+    actions: ['list', 'tool_use', 'qq', 'qzone', 'bili', 'memory', 'notepad', 'notes', 'media', 'media_image', 'web', 'town', 'rss', 'office', 'work'],
     example: '{"topic":"qq"}',
     parameters: {
       type: 'object',
       properties: {
-        topic: { type: 'string', description: 'list / tool_use / qq / qzone / bili / memory / notepad / notes / media / media_image / web / town / rss / 任意已注册工具名' },
+        topic: { type: 'string', description: 'list / tool_use / qq / qzone / bili / memory / notepad / notes / media / media_image / web / town / rss / office / work / 任意已注册工具名' },
       },
     },
   },
@@ -82,9 +82,9 @@ const BUILTIN_TOOL_SPECS = [
     category: 'qq',
     subGroup: 'qq.chat',
     subLabel: 'QQ 聊天、媒体与空间分流',
-    overview: 'qq: QQ 消息收发（7:3 交错回复、表情+已读+收尾）、看图/听语音转写(transcribe_audio)/读文档(.docx/.doc/.wps/.xlsx/.xls/.pptx/.pdf)、表情收藏、通讯录待办；并支持通过 qzone_*（如 qzone_post/qzone_card）直接调用同大类下的 QQ 空间说说。',
-    description: 'QQ 与二代仿真工具网关（QQ 工具大类主力入口，支持 qzone_* 转调 QQ 空间）。常用 action: send, reply_and_finish, snapshot, unread, detail, images, read_file, transcribe_audio, send_image, wait, mark_read, close, wake_config, active_members, forward, poke, stickers_list, sticker_image, sticker_send, sticker_collect, slang_query, slang_submit, contacts, ask_owner, todo, list_groups, status, now, qzone_profile, qzone_list, qzone_card, qzone_post, qzone_react。',
-    actions: ['send', 'reply_and_finish', 'snapshot', 'unread', 'detail', 'images', 'read_file', 'transcribe_audio', 'send_image', 'wait', 'mark_read', 'close', 'wake_config', 'active_members', 'forward', 'poke', 'stickers_list', 'sticker_image', 'sticker_send', 'sticker_collect', 'slang_query', 'slang_submit', 'share_card', 'contacts', 'ask_owner', 'todo', 'list_groups', 'status', 'now', 'qzone_profile', 'qzone_list', 'qzone_feeds', 'qzone_detail', 'qzone_card', 'qzone_post', 'qzone_delete', 'qzone_react'],
+    overview: 'qq: QQ 消息收发（7:3 交错回复、表情+已读+收尾）、看图/听语音转写(transcribe_audio)/读文档(.docx/.doc/.wps/.xlsx/.xls/.pptx/.pdf)、表情收藏、通讯录待办；send_file 只把 office 受管产物发给主人本人私聊；并支持通过 qzone_*（如 qzone_post/qzone_card）直接调用同大类下的 QQ 空间说说。',
+    description: 'QQ 与二代仿真工具网关（QQ 工具大类主力入口，支持 qzone_* 转调 QQ 空间）。常用 action: send, reply_and_finish, snapshot, unread, detail, images, read_file, transcribe_audio, send_image, wait, mark_read, close, wake_config, active_members, forward, poke, stickers_list, sticker_image, sticker_send, sticker_collect, slang_query, slang_submit, contacts, ask_owner, todo, list_groups, status, now, send_file, qzone_profile, qzone_list, qzone_card, qzone_post, qzone_react。',
+    actions: ['send', 'reply_and_finish', 'snapshot', 'unread', 'detail', 'images', 'read_file', 'transcribe_audio', 'send_image', 'send_file', 'wait', 'mark_read', 'close', 'wake_config', 'active_members', 'forward', 'poke', 'stickers_list', 'sticker_image', 'sticker_send', 'sticker_collect', 'slang_query', 'slang_submit', 'share_card', 'contacts', 'ask_owner', 'todo', 'list_groups', 'status', 'now', 'qzone_profile', 'qzone_list', 'qzone_feeds', 'qzone_detail', 'qzone_card', 'qzone_post', 'qzone_delete', 'qzone_react'],
     example: '{"action":"reply_and_finish","key":"private:123","token":"<令牌>","messages":["看到了"]}',
     firstUseNotice: '【QQ 首用提醒】文本输出不会发给对方，必须调 reply_and_finish 或 send；约7成用1条一句说完，3成有转折补充再发2条，私聊回最新一句不传 replyToMessageId；主人要求去指定群或给好友发消息时，调 qq(action="send", key="group:<群号>", messages=[...])（跨会话可传当前令牌或省略 token）；看图用 images(messageId)，听语音/音频文件用 transcribe_audio(messageId)，收表情可直接传 messageId 给 sticker_collect，读表格/文档调 read_file(messageId)；发说说可调 qq(action="qzone_post", ...) 或 tool_use(tool="qzone", action="post", ...)。',
     parameters: {
@@ -102,6 +102,8 @@ const BUILTIN_TOOL_SPECS = [
         afterSeq: { type: 'number' },
         messageId: { type: 'string' },
         filePath: { type: 'string' },
+        artifactId: { type: 'string', description: 'send_file 必填：office 返回的受管产物编号 art_…' },
+        version: { type: 'number', description: 'send_file 可选：要交付的版本号，省略为当前最新版' },
         remark: { type: 'string' },
         emotion: { type: 'string' },
         inspect: { type: 'boolean' },
@@ -115,6 +117,7 @@ const BUILTIN_TOOL_SPECS = [
         config: { type: 'object' },
         summary: { type: 'string' },
         nextOpening: { type: 'string' },
+        usedMemoryIds: { type: 'array', items: { type: 'string' }, description: '可选：本轮回复真正参考到的记忆 ID（tp_.../sc_...），仅内部统计不外发' },
         targetUserId: { type: 'string' },
         stickerId: { type: 'string' },
         query: { type: 'string' },
@@ -227,8 +230,8 @@ const BUILTIN_TOOL_SPECS = [
     subGroup: 'memory.store',
     subLabel: 'SQLite 分层记忆与收件箱',
     overview: 'memory: SQLite 分层记忆库（五区/主体页/情景与原话/人物事实/侧写/见闻/话题原文按需检索）及当日全端收件箱读写。',
-    description: '记忆库与当日收件箱网关。action: regions, catalog, search, read_topic, promote_topic, pages, read_page, save_page, scenes, read_scene, save_scene, facts_list, fact_save, fact_delete, profiles, profile_save, zone_save（写一条 B站/好友爱看见闻）, zone_notes（读见闻）, inbox, inbox_ack, inbox_stats。',
-    actions: ['regions', 'catalog', 'search', 'read_topic', 'promote_topic', 'pages', 'read_page', 'save_page', 'scenes', 'read_scene', 'save_scene', 'facts_list', 'fact_save', 'fact_delete', 'profiles', 'profile_save', 'zone_save', 'zone_notes', 'inbox', 'inbox_ack', 'inbox_stats'],
+    description: '记忆库与当日收件箱网关。action: regions, catalog, search, read_topic（支持 ids 数组一次查多条）, promote_topic, suppress, supersede, pages, read_page, save_page, scenes, read_scene, save_scene, facts_list, fact_save, fact_delete, profiles, profile_save, zone_save（写一条 B站/好友爱看见闻）, zone_notes（读见闻）, inbox, inbox_ack, inbox_stats。',
+    actions: ['regions', 'catalog', 'search', 'read_topic', 'promote_topic', 'suppress', 'supersede', 'pages', 'read_page', 'save_page', 'scenes', 'read_scene', 'save_scene', 'facts_list', 'fact_save', 'fact_delete', 'profiles', 'profile_save', 'zone_save', 'zone_notes', 'inbox', 'inbox_ack', 'inbox_stats'],
     example: '{"action":"search","query":"杭州"}',
     firstUseNotice: '【记忆首用提醒】群聊严禁泄漏 private/secret 事实、页与情景；先认人查本人/按对象查，读到别人的事只给结论不转述细节，没查到就直说不记得，不要编造。',
     parameters: {
@@ -237,6 +240,12 @@ const BUILTIN_TOOL_SPECS = [
         action: { type: 'string' },
         query: { type: 'string' },
         topicId: { type: 'string' },
+        ids: { type: 'array', items: { type: 'string' } },
+        topicIds: { type: 'array', items: { type: 'string' } },
+        oldId: { type: 'string' },
+        newId: { type: 'string' },
+        suppressed: { type: 'boolean' },
+        includeSuperseded: { type: 'boolean' },
         pageId: { type: 'string' },
         sceneId: { type: 'string' },
         regionId: { type: 'string' },
@@ -467,9 +476,10 @@ function cloneSpec(s) {
 }
 
 export class ToolRegistry {
-  constructor({ getConfig, handlers = {} }) {
+  constructor({ getConfig, handlers = {}, governor = null }) {
     this.getConfig = getConfig;
     this.handlers = { ...handlers };
+    this.governor = governor;
     this._categories = TOOL_CATEGORIES.map((c) => ({ ...c }));
     this._specs = BUILTIN_TOOL_SPECS.map(cloneSpec);
     this._dynamicVersion = 0;
@@ -700,6 +710,11 @@ export class ToolRegistry {
       throw new Error(`未注册的工具：${name}。可通过 tool_help(topic="list") 查看全部分层工具（当前共 ${this._specs.length} 个）。`);
     }
     try {
+      // REG-1：所有工具（含 tool_use 转调后的最终工具）经过同一执行治理入口。
+      // 主人交互保持原行为；自主任务的降权、去 force、额度与审计都在调用前由宿主层决定。
+      if (this.governor && typeof this.governor.invoke === 'function') {
+        return await this.governor.invoke(name, args || {}, ctx || {}, (cleanArgs, scopedCtx) => fn(cleanArgs, scopedCtx));
+      }
       return await fn(args || {}, ctx);
     } catch (err) {
       const msg = String(err?.message ?? err);
@@ -708,7 +723,10 @@ export class ToolRegistry {
         const hint = spec.actions?.length
           ? `\n[自纠提示] 可用 action: ${spec.actions.join(', ')}${spec.example ? ` | 示例参数: ${spec.example}` : ''}`
           : '';
-        throw new Error(msg + hint);
+        const hinted = new Error(msg + hint);
+        // 保留原错误码（例如 office_dependency_missing），上层才能按类型处理；提示仍附加给模型。
+        if (err && typeof err === 'object') { if (err.code !== undefined) hinted.code = err.code; hinted.cause = err; }
+        throw hinted;
       }
       throw err;
     }

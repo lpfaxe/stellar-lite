@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { atomicWriteJson } from '../config.js';
 import { partsOf } from '../time-format.js';
+import { cleanForSessionSummary, isNoiseOnlyText } from '../memory/text-cleaner.js';
 
 function safeFileKey(sessionKey) {
   return String(sessionKey || 'default').replace(/[^a-zA-Z0-9_.-]/g, '_');
@@ -136,11 +137,24 @@ export class SessionStore {
       }
       const snippets = dropped
         .filter((m) => (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string' && m.content.trim())
-        .slice(-8)
-        .map((m) => `${m.role === 'user' ? '收' : '答'}:${m.content.replace(/\s+/g, ' ').slice(0, 60)}`);
+        .map((m) => {
+          const clean = cleanForSessionSummary(m.content, { maxChars: 60 });
+          if (!clean || isNoiseOnlyText(clean)) return '';
+          return `${m.role === 'user' ? '收' : '答'}:${clean}`;
+        })
+        .filter(Boolean)
+        .slice(-8);
       if (snippets.length) {
-        const merged = [st.summary, ...snippets].filter(Boolean).join('；');
-        st.summary = merged.length > 600 ? merged.slice(-600) : merged;
+        const prevParts = String(st.summary || '')
+          .split('；')
+          .map((s) => s.trim())
+          .filter((s) => s && !/^mode\]/.test(s) && !s.includes('[CQ:json'));
+        const mergedParts = [...prevParts, ...snippets];
+        while (mergedParts.length > 1 && mergedParts.join('；').length > 600) {
+          mergedParts.shift();
+        }
+        const joined = mergedParts.join('；');
+        st.summary = joined.length > 600 ? joined.slice(0, 600) : joined;
       }
       st.messages = keep;
       st.compactedCount += dropped.length;

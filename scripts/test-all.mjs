@@ -27,7 +27,13 @@ import { checkPermission } from '../core/security/guards.js';
 import { AutonomyStore, AutonomyEngine, parseAutonomyDecision, inQuietHours, buildAutonomyPrompt } from '../core/autonomy/index.js';
 import { MindEngine, MindStore, appraiseText, applyAppraisal, normalizeAffect, normalizeHabit, reinforceHabit, punishHabit, habitProbability, decaySchema } from '../core/mind/index.js';
 import { NotesStore } from '../core/notes/store.js';
-import { UsageLedger, effectiveDailyLimit, HARD_DAILY_LIMIT_CNY } from '../core/brain/usage-ledger.js';
+import { UsageLedger, effectiveDailyLimit, HARD_DAILY_LIMIT_CNY, localDayKey } from '../core/brain/usage-ledger.js';
+import { runAutonomyGovernanceTests } from './test-autonomy-governance.mjs';
+import { runSecretaryM1Tests } from './test-secretary-m1.mjs';
+import { runSecretaryM2Tests } from './test-secretary-m2.mjs';
+import { runSecretaryM3Tests } from './test-secretary-m3.mjs';
+import { runSecretaryM4Tests } from './test-secretary-m4.mjs';
+import { runSecretaryM5Tests } from './test-secretary-m5.mjs';
 
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'stellar-lite-test-'));
 const filterArg = process.argv.find((a) => a.startsWith('--filter='));
@@ -568,7 +574,7 @@ await testCase('12. 万能文档提取(xlsx/docx/csv)、QQ read_file / sticker_c
       qzoneCalls.push({ action, params });
       if (action === 'get_qzone_profile') return { name: 'Cetus' };
       if (action === 'get_qzone_msg_list') return { total: 1, msglist: [{ tid: 't1', content: 'hi', time: 1700000000 }] };
-      if (action === 'get_qzone_feed_detail') return { feed: { cell_user_info: { user: { uin: 3025145051 } } } };
+      if (action === 'get_qzone_feed_detail') return { feed: { cell_user_info: { user: { uin: 8888000001 } } } };
       if (action === 'send_qzone_msg') return { tid: 'tid-real-1' };
       if (action === 'like_qzone') return { ok: true };
       if (action === 'comment_qzone') return { comment_id: 'cmt-1' };
@@ -617,9 +623,9 @@ await testCase('12. 万能文档提取(xlsx/docx/csv)、QQ read_file / sticker_c
   await execQz({ action: 'delete', tid: 'tid-real-1', go: true });
   assert.deepEqual(qzoneCalls.map((c) => c.action), ['get_qzone_profile', 'get_qzone_msg_list', 'send_qzone_msg', 'get_qzone_feed_detail', 'like_qzone', 'get_qzone_feed_detail', 'comment_qzone', 'delete_qzone_msg']);
   const likeCall = qzoneCalls.find((c) => c.action === 'like_qzone');
-  assert.equal(likeCall.params.target_uin, 3025145051);
+  assert.equal(likeCall.params.target_uin, 8888000001);
   const commentCall = qzoneCalls.find((c) => c.action === 'comment_qzone');
-  assert.equal(commentCall.params.target_uin, 3025145051);
+  assert.equal(commentCall.params.target_uin, 8888000001);
 
   // OneBot 失败时必须抛错而非假装成功
   const failQz = createQzoneTool({
@@ -655,7 +661,7 @@ await testCase('9b. QQ 空间好友动态聚合与富文本解析', async () => 
   assert.equal(richTextContent([{ content: '你好' }, { content: '世界' }]), '你好世界');
   const feed = {
     cell_common: { feed_id: '0123456789abcdef01234567', time: 1765000000 },
-    cell_user_info: { user: { uin: 3025145051, nick: '柳畔微风' } },
+    cell_user_info: { user: { uin: 8888000001, nick: '柳畔微风' } },
     cell_summary: { summary: [{ content: '世界全剧终，' }, { content: '欢迎来到新艾利都' }] },
     cell_media: { media_items: [{ image: { default_url: { url: 'https://example.com/a.jpg' } } }] },
     cell_like: { num: 15, liked: false },
@@ -663,17 +669,17 @@ await testCase('9b. QQ 空间好友动态聚合与富文本解析', async () => 
       num: 1,
       comments: [{
         id: 'c1',
-        user: { uin: <bot-qq>, nick: 'Cetus' },
+        user: { uin: 8888000002, nick: 'Cetus' },
         content: [{ content: '好看' }],
         media_items: [{ image: { default_url: { url: 'https://example.com/c.jpg' } } }],
         reply_num: 1,
-        replys: [{ id: 'r1', user: { uin: 3025145051, nick: '柳畔微风' }, target_user: { uin: <bot-qq> }, content: [{ content: '谢谢' }] }],
+        replys: [{ id: 'r1', user: { uin: 8888000001, nick: '柳畔微风' }, target_user: { uin: 8888000002 }, content: [{ content: '谢谢' }] }],
       }],
     },
   };
   const mapped = mapFeedCell(feed, { includeComments: true });
   assert.equal(mapped.tid, '0123456789abcdef01234567');
-  assert.equal(mapped.uin, '3025145051');
+  assert.equal(mapped.uin, '8888000001');
   assert.equal(mapped.nickname, '柳畔微风');
   assert.equal(mapped.content, '世界全剧终，欢迎来到新艾利都');
   assert.equal(mapped.imageCount, 1);
@@ -681,7 +687,7 @@ await testCase('9b. QQ 空间好友动态聚合与富文本解析', async () => 
   assert.equal(mapped.comments[0].text, '好看');
   assert.equal(mapped.comments[0].images.length, 1);
   assert.equal(mapped.comments[0].replies[0].text, '谢谢');
-  assert.equal(mapped.comments[0].replies[0].targetUin, '<bot-qq>');
+  assert.equal(mapped.comments[0].replies[0].targetUin, '8888000002');
 
   const calls = [];
   const ob = {
@@ -689,12 +695,12 @@ await testCase('9b. QQ 空间好友动态聚合与富文本解析', async () => 
       calls.push({ action, params });
       if (action === 'get_friend_list') {
         return [
-          { user_id: <bot-qq>, nickname: 'Cetus' },
-          { user_id: 2113929217, nickname: '我的电脑' },
-          { user_id: 3025145051, nickname: '柳畔微风' },
+          { user_id: 8888000002, nickname: 'Cetus' },
+          { user_id: 8888000103, nickname: '我的电脑' },
+          { user_id: 8888000001, nickname: '柳畔微风' },
         ];
       }
-      if (action === 'get_login_info') return { user_id: <bot-qq> };
+      if (action === 'get_login_info') return { user_id: 8888000002 };
       if (action === 'get_qzone_home_feeds') return { feeds: [feed], has_more: false };
       throw new Error('unexpected ' + action);
     },
@@ -712,14 +718,14 @@ await testCase('9b. QQ 空间好友动态聚合与富文本解析', async () => 
   assert.equal(res.scannedFriends, 1);
   const targetCalls = calls.filter((c) => c.action === 'get_qzone_home_feeds');
   assert.equal(targetCalls.length, 1);
-  assert.equal(targetCalls[0].params.target_uin, 3025145051);
+  assert.equal(targetCalls[0].params.target_uin, 8888000001);
 });
 
 await testCase('10. OneBot 多号隔离 (targetUin) 与 allowAllWhenEmpty=false 仅主人私聊过滤', async () => {
   const obSrv = http.createServer(async (req, res) => {
     res.writeHead(200, { 'content-type': 'application/json' });
     if (req.url === '/get_login_info') {
-      res.end(JSON.stringify({ status: 'ok', retcode: 0, data: { user_id: <bot-qq>, nickname: 'Cetus' } }));
+      res.end(JSON.stringify({ status: 'ok', retcode: 0, data: { user_id: 8888000002, nickname: 'Cetus' } }));
     } else if (req.url === '/get_status') {
       res.end(JSON.stringify({ status: 'ok', retcode: 0, data: { online: true, good: true } }));
     } else {
@@ -729,11 +735,11 @@ await testCase('10. OneBot 多号隔离 (targetUin) 与 allowAllWhenEmpty=false 
   await new Promise((r) => obSrv.listen(0, '127.0.0.1', r));
   const obPort = obSrv.address().port;
   try {
-    const matchCfg = { snowluma: { enabled: true, targetUin: '<bot-qq>', httpUrl: `http://127.0.0.1:${obPort}`, httpToken: 'tk1' } };
+    const matchCfg = { snowluma: { enabled: true, targetUin: '8888000002', httpUrl: `http://127.0.0.1:${obPort}`, httpToken: 'tk1' } };
     const obMatch = new OneBotClient(() => matchCfg);
     const st1 = await obMatch.checkLoginStatus({ fresh: true });
     assert.equal(st1.loggedIn, true);
-    assert.equal(st1.uin, '<bot-qq>');
+    assert.equal(st1.uin, '8888000002');
     assert.equal(st1.nickname, 'Cetus');
 
     const mismatchCfg = { snowluma: { enabled: true, targetUin: '1000000002', httpUrl: `http://127.0.0.1:${obPort}`, httpToken: 'tk1' } };
@@ -746,7 +752,7 @@ await testCase('10. OneBot 多号隔离 (targetUin) 与 allowAllWhenEmpty=false 
       getConfig: () => ({
         ownerQQ: '1000000001',
         selfName: 'Cetus',
-        snowluma: { enabled: true, targetUin: '<bot-qq>' },
+        snowluma: { enabled: true, targetUin: '8888000002' },
         qq: { enabled: true, allowAllWhenEmpty: false, allowPrivates: [], allowGroups: [] },
       }),
       socialStore: app.socialStore,
@@ -755,7 +761,7 @@ await testCase('10. OneBot 多号隔离 (targetUin) 与 allowAllWhenEmpty=false 
       eventBus: app.eventBus,
       logger: app.logger,
     });
-    wsTrig.selfId = '<bot-qq>';
+    wsTrig.selfId = '8888000002';
     wsTrig.ingestEvent = async (m) => { ingested.push(m); return { woken: true }; };
 
     // 非主人私聊应被忽略
@@ -1089,8 +1095,8 @@ await testCase('16. Windows 系统进程托管与 Watchdog 契约校验', async 
   const { isStellarLiteProcessCmd, computeBackoffMs, shouldStopByFlag } = await import('./keepalive-watchdog.mjs');
   const { getAutostartStatus } = await import('./service-ctl.mjs');
 
-  assert.equal(isStellarLiteProcessCmd('"C:\\Program Files\\nodejs\\node.exe" <workspace>\\index.js'), true);
-  assert.equal(isStellarLiteProcessCmd('node <workspace>/scripts/keepalive-watchdog.mjs'), true);
+  assert.equal(isStellarLiteProcessCmd('"C:\\Program Files\\nodejs\\node.exe" D:\\桌面\\AGY\\stellar-lite\\index.js'), true);
+  assert.equal(isStellarLiteProcessCmd('node D:\workspace\stellar-lite/scripts/keepalive-watchdog.mjs'), true);
   assert.equal(isStellarLiteProcessCmd('node d:\\桌面\\Dsh\\Robot\\stellar\\index.js'), false, '绝不误匹配原版 Stellar');
   assert.equal(isStellarLiteProcessCmd('node D:\\SnowLuma\\index.js'), false, '绝不误匹配 SnowLuma');
   assert.equal(isStellarLiteProcessCmd('node d:\\桌面\\Dsh\\Robot\\stellar-publish\\index.js'), false);
@@ -1270,11 +1276,11 @@ await testCase('17. QQ 通讯录一键同步（含群聊）、白名单开关与
 
 await testCase('18. 聊天限制：AI 账号互呛止损、主人豁免、小时/日上限与入队计数', async () => {
   const base = new Date(2026, 11, 5, 23, 0, 0).getTime();
-  const g = normalizeChatGuard({ maxRepliesPerHour: 0, maxRepliesPerDay: -3, botPeers: [1000000002, ' <bot-qq> ', ''], botMaxRepliesPerHour: 999 });
+  const g = normalizeChatGuard({ maxRepliesPerHour: 0, maxRepliesPerDay: -3, botPeers: [1000000002, ' 8888000002 ', ''], botMaxRepliesPerHour: 999 });
   assert.equal(g.maxRepliesPerHour, 1);
   assert.equal(g.maxRepliesPerDay, 1);
   assert.equal(g.botMaxRepliesPerHour, 100);
-  assert.deepEqual(g.botPeers, ['1000000002', '<bot-qq>']);
+  assert.deepEqual(g.botPeers, ['1000000002', '8888000002']);
 
   const guardCfg = { botPeers: ['1000000002'], botMaxRepliesPerHour: 3, botMinGapMs: 120000 };
   assert.equal(evaluateChatGuard({ key: 'private:1000000002', times: [], now: base, guard: guardCfg }).allowed, true);
@@ -1294,8 +1300,8 @@ await testCase('18. 聊天限制：AI 账号互呛止损、主人豁免、小时
 
   const dayGuard = { maxRepliesPerHour: 100, maxRepliesPerDay: 8 };
   const day = evaluateChatGuard({
-    key: 'group:1132808329',
-    uin: '3909220047',
+    key: 'group:8888000101',
+    uin: '8888000106',
     times: [0, 1, 2, 3, 4, 5, 6, 7].map((i) => base - i * 2.5 * 3600000),
     now: base,
     guard: dayGuard,
@@ -1501,7 +1507,7 @@ await testCase('21. SEC-1：allowAllWhenEmpty 默认关闭、非主人私聊不�
     getConfig: () => ({
       ownerQQ: '1000000001',
       selfName: 'Cetus',
-      snowluma: { enabled: true, targetUin: '<bot-qq>' },
+      snowluma: { enabled: true, targetUin: '8888000002' },
       qq: { enabled: true, allowPrivates: [], allowGroups: [] },
     }),
     socialStore: app.socialStore,
@@ -1510,7 +1516,7 @@ await testCase('21. SEC-1：allowAllWhenEmpty 默认关闭、非主人私聊不�
     eventBus: { enqueue: async (t) => ({ ok: true, task: t }) },
     logger: app.logger,
   });
-  wsStrict.selfId = '<bot-qq>';
+  wsStrict.selfId = '8888000002';
   wsStrict.ingestEvent = async (m) => { ingested.push(m); return { woken: true }; };
   await wsStrict._handleFrame(JSON.stringify({ post_type: 'message', message_type: 'private', user_id: 99887766, message: 'hi' }));
   assert.equal(ingested.length, 0, '未配置 allowAllWhenEmpty 时必须默认拦截陌生人私聊');
@@ -1521,7 +1527,7 @@ await testCase('21. SEC-1：allowAllWhenEmpty 默认关闭、非主人私聊不�
     getConfig: () => ({
       ownerQQ: '1000000001',
       selfName: 'Cetus',
-      snowluma: { enabled: true, targetUin: '<bot-qq>' },
+      snowluma: { enabled: true, targetUin: '8888000002' },
       qq: { enabled: true, debounceMs: 0, allowAllWhenEmpty: false, allowPrivates: ['99887766'], allowGroups: [] },
     }),
     socialStore: app.socialStore,
@@ -1530,7 +1536,7 @@ await testCase('21. SEC-1：allowAllWhenEmpty 默认关闭、非主人私聊不�
     eventBus: { enqueue: async (t) => { enqueuedTasks.push(t); return { ok: true }; } },
     logger: app.logger,
   });
-  wsAllow.selfId = '<bot-qq>';
+  wsAllow.selfId = '8888000002';
   await wsAllow.ingestEvent({ key: 'private:99887766', userId: '99887766', sender: '好友', plain: '在吗', isOwner: false });
   assert.equal(enqueuedTasks.length, 1);
   assert.equal(enqueuedTasks[0].trusted, false, '非主人私聊严禁自动授予 trusted');
@@ -2031,10 +2037,10 @@ await testCase('30. 统一收件箱存储：幂等去重/点赞聚合、重启�
   const now = Date.now();
   const rOwner = store.ingest({
     source: 'qq',
-    channelKey: 'private:3025145051',
+    channelKey: 'private:8888000001',
     kind: 'msg',
     dedupKey: 'qq:m-owner-1',
-    senderId: '3025145051',
+    senderId: '8888000001',
     senderName: '主人',
     summary: '主人私密交代：密码线索别在群里说',
     audience: 'owner',
@@ -2045,7 +2051,7 @@ await testCase('30. 统一收件箱存储：幂等去重/点赞聚合、重启�
 
   const rDup = store.ingest({
     source: 'qq',
-    channelKey: 'private:3025145051',
+    channelKey: 'private:8888000001',
     kind: 'msg',
     dedupKey: 'qq:m-owner-1',
     senderName: '主人',
@@ -2138,7 +2144,7 @@ await testCase('30. 统一收件箱存储：幂等去重/点赞聚合、重启�
   assert.equal(groupSnap.text.includes('密码线索别在群里说'), false, '群聊快照绝不能泄露主人私聊条目');
   assert.equal(groupSnap.text.includes('待顺口转告主人'), false, '群聊快照不能出现转告主人清单');
 
-  const ownerSnap = reloaded.getSnapshot({ now, audience: 'owner', conversationKey: 'private:3025145051' });
+  const ownerSnap = reloaded.getSnapshot({ now, audience: 'owner', conversationKey: 'private:8888000001' });
   assert.ok(ownerSnap.text.includes('密码线索别在群里说'));
   assert.ok(ownerSnap.text.includes('待顺口转告主人'));
 
@@ -2173,7 +2179,7 @@ await testCase('31. 收件箱四端联动、防注入降权批处理、memory �
   // 非主人群聊看收件箱看不到主人条目，且禁调 inbox_ack
   app.inboxStore.ingest({
     source: 'qq',
-    channelKey: 'private:3025145051',
+    channelKey: 'private:8888000001',
     kind: 'msg',
     dedupKey: 'qq:priv-secret-t31',
     senderName: '主人',
@@ -2436,7 +2442,7 @@ await testCase('32. 安全评估回归：密钥脱敏、文件读取红线、图
   const prevEnvFp = process.env.ECS_SSH_FINGERPRINT;
   delete process.env.ECS_SSH_FINGERPRINT;
   try {
-    const verifier = createHostVerifier({ paths: khPaths, host: '<ecs-host>', port: 22 });
+    const verifier = createHostVerifier({ paths: khPaths, host: 'ecs.example.test', port: 22 });
     const k1 = Buffer.from('ssh-host-key-v1');
     const k2 = Buffer.from('ssh-host-key-evil-mitm');
     assert.equal(verifier(k1), true, '首次连接 TOFU 应放行并固定指纹');
@@ -3337,7 +3343,7 @@ await testCase('42. 记忆准确性（多词检索/群聊归属/多槽位防覆�
 
   const memTmp = fs.mkdtempSync(path.join(tmpRoot, 'mem42-'));
   const mPaths = ensureDataDirs(createPaths(memTmp));
-  const mSvc = new MemoryService(mPaths, { characterId: 'eval42', ownerQQ: '99001', ownerName: '主人', snowluma: { targetUin: '2700560000' } });
+  const mSvc = new MemoryService(mPaths, { characterId: 'eval42', ownerQQ: '99001', ownerName: '主人', snowluma: { targetUin: '8888000105' } });
 
   // 1) 正向事实多槽位保留 + 误抽陷阱防御
   for (const line of ['我对青霉素过敏', '我对芒果过敏', '我不太能吃香菜', '我忌口海鲜和羊肉', '我喜欢喝冰美式', '我喜欢听周杰伦', '我的生日在农历八月十五', '平时大家喊我阿泽']) {
@@ -3394,12 +3400,12 @@ await testCase('42. 记忆准确性（多词检索/群聊归属/多槽位防覆�
   // 4) syncFriendFacts 过滤虚拟设备与自身账号
   const syncRes = syncFriendFacts({
     people: [
-      { uin: '2700560000', remark: 'Cetus', nickname: 'Cetus' },
+      { uin: '8888000105', remark: 'Cetus', nickname: 'Cetus' },
       { uin: '10000001', remark: '我的手机', nickname: '我的手机' },
       { uin: '10000002', remark: '我的Pad', nickname: '我的Pad' },
       { uin: '10000003', remark: '阿明', nickname: 'Ming' },
     ],
-    selfId: '2700560000',
+    selfId: '8888000105',
     db: mSvc.db(),
   });
   assert.equal(syncRes.written, 1, '虚拟设备与自身 UIN 应被过滤');
@@ -3552,8 +3558,8 @@ await testCase('43. 群聊全链路校验：发图 base64/角色图片夹、群�
     eventBus: { enqueue: async (task) => { captured.push(task); return { ok: true, task }; } },
     logger: app.logger,
   });
-  wsPoke.selfId = '<bot-qq>';
-  await wsPoke._handleFrame(JSON.stringify({ post_type: 'notice', notice_type: 'notify', sub_type: 'poke', target_id: '<bot-qq>', user_id: ownerUid, group_id: '991122' }));
+  wsPoke.selfId = '8888000002';
+  await wsPoke._handleFrame(JSON.stringify({ post_type: 'notice', notice_type: 'notify', sub_type: 'poke', target_id: '8888000002', user_id: ownerUid, group_id: '991122' }));
   assert.ok(captured.some((t) => t.eventSummary.includes('[主人]')), '群聊拍一拍主人应保留 [主人] 标识');
   gMem.close();
 });
@@ -3581,45 +3587,45 @@ await testCase('44. 主人跨会话发群消息（token 兼容/target 别名/下
   const ownerKey = `private:${app.getConfig().ownerQQ || '1000000001'}`;
   const ownerSt = app.socialStore.get(ownerKey);
 
-  // 1. 主人会话跨会话传 key="group:1139485270" + 主人当前会话 agentToken
+  // 1. 主人会话跨会话传 key="group:8888000102" + 主人当前会话 agentToken
   const r1 = await qqExec({
     action: 'send',
-    key: 'group:1139485270',
+    key: 'group:8888000102',
     token: ownerSt.agentToken,
     messages: ['群里大家好'],
   }, { isOwner: true, trusted: true, conversationKey: ownerKey });
   assert.equal(r1.ok, true);
   assert.equal(sentGroup.length, 1);
-  assert.equal(sentGroup[0].gid, '1139485270');
+  assert.equal(sentGroup[0].gid, '8888000102');
   assert.equal(sentPrivate.length, 0);
 
-  // 2. 主人会话传 target="group:1139485270" 且省略 token（禁止错发进主人私聊）
+  // 2. 主人会话传 target="group:8888000102" 且省略 token（禁止错发进主人私聊）
   const r2 = await qqExec({
     action: 'send',
-    target: 'group:1139485270',
+    target: 'group:8888000102',
     messages: ['target 别名发送'],
   }, { isOwner: true, trusted: true, conversationKey: ownerKey });
   assert.equal(r2.ok, true);
   assert.equal(sentGroup.length, 2);
-  assert.equal(sentGroup[1].gid, '1139485270');
+  assert.equal(sentGroup[1].gid, '8888000102');
   assert.equal(sentPrivate.length, 0);
 
-  // 3. 下划线 group_1139485270 自动纠偏为 group:1139485270，不污染 socialStore
+  // 3. 下划线 group_8888000102 自动纠偏为 group:8888000102，不污染 socialStore
   const r3 = await qqExec({
     action: 'send',
-    key: 'group_1139485270',
+    key: 'group_8888000102',
     token: ownerSt.agentToken,
     messages: ['下划线纠偏'],
   }, { isOwner: true, trusted: true, conversationKey: ownerKey });
   assert.equal(r3.ok, true);
   assert.equal(sentGroup.length, 3);
-  assert.equal(sentGroup[2].gid, '1139485270');
-  assert.equal(app.socialStore.data.conversations.group_1139485270, undefined, '下划线 key 纠偏后不得在 socialStore 建垃圾会话');
+  assert.equal(sentGroup[2].gid, '8888000102');
+  assert.equal(app.socialStore.data.conversations.group_8888000102, undefined, '下划线 key 纠偏后不得在 socialStore 建垃圾会话');
 
   // 4. 控制台 console:chat (isOwner: true, conversationKey: '') 跨会话发群省略 token
   const r4 = await qqExec({
     action: 'send',
-    key: 'group:1139485270',
+    key: 'group:8888000102',
     messages: ['控制台代发'],
   }, { isOwner: true, trusted: true, conversationKey: '' });
   assert.equal(r4.ok, true);
@@ -3631,7 +3637,7 @@ await testCase('44. 主人跨会话发群消息（token 兼容/target 别名/下
   await assert.rejects(
     () => qqExec({
       action: 'send',
-      key: 'group:1139485270',
+      key: 'group:8888000102',
       token: otherSt.agentToken,
       messages: ['越权'],
     }, { isOwner: false, trusted: false, conversationKey: otherKey }),
@@ -4110,7 +4116,7 @@ await testCase('Test 60: 「好友爱看」足迹池：正文/图片/点赞评�
   // ① 存一条：正文 + 图片文件
   const img = pool.saveImage(poolPaths, day, 'tid-1', 0, Buffer.from([0xff, 0xd8, 0xff, 0xd9]), 'image/jpeg');
   assert.equal(fs.existsSync(img), true, '图片要真的落盘');
-  pool.upsertItem(poolPaths, { tid: 'tid-1', nick: 'Vela', content: '今天看了一堆 AI 做的复联宿舍', commentCount: 2, images: [img], uin: '2601728971' }, { day });
+  pool.upsertItem(poolPaths, { tid: 'tid-1', nick: 'Vela', content: '今天看了一堆 AI 做的复联宿舍', commentCount: 2, images: [img], uin: '8888000104' }, { day });
   let rows = pool.listToday(poolPaths, { day });
   assert.equal(rows.length, 1);
   assert.equal(rows[0].content.includes('复联宿舍'), true);
@@ -4746,38 +4752,38 @@ await testCase('Test 69: 跨会话时间感知（lastIncomingAt / autonomy:free 
   const chatAt = baseNow - 15 * 60_000 - 10_000; // 16:57:50（即使 +5s 回复也满 15 分钟前）
   const stampAt = baseNow - 15 * 60_000; // 16:58:00
 
-  const inRes = social.appendInbound('private:3025145051', {
+  const inRes = social.appendInbound('private:8888000001', {
     at: chatAt,
     messageId: 'm1',
-    userId: '3025145051',
+    userId: '8888000001',
     sender: '柳畔微风',
     plain: '刚问过你PPT的事',
     isSelf: false,
     isOwner: true,
   });
   assert.equal(inRes.st.lastIncomingAt, chatAt, '入站消息必须记录 lastIncomingAt');
-  social.appendInbound('private:3025145051', {
+  social.appendInbound('private:8888000001', {
     at: chatAt + 5000,
     messageId: 'm2',
-    userId: '<bot-qq>',
+    userId: '8888000002',
     sender: 'Cetus',
     plain: '看到了，都在这儿',
     isSelf: true,
   });
-  assert.equal(social.get('private:3025145051').lastIncomingAt, chatAt, '自己回复不得覆盖 lastIncomingAt');
-  assert.equal(social.get('private:3025145051').lastAiReplyAt, chatAt + 5000);
+  assert.equal(social.get('private:8888000001').lastIncomingAt, chatAt, '自己回复不得覆盖 lastIncomingAt');
+  assert.equal(social.get('private:8888000001').lastAiReplyAt, chatAt + 5000);
 
   const cfg = {
-    ownerQQ: '3025145051',
+    ownerQQ: '8888000001',
     ownerName: '主人',
     selfName: 'Cetus',
-    qq: { allowPrivates: ['3025145051', '999888'], allowGroups: ['1139485270'], denyUsers: [] },
+    qq: { allowPrivates: ['8888000001', '999888'], allowGroups: ['8888000102'], denyUsers: [] },
     autonomy: { enabled: true, mode: 'free', dryRun: false, quietHours: [], tickMinutes: 15 },
   };
   const beforeKeys = social.all().length;
   const recentSummary = buildRecentConversationsSummary({ cfg, socialStore: social, stateDir: dir, now: baseNow });
   assert.equal(social.all().length, beforeKeys, '生成近期对话动态不得创建未联系过的幽灵会话');
-  assert.ok(recentSummary.includes('private:3025145051'));
+  assert.ok(recentSummary.includes('private:8888000001'));
   assert.ok(recentSummary.includes('15 分钟前'), '必须准确显示 15 分钟前，实际：' + recentSummary);
   assert.ok(recentSummary.includes('看到了，都在这儿'));
 
@@ -5020,6 +5026,1012 @@ await testCase('Test 70: 鱼缸小镇可视化控制台接口（look 断连归�
   assert.ok(!/town:[^\n]*dev:\s*true/.test(appJs));
 });
 
+await testCase('Test 71: 记忆库写事务回滚、导出失败不删库、owner 过滤与维护互斥', async () => {
+  const { openDb, closeDb, upsertPage, upsertScene, pruneWindow, readTopic } = await import('../core/memory/memory-db.js');
+  const dbFile = path.join(tmpRoot, 'rel-memory.db');
+  const db = openDb({ file: dbFile });
+  try {
+    const now = Date.now();
+    db.prepare('INSERT INTO memory_subject (id, region_id, kind, external_id, name, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run('subj_t1', 'region_01', 'person', 'u1', '测试主体', now, now);
+
+    // 1) 索引写失败时，页与索引必须一起回滚，不能留「页在、搜不到」。
+    db.exec('ALTER TABLE search_doc RENAME TO search_doc_bak');
+    assert.throws(() => upsertPage({ subjectId: 'subj_t1', title: '回滚页', body: '正文', sources: ['topic:1'], db }), /search_doc/);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM memory_page WHERE subject_id = 'subj_t1'").get().n, 0);
+    db.exec('ALTER TABLE search_doc_bak RENAME TO search_doc');
+
+    // 2) 情景同理。
+    db.exec('ALTER TABLE search_doc RENAME TO search_doc_bak');
+    assert.throws(() => upsertScene({ subjectId: 'subj_t1', title: '回滚情景', sources: ['topic:1'], db }), /search_doc/);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM memory_scene WHERE subject_id = 'subj_t1'").get().n, 0);
+    db.exec('ALTER TABLE search_doc_bak RENAME TO search_doc');
+
+    // 3) owner 不匹配时话题不可读。
+    db.prepare('INSERT INTO topic (id, owner_id, conversation_key, day_key, title, started_at, ended_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .run('t_owner', 'u1', 'private:u1', '2026-01-01', '归属测试', now, now, now);
+    assert.equal(readTopic('t_owner', { ownerId: 'u2', db }), null);
+    assert.ok(readTopic('t_owner', { ownerId: 'u1', db }));
+    assert.ok(readTopic('t_owner', { db }), '不传 owner 时控制台仍可全读');
+
+    // 4) 恢复副本写不出来时，剪窗必须中止且一行不删。
+    db.prepare("INSERT INTO fragment (owner_id, day_key, text, tier, at, status) VALUES ('u1', '2026-01-01', '待归档零碎', 'daily', ?, 'archived')").run(now);
+    const blocker = path.join(tmpRoot, 'trash-blocker');
+    fs.writeFileSync(blocker, 'this is a file, not a directory');
+    const bad = pruneWindow({ targetDay: '2026-01-01', trashDir: blocker, db });
+    assert.equal(bad.ok, false);
+    assert.equal(bad.reason, 'export_failed');
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM fragment WHERE day_key = '2026-01-01'").get().n, 1);
+
+    // 5) 正常路径导出 JSONL 可解析，随后才删。
+    const trash = path.join(tmpRoot, 'memory-trash');
+    const good = pruneWindow({ targetDay: '2026-01-01', trashDir: trash, db });
+    assert.equal(good.ok, true);
+    assert.equal(good.deleted.fragments, 1);
+    const lines = fs.readFileSync(good.exported, 'utf8').trim().split('\n');
+    assert.doesNotThrow(() => lines.forEach((line) => JSON.parse(line)));
+  } finally {
+    closeDb({ file: dbFile });
+  }
+
+  // 6) 维护互斥：第一次没跑完，第二次直接返回 maintenance_running。
+  const svc = app.memoryService;
+  const originalInner = svc._runMaintenanceUnlocked;
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  svc._runMaintenanceUnlocked = async (args) => { await gate; return { ok: true, args }; };
+  try {
+    const first = svc.runMaintenance({ mark: 1 });
+    const second = await svc.runMaintenance({ mark: 2 });
+    assert.equal(second.ok, false);
+    assert.equal(second.reason, 'maintenance_running');
+    release();
+    const firstRes = await first;
+    assert.deepEqual(firstRes.args, { mark: 1 });
+    assert.equal(svc._maintenanceRunning, false, '维护结束后必须释放锁');
+  } finally {
+    release();
+    svc._runMaintenanceUnlocked = originalInner;
+    svc._maintenanceRunning = false;
+  }
+});
+
+await testCase('Test 72: 记忆索引失败可见（计数/日志/最近错误）', async () => {
+  const svc = app.memoryService;
+  const before = svc.stats().lightIndexFailures;
+  const originalDb = svc.db;
+  const originalLogger = svc.logger;
+  let warned = 0;
+  try {
+    svc.db = () => { throw new Error('test-light-index-boom'); };
+    svc.logger = { ...originalLogger, warn: () => { warned += 1; } };
+    const idx = svc.buildLightIndex({ conversationKey: 'private:u1' });
+    assert.equal(idx, '');
+  } finally {
+    svc.db = originalDb;
+    svc.logger = originalLogger;
+  }
+  const after = svc.stats();
+  assert.equal(after.lightIndexFailures, before + 1);
+  assert.match(after.lightIndexLastError, /test-light-index-boom/);
+  assert.ok(after.lightIndexLastErrorAt > 0);
+  assert.ok(warned >= 1, '索引失败必须写日志，不能静默');
+});
+
+await testCase('Test 73: QQ空间 AVIF 转码异步不阻塞、超时杀子进程', async () => {
+  const { convertToJpeg } = await import('../tools/qzone/index.js');
+  const fake = path.join(tmpRoot, 'fake-ffmpeg.mjs');
+  fs.writeFileSync(fake, [
+    "import fs from 'node:fs';",
+    "const mode = process.env.FAKE_FFMPEG_MODE || 'ok';",
+    "const marker = process.env.FAKE_FFMPEG_MARKER || '';",
+    "if (mode === 'slow') {",
+    "  setTimeout(() => { if (marker) fs.writeFileSync(marker, 'late'); }, 2500);",
+    "} else {",
+    "  setTimeout(() => { process.stdout.write(Buffer.alloc(256, 0xff)); }, 250);",
+    "}",
+  ].join('\n'), 'utf8');
+
+  let ticks = 0;
+  const timer = setInterval(() => { ticks += 1; }, 20);
+  const out = await convertToJpeg(Buffer.from('fake-buffer'), { bin: process.execPath, prefixArgs: [fake], timeoutMs: 5000 });
+  clearInterval(timer);
+  assert.ok(out && out.length === 256, '假 ffmpeg 的输出应被完整收下');
+  assert.ok(ticks >= 4, '转码期间事件循环必须能继续跑');
+
+  const marker = path.join(tmpRoot, 'fake-ffmpeg-late.txt');
+  process.env.FAKE_FFMPEG_MODE = 'slow';
+  process.env.FAKE_FFMPEG_MARKER = marker;
+  try {
+    const started = Date.now();
+    const timedOut = await convertToJpeg(Buffer.from('fake-buffer'), { bin: process.execPath, prefixArgs: [fake], timeoutMs: 1000 });
+    assert.equal(timedOut, null);
+    assert.ok(Date.now() - started < 3000);
+    await new Promise((resolve) => setTimeout(resolve, 1800));
+    assert.equal(fs.existsSync(marker), false, '超时必须杀掉子进程，不能让它继续跑');
+  } finally {
+    delete process.env.FAKE_FFMPEG_MODE;
+    delete process.env.FAKE_FFMPEG_MARKER;
+  }
+});
+
+await testCase('Test 74: B站 412/-352 刷新缓存重试一次、二次失败可读、comment_del 参数校验', async () => {
+  const { biliGetWbi, biliPostForm, resetBiliRiskCaches } = await import('../tools/bili/api.js');
+  const origFetch = globalThis.fetch;
+  const navJson = JSON.stringify({
+    code: 0,
+    data: {
+      wbi_img: {
+        img_url: 'https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png',
+        sub_url: 'https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png',
+      },
+    },
+  });
+  try {
+    let navHits = 0;
+    let searchHits = 0;
+    const searchUrls = [];
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('/x/web-interface/nav')) {
+        navHits += 1;
+        return new Response(navJson, { status: 200 });
+      }
+      if (u.includes('/wbi/search/type')) {
+        searchHits += 1;
+        searchUrls.push(u);
+        if (searchHits === 1) return new Response('request blocked', { status: 412 });
+        return new Response(JSON.stringify({ code: 0, data: { result: [{ bvid: 'BV1xx411c7mD' }] } }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ code: 0, data: {} }), { status: 200 });
+    };
+    resetBiliRiskCaches();
+    const data = await biliGetWbi('https://api.bilibili.com/x/web-interface/wbi/search/type', { keyword: '测试' });
+    assert.equal(data.result[0].bvid, 'BV1xx411c7mD');
+    assert.equal(searchHits, 2, '风控后必须重试一次');
+    assert.equal(navHits, 2, '重试前必须清掉 WBI 缓存重新取密钥');
+    assert.match(searchUrls[1], /w_rid=/);
+
+    // 二次仍 412：错误要带状态码，不能被无签名裸请求掩盖。
+    globalThis.fetch = async () => new Response('still blocked', { status: 412 });
+    resetBiliRiskCaches();
+    await assert.rejects(
+      () => biliGetWbi('https://api.bilibili.com/x/web-interface/wbi/search/type', { keyword: '测试' }),
+      /非 JSON 响应 HTTP 412/,
+    );
+
+    // 写操作 -352 后重试成功；JSON 体 + csrf 放 query。
+    let postHits = 0;
+    const postCalls = [];
+    globalThis.fetch = async (url, opts = {}) => {
+      postHits += 1;
+      postCalls.push({ url: String(url), body: String(opts.body || ''), headers: opts.headers || {} });
+      if (postHits === 1) return new Response(JSON.stringify({ code: -352, message: '风控校验失败' }), { status: 200 });
+      return new Response(JSON.stringify({ code: 0, data: { dyn_id_str: 'dyn-1' } }), { status: 200 });
+    };
+    resetBiliRiskCaches();
+    const dyn = await biliPostForm('https://api.bilibili.com/x/dynamic/feed/create/dyn', {}, {
+      cookieHeader: 'SESSDATA=x; buvid3=b',
+      csrf: 'jct-token',
+      jsonBody: { dyn_req: { content: { contents: [{ raw_text: '你好', type: 1, biz_id: '' }] } } },
+    });
+    assert.equal(dyn.dyn_id_str, 'dyn-1');
+    assert.equal(postHits, 2);
+    assert.match(postCalls[0].url, /csrf=jct-token/);
+    assert.equal(JSON.parse(postCalls[0].body).dyn_req.content.contents[0].raw_text, '你好');
+
+    // 二次失败仍可读。
+    globalThis.fetch = async () => new Response(JSON.stringify({ code: -352, message: '风控校验失败' }), { status: 200 });
+    resetBiliRiskCaches();
+    await assert.rejects(
+      () => biliPostForm('https://api.bilibili.com/x/dynamic/feed/create/dyn', {}, {
+        cookieHeader: 'SESSDATA=x; buvid3=b', csrf: 'jct-token', jsonBody: { a: 1 },
+      }),
+      /B站写操作失败\(-352\): 风控校验失败/,
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+    resetBiliRiskCaches();
+  }
+
+  // comment_del 的参数在发请求前就必须拦住。
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bili-del-'));
+  const subPaths = {
+    dataDir: dir,
+    stateDir: path.join(dir, 'state'),
+    biliDir: path.join(dir, 'bili'),
+    mediaDir: path.join(dir, 'media'),
+    filesDir: path.join(dir, 'files'),
+  };
+  for (const p of Object.values(subPaths)) fs.mkdirSync(p, { recursive: true });
+  const { createBiliTool } = await import('../tools/bili/index.js');
+  const bili = createBiliTool({
+    paths: subPaths,
+    getConfig: () => ({ ownerQQ: '10001', bili: { enabled: true, interact: { enabled: true } }, capabilities: { interact: true } }),
+    qqToolExec: async () => ({ ok: true }),
+    memoryService: null,
+    socialStore: { get: () => ({}) },
+  });
+  try {
+    await assert.rejects(() => bili({ action: 'comment_del', oid: 'abc', rpid: '123', go: true }, { isOwner: true }), /合法的 oid 与 rpid/);
+    await assert.rejects(() => bili({ action: 'comment_del', oid: '123', rpid: 'x1', go: true }, { isOwner: true }), /合法的 oid 与 rpid/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+await testCase('Test 75: 文本入池清洗（CQ:json/引用前缀）、qq-ws 卡片提取与 SessionStore 无损摘要压缩', async () => {
+  const { cleanForMemoryTitle, cleanForSessionSummary } = await import('../core/memory/text-cleaner.js');
+  const { parseOneBotMessage } = await import('../triggers/qq-ws.js');
+  const { SessionStore } = await import('../core/brain/session-store.js');
+
+  const rawCq = '[CQ:json,data={"ver":"1.0.0.19"&#44;"prompt":"&#91;QQ小程序&#93;大肥鱼究极记忆大脑构建攻略"&#44;"meta":{"detail_1":{"desc":"大肥鱼究极记忆大脑构建攻略"}}}]';
+  const parsedStr = parseOneBotMessage(rawCq);
+  assert.match(parsedStr.plain, /\[分享卡片:大肥鱼究极记忆大脑构建攻略\]/);
+  assert.ok(!parsedStr.plain.includes('CQ:json'), '字符串入站不应残留 raw CQ:json');
+
+  const parsedArr = parseOneBotMessage([{ type: 'json', data: { data: JSON.stringify({ prompt: '[QQ小程序]动态记忆架构分享' }) } }]);
+  assert.equal(parsedArr.plain, '[分享卡片:动态记忆架构分享]');
+
+  const quotedReply = '[引用 Cetus：小心双向提升那条：话题一提情景也升]\n先判断走时间表还是情景表再匹配标签';
+  const cleanTitle = cleanForMemoryTitle(quotedReply, { maxChars: 24 });
+  assert.equal(cleanTitle, '先判断走时间表还是情景表再匹配标签');
+  assert.ok(!cleanTitle.includes('[引用'), '话题自动标题应去掉引用头，保留真实回复');
+
+  const sumFrag = cleanForSessionSummary('[12-14 18:10] [qq:active-mode] 柳畔微风发来消息：' + rawCq, { maxChars: 60 });
+  assert.match(sumFrag, /\[分享卡片:大肥鱼究极记忆大脑构建攻略\]/);
+  assert.ok(!sumFrag.includes('qq:active-mode'), '会话摘要不应保留事件外壳');
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sess-clean-'));
+  try {
+    const store = new SessionStore(dir);
+    const msgs = [];
+    for (let i = 0; i < 44; i += 1) {
+      msgs.push({
+        role: i % 2 === 0 ? 'user' : 'assistant',
+        content: i % 2 === 0
+          ? `[qq:active-mode] 柳畔微风发来消息：第${i}轮讨论记忆双表与索引方案 ${i === 2 ? rawCq : ''}`
+          : `收到第${i}轮要点，已整理进记忆设计草案。`,
+      });
+    }
+    const saved = store.appendMessages('owner:private', msgs, { highWater: 40, lowWater: 14 });
+    assert.ok(saved.summary.length > 0 && saved.summary.length <= 600);
+    assert.ok(!saved.summary.includes('mode]'), '不得出现腰斩的 mode] 碎片');
+    assert.ok(!saved.summary.includes('[CQ:json'), '不得残留原始 CQ:json');
+    assert.ok(!saved.summary.includes('qq:active-mode'), '不得保留 [qq:active-mode] 外壳');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+await testCase('Test 76: Schema v8 升级、search_bigram_fts 2字倒排检索不截断老记忆与 preserveTimeline 不删原文', async () => {
+  const { openDb, closeDb, insertTopic, search, SCHEMA_VERSION } = await import('../core/memory/memory-db.js');
+  const { runWindow } = await import('../core/memory/memory-worker.js');
+
+  assert.equal(SCHEMA_VERSION, 8);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mem-v8-fts-'));
+  const dbFile = path.join(dir, 'memory.db');
+  try {
+    const db = openDb({ file: dbFile });
+    assert.equal(db.prepare("SELECT v FROM meta WHERE k = 'schema_version'").get().v, '8');
+    assert.equal(db.prepare("SELECT v FROM meta WHERE k = 'bigram_fts_backfilled'").get().v, '1');
+
+    const planRows = db.prepare('EXPLAIN QUERY PLAN SELECT d.id FROM search_bigram_fts JOIN search_doc d ON d.id = search_bigram_fts.rowid WHERE search_bigram_fts MATCH ?').all('"微风"');
+    const planText = planRows.map((r) => String(r.detail || '')).join(' | ');
+    assert.match(planText, /search_bigram_fts.*VIRTUAL TABLE INDEX/i, '2字查询必须走 search_bigram_fts 虚表索引');
+    assert.ok(!/SCAN d\b/i.test(planText), '不得对 search_doc 全表扫描');
+
+    const oldAt = Date.parse('2026-01-01T10:00:00Z');
+    const oldRes = insertTopic({
+      topic: { id: 'tp_old_amber', ownerId: 'u_v8', conversationKey: 'private:u_v8', dayKey: '2026-01-01', title: '琥珀吊坠收藏', summary: '买了块琥珀吊坠', startedAt: oldAt, endedAt: oldAt + 1000 },
+      rows: [
+        { id: 1, role: 'user', speaker_id: 'u_v8', speaker_name: '主', text: '我买了一块老琥珀', at: oldAt },
+        { id: 2, role: 'self', speaker_id: 'bot', speaker_name: '她', text: '琥珀成色看着不错', at: oldAt + 1000 },
+      ],
+      db,
+    });
+    assert.equal(oldRes.ok, true);
+
+    for (let i = 0; i < 70; i += 1) {
+      const t = oldAt + (i + 1) * 86400000;
+      insertTopic({
+        topic: { id: `tp_new_${i}`, ownerId: 'u_v8', conversationKey: 'private:u_v8', dayKey: '2026-03-10', title: `日常记录${i}`, summary: `今天天气不错第${i}条`, startedAt: t, endedAt: t + 1000 },
+        rows: [
+          { id: 100 + i * 2, role: 'user', speaker_id: 'u_v8', speaker_name: '主', text: `随便聊聊日常${i}`, at: t },
+          { id: 101 + i * 2, role: 'self', speaker_id: 'bot', speaker_name: '她', text: `嗯嗯知道了${i}`, at: t + 1000 },
+        ],
+        db,
+      });
+    }
+
+    const hits = search({ q: '琥珀', ownerId: 'u_v8', scope: 'current', limit: 5, db });
+    assert.ok(hits.some((h) => h.ref_id === 'tp_old_amber'), '超过 60 条新话题后，2字老记忆仍必须被 search_bigram_fts 精准召回');
+
+    db.prepare("UPDATE topic SET activation = 0.05, dreamed_at = ? WHERE id = 'tp_old_amber'").run(oldAt + 2000);
+    const winRes = runWindow({ targetDay: '2026-01-05', preserveTimeline: true, force: true, db });
+    assert.equal(winRes.ok, true);
+    assert.equal(winRes.preservedTimeline, true);
+    assert.equal(winRes.cooledTopics, 1);
+    assert.equal(winRes.deleted.topics, 0);
+    assert.equal(db.prepare("SELECT life_state FROM topic WHERE id = 'tp_old_amber'").get().life_state, 'cold');
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM topic_msg WHERE topic_id = 'tp_old_amber'").get().n, 2);
+    const hitsAfterCold = search({ q: '琥珀', ownerId: 'u_v8', scope: 'current', limit: 5, db });
+    assert.ok(hitsAfterCold.some((h) => h.ref_id === 'tp_old_amber'), '转 cold 后仍能从时间表找回原文');
+
+    closeDb({ file: dbFile });
+  } finally {
+    try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch {}
+  }
+});
+
+await testCase('Test 77: 引用回写（usedMemoryIds 防幻觉校验、话题+情景阻尼联动、30分钟冷却、冷存复活与文本兜底）', async () => {
+  const { insertTopic, upsertScene, linkTopicScene, ensureSubjectForOwner, creditMemoryUsage } = await import('../core/memory/memory-db.js');
+  const { MemoryService } = await import('../core/memory/service.js');
+  const { resetSceneLog } = await import('../core/memory/memory-scene-log.js');
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mem-v8-credit-'));
+  const subPaths = { dataDir: dir, charactersDir: path.join(dir, 'characters'), stateDir: path.join(dir, 'state') };
+  fs.mkdirSync(subPaths.charactersDir, { recursive: true });
+  fs.mkdirSync(subPaths.stateDir, { recursive: true });
+  resetSceneLog();
+
+  const svc = new MemoryService(subPaths, { characterId: 'cetus', ownerQQ: 'u_credit' });
+  try {
+    const db = svc.db();
+    const now = Date.now();
+    const t1 = now - 80 * 60_000;
+    const sub = ensureSubjectForOwner('u_credit', { db });
+    insertTopic({
+      topic: { id: 'tp_c1', ownerId: 'u_credit', conversationKey: 'private:u_credit', dayKey: '2026-12-10', title: '论文投稿清单', summary: '讨论论文投稿要准备 cover letter 和图表', startedAt: t1 - 3600000, endedAt: t1 - 3500000 },
+      rows: [
+        { id: 1, role: 'user', speaker_id: 'u_credit', speaker_name: '主', text: '论文投稿需要哪些材料', at: t1 - 3600000 },
+        { id: 2, role: 'self', speaker_id: 'bot', speaker_name: '她', text: '图表和 cover letter', at: t1 - 3500000 },
+      ],
+      db,
+    });
+    const scRes = upsertScene({
+      subjectId: sub.id,
+      title: '论文投稿准备',
+      kind: 'episode',
+      cues: ['论文', '投稿', 'cover'],
+      summary: '准备论文投稿材料',
+      status: 'active',
+      activation: 0.6,
+      db,
+    });
+    assert.equal(scRes.ok, true);
+    linkTopicScene({ topicId: 'tp_c1', sceneId: scRes.id, db });
+
+    svc.recordTurnRecalledIds('private:u_credit', ['tp_c1']);
+    const r1 = svc.creditTurnUsage({
+      conversationKey: 'private:u_credit',
+      ownerId: 'u_credit',
+      explicitIds: ['tp_c1', 'tp_hallucinated_999'],
+      now: t1,
+    });
+    assert.equal(r1.ok, true);
+    assert.equal(r1.explicit.creditedTopics, 1);
+    assert.equal(r1.explicit.creditedScenes, 1, '关联情景必须联动加分');
+
+    const tpAfter = db.prepare("SELECT activation, life_state, hit_count FROM topic WHERE id = 'tp_c1'").get();
+    assert.equal(tpAfter.life_state, 'active', '试用期话题被引用一次即转正');
+    assert.equal(tpAfter.hit_count, 1);
+    assert.ok(tpAfter.activation > 0.70 && tpAfter.activation <= 1.0);
+
+    const scAfter = db.prepare('SELECT activation, life_state, hit_count FROM memory_scene WHERE id = ?').get(scRes.id);
+    assert.equal(scAfter.life_state, 'active');
+    assert.equal(scAfter.hit_count, 1);
+    assert.ok(scAfter.activation > 0.6 && scAfter.activation < 0.7, '情景应走阻尼小幅加分');
+
+    const r2 = creditMemoryUsage({ conversationKey: 'private:u_credit', ownerId: 'u_credit', ids: ['tp_c1'], source: 'tool_ids', now: t1 + 60_000, db });
+    assert.equal(r2.creditedTopics, 0);
+    assert.ok(r2.skippedCooldown >= 1, '30分钟冷却内不得重复刷分');
+
+    db.prepare("UPDATE topic SET life_state = 'cold', activation = 0.08 WHERE id = 'tp_c1'").run();
+    const r3 = creditMemoryUsage({ conversationKey: 'private:u_credit', ownerId: 'u_credit', ids: ['tp_c1'], source: 'tool_ids', now: t1 + 40 * 60_000, db });
+    assert.equal(r3.creditedTopics, 1);
+    const tpRevived = db.prepare("SELECT activation, life_state FROM topic WHERE id = 'tp_c1'").get();
+    assert.equal(tpRevived.life_state, 'active');
+    assert.ok(tpRevived.activation >= 0.55, '冷存话题被找回引用后必须复活到 >= 0.55');
+
+    svc.buildLightIndex({ conversationKey: 'private:u_credit', queryText: '论文投稿怎么准备', audience: 'owner' });
+    const fb = svc.creditTurnUsage({
+      conversationKey: 'private:u_credit',
+      ownerId: 'u_credit',
+      explicitIds: [],
+      readIds: [],
+      replyText: '上次记过论文投稿要准备图表',
+      now,
+    });
+    assert.ok(fb.fallbackQueued >= 1, '未传 usedMemoryIds 时应触发文本命中兜底');
+    await new Promise((r) => setTimeout(r, 30));
+    const usedRows = db.prepare("SELECT COUNT(*) AS n FROM memory_retrieval_log WHERE scene_id = ? AND used = 1 AND credit_source = 'reply_match'").get(scRes.id);
+    assert.ok(usedRows.n >= 1, '兜底回写必须真正落盘 used=1');
+  } finally {
+    svc.close();
+    resetSceneLog();
+    try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch {}
+  }
+});
+
+await testCase('Test 78: 多模态看图语义回写（[图片] 补充内容后可被时间表检索命中）', async () => {
+  const { openDb, closeDb, append, insertTopic, search, appendMediaCaption } = await import('../core/memory/memory-db.js');
+  const { extractMediaCaption } = await import('../core/memory/text-cleaner.js');
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mem-v8-media-'));
+  const dbFile = path.join(dir, 'memory.db');
+  try {
+    const db = openDb({ file: dbFile });
+    const now = Date.now();
+    append({ conversationKey: 'private:u_img', ownerId: 'u_img', speakerId: 'u_img', speakerName: '主', role: 'user', kind: 'image', text: '[图片]', at: now - 5000, db: dbFile });
+    insertTopic({
+      topic: { id: 'tp_img_1', ownerId: 'u_img', conversationKey: 'private:u_img', dayKey: '2026-12-14', title: '这样设计怎么样', summary: '[图片]', startedAt: now - 5000, endedAt: now - 3000 },
+      rows: [
+        { id: 1, role: 'user', speaker_id: 'u_img', speaker_name: '主', text: '[图片]', at: now - 5000 },
+        { id: 2, role: 'self', speaker_id: 'bot', speaker_name: '她', text: '图看懂了，双表结构成立', at: now - 3000 },
+      ],
+      db,
+    });
+
+    const cap = extractMediaCaption({ summary: '主人发了手绘双表记忆架构图含缓存池与情景表' });
+    assert.match(cap, /^\[图片内容：/);
+    const res = appendMediaCaption({ conversationKey: 'private:u_img', caption: cap, now, db });
+    assert.equal(res.ok, true);
+    assert.ok(res.updatedCacheId > 0);
+    assert.equal(res.updatedTopicId, 'tp_img_1');
+
+    const hits = search({ q: '手绘双表', ownerId: 'u_img', scope: 'current', limit: 5, db });
+    assert.ok(hits.some((h) => h.ref_id === 'tp_img_1'), '回写图片语义后，次日按画面关键词必须能搜回该话题');
+    closeDb({ file: dbFile });
+  } finally {
+    try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch {}
+  }
+});
+
+await testCase('Test 79 (P1): 双轨融合检索、时间锚点、纯寒暄0注入、批量 read_topic 与上下文静态前缀瘦身', async () => {
+  const { MemoryService } = await import('../core/memory/service.js');
+  const { createMemoryTool } = await import('../tools/memory/index.js');
+  const { insertTopic, insertZoneNote } = await import('../core/memory/memory-db.js');
+  const { extractTimeWindow } = await import('../core/memory/retrieval-v2.js');
+
+  const now = Date.parse('2026-12-14T12:00:00+08:00');
+  const win = extractTimeWindow('昨天我们聊的部署怎么了', now);
+  assert.equal(win.hasTime, true);
+  assert.equal(win.startDay, '2026-12-13');
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mem-p1-'));
+  const subPaths = { dataDir: dir, charactersDir: path.join(dir, 'characters'), stateDir: path.join(dir, 'state') };
+  fs.mkdirSync(subPaths.charactersDir, { recursive: true });
+  fs.mkdirSync(subPaths.stateDir, { recursive: true });
+  const svc = new MemoryService(subPaths, { characterId: 'cetus', ownerQQ: 'u_p1' });
+  try {
+    const db = svc.db();
+    insertTopic({
+      topic: { id: 'tp_p1_a', ownerId: 'u_p1', conversationKey: 'private:u_p1', dayKey: '2026-12-13', title: '昨日部署测试', summary: '昨天完成了测试全绿', startedAt: now - 86400000, endedAt: now - 86000000 },
+      rows: [
+        { id: 1, role: 'user', speaker_id: 'u_p1', speaker_name: '主', text: '昨天部署跑通没', at: now - 86400000 },
+        { id: 2, role: 'self', speaker_id: 'bot', speaker_name: '她', text: '全部测试绿了', at: now - 86000000 },
+      ],
+      db,
+    });
+    insertTopic({
+      topic: { id: 'tp_p1_b', ownerId: 'u_p1', conversationKey: 'private:u_p1', dayKey: '2026-12-12', title: 'B站显卡评测', summary: '聊了新显卡功耗测试', startedAt: now - 2 * 86400000, endedAt: now - 2 * 86000000 },
+      rows: [
+        { id: 3, role: 'user', speaker_id: 'u_p1', speaker_name: '主', text: '显卡功耗多少', at: now - 2 * 86400000 },
+        { id: 4, role: 'self', speaker_id: 'bot', speaker_name: '她', text: '满载两百多瓦', at: now - 2 * 86000000 },
+      ],
+      db,
+    });
+    insertTopic({
+      topic: { id: 'tp_p1_other', ownerId: 'u_other', conversationKey: 'private:u_other', dayKey: '2026-12-13', title: '他人隐私', summary: '不能在群里看', startedAt: now - 1000, endedAt: now - 500 },
+      rows: [
+        { id: 5, role: 'user', speaker_id: 'u_other', speaker_name: '他', text: '私密事', at: now - 1000 },
+        { id: 6, role: 'self', speaker_id: 'bot', speaker_name: '她', text: '保密', at: now - 500 },
+      ],
+      db,
+    });
+    insertZoneNote({ zone: 'bili', day: '2026-12-14', text: '看了嵌套机枪视频', items: ['BV1'], source: 'tool', at: now, db });
+
+    // 纯寒暄不得注入动态情景/话题索引与无关目录
+    const greetWake = svc.buildLightIndex({ conversationKey: 'private:u_p1', queryText: '在吗', audience: 'owner', sessionKey: 's_greet' });
+    assert.equal(greetWake.includes('相关记忆索引'), false);
+    assert.equal(greetWake.includes('［记忆·目录］'), false);
+
+    // 批量 read_topic 一次展开多条，并严守非主人隐私拦截
+    const memTool = createMemoryTool({ memoryService: svc, getConfig: () => ({ ownerQQ: 'u_p1' }) });
+    const batchOk = await memTool({ action: 'read_topic', ids: ['tp_p1_a', 'tp_p1_b'] }, { isOwner: true, conversationKey: 'private:u_p1' });
+    assert.equal(batchOk.found, true);
+    assert.equal(batchOk.count, 2);
+    assert.match(batchOk.text, /全部测试绿了/);
+    assert.match(batchOk.text, /满载两百多瓦/);
+
+    await assert.rejects(
+      () => memTool({ action: 'read_topic', ids: ['tp_p1_a', 'tp_p1_other'] }, { isOwner: false, conversationKey: 'group:999' }),
+      /无权/,
+    );
+
+    // context-assembler 静态交互约定移入 System，动态 User 块不再重复长提示
+    const sys = buildStaticSystemPrompt({ paths: app.paths, cfg: app.getConfig(), toolOverviewText: app.registry.overviewText() });
+    assert.ok(sys.systemText.includes('【交互与工具约定】'));
+    const dyn = buildEventUserTurn({ cfg: app.getConfig(), memoryService: svc, socialStore: app.socialStore, conversationKey: 'private:u_p1', audience: 'owner', eventSummary: '在吗' });
+    assert.equal(dyn.userText.includes('回复节奏约 7 成发单条'), false);
+  } finally {
+    svc.close();
+    try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch {}
+  }
+});
+
+await testCase('Test 80 (P2): 试用期双速连续衰减、importance 地板保护与低分话题转冷不删原文', async () => {
+  const { openDb, closeDb, insertTopic, upsertScene, ensureSubjectForOwner, creditMemoryUsage } = await import('../core/memory/memory-db.js');
+  const { runSceneMaintenance } = await import('../core/memory/memory-worker.js');
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mem-p2-decay-'));
+  const dbFile = path.join(dir, 'memory.db');
+  try {
+    const db = openDb({ file: dbFile });
+    const now = Date.now();
+    const sub = ensureSubjectForOwner('u_dec', { db });
+
+    insertTopic({
+      topic: { id: 'tp_dec_low', ownerId: 'u_dec', conversationKey: 'private:u_dec', dayKey: '2026-12-01', title: '普通闲聊', summary: '普通闲聊', importance: 10, startedAt: now - 10 * 86400000, endedAt: now - 10 * 86400000 },
+      rows: [{ id: 1, role: 'user', speaker_id: 'u_dec', speaker_name: '主', text: '普通闲聊A', at: now }, { id: 2, role: 'self', speaker_id: 'bot', speaker_name: '她', text: '嗯嗯', at: now + 1 }],
+      db,
+    });
+    insertTopic({
+      topic: { id: 'tp_dec_imp', ownerId: 'u_dec', conversationKey: 'private:u_dec', dayKey: '2026-12-01', title: '核心约定', summary: '重要承诺', importance: 80, startedAt: now - 10 * 86400000, endedAt: now - 10 * 86400000 },
+      rows: [{ id: 3, role: 'user', speaker_id: 'u_dec', speaker_name: '主', text: '重要约定永远记住', at: now }, { id: 4, role: 'self', speaker_id: 'bot', speaker_name: '她', text: '记牢了', at: now + 1 }],
+      db,
+    });
+    db.prepare("UPDATE topic SET created_at = ? WHERE id IN ('tp_dec_low', 'tp_dec_imp')").run(now - 10 * 86400000);
+    const sc = upsertScene({ subjectId: sub.id, title: '核心承诺情景', kind: 'episode', cues: ['核心'], summary: '重要', importance: 80, activation: 0.7, status: 'active', db });
+
+    // 模拟一次 15 天步长连续指数衰减：低分试用期应快掉至 cold（但原文保留）；importance>=70 必须停在 >=0.45 地板
+    const m = runSceneMaintenance({ now, elapsedDays: 15, force: true, db });
+    assert.equal(m.ok, true);
+    const lowRow = db.prepare("SELECT activation, life_state FROM topic WHERE id = 'tp_dec_low'").get();
+    const impRow = db.prepare("SELECT activation, life_state FROM topic WHERE id = 'tp_dec_imp'").get();
+    const scRow = db.prepare('SELECT activation, life_state FROM memory_scene WHERE id = ?').get(sc.id);
+    assert.equal(lowRow.life_state, 'cold', '低重要性试用期连续衰减后应降入 cold');
+    assert.ok(impRow.activation >= 0.45 && impRow.life_state !== 'cold', 'importance>=70 必须受地板保护 >= 0.45 且不转 cold');
+    assert.ok(scRow.activation >= 0.45 && scRow.life_state !== 'cold');
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM topic_msg WHERE topic_id = 'tp_dec_low'").get().n, 2, '转 cold 绝不删原文');
+
+    // 通过时间表找回并引用后应立即复活
+    creditMemoryUsage({ conversationKey: 'private:u_dec', ownerId: 'u_dec', ids: ['tp_dec_low'], source: 'tool_ids', now: now + 1000, db });
+    const revived = db.prepare("SELECT activation, life_state FROM topic WHERE id = 'tp_dec_low'").get();
+    assert.equal(revived.life_state, 'active');
+    assert.ok(revived.activation >= 0.55);
+
+    closeDb({ file: dbFile });
+  } finally {
+    try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch {}
+  }
+});
+
+await testCase('Test 81 (P2): 显式覆盖 (supersede) 与软屏蔽 (suppress) 退出默认召回且支持历史追溯', async () => {
+  const { MemoryService } = await import('../core/memory/service.js');
+  const { createMemoryTool } = await import('../tools/memory/index.js');
+  const { insertTopic } = await import('../core/memory/memory-db.js');
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mem-p2-sup-'));
+  const subPaths = { dataDir: dir, charactersDir: path.join(dir, 'characters'), stateDir: path.join(dir, 'state') };
+  fs.mkdirSync(subPaths.charactersDir, { recursive: true });
+  fs.mkdirSync(subPaths.stateDir, { recursive: true });
+  const svc = new MemoryService(subPaths, { characterId: 'cetus', ownerQQ: 'u_sup' });
+  try {
+    const db = svc.db();
+    const now = Date.now();
+    insertTopic({
+      topic: { id: 'tp_old_plan', ownerId: 'u_sup', conversationKey: 'private:u_sup', dayKey: '2026-12-01', title: '周六去爬山', summary: '原本打算周六爬山', startedAt: now - 10 * 86400000, endedAt: now - 10 * 86400000 },
+      rows: [{ id: 1, role: 'user', speaker_id: 'u_sup', speaker_name: '主', text: '周六去爬山', at: now }, { id: 2, role: 'self', speaker_id: 'bot', speaker_name: '她', text: '好呀', at: now + 1 }],
+      db,
+    });
+    insertTopic({
+      topic: { id: 'tp_new_plan', ownerId: 'u_sup', conversationKey: 'private:u_sup', dayKey: '2026-12-13', title: '周六改去逛展', summary: '取消爬山改去逛美术展', startedAt: now - 86400000, endedAt: now - 86400000 },
+      rows: [{ id: 3, role: 'user', speaker_id: 'u_sup', speaker_name: '主', text: '爬山取消了周六改逛展', at: now }, { id: 4, role: 'self', speaker_id: 'bot', speaker_name: '她', text: '记下改逛展了', at: now + 1 }],
+      db,
+    });
+
+    const memTool = createMemoryTool({ memoryService: svc, getConfig: () => ({ ownerQQ: 'u_sup' }) });
+    const supRes = await memTool({ action: 'supersede', oldId: 'tp_old_plan', newId: 'tp_new_plan' }, { isOwner: true });
+    assert.equal(supRes.ok, true);
+
+    const defHits = await memTool({ action: 'search', query: '爬山' }, { isOwner: true, conversationKey: 'private:u_sup' });
+    assert.equal(defHits.topics.some((t) => t.ref_id === 'tp_old_plan'), false, '被覆盖旧事默认不得进活跃召回');
+    assert.ok(defHits.topics.some((t) => t.ref_id === 'tp_new_plan'), '新结论应被精准召回');
+
+    const histHits = await memTool({ action: 'search', query: '爬山', includeSuperseded: true }, { isOwner: true, conversationKey: 'private:u_sup' });
+    assert.ok(histHits.topics.some((t) => t.ref_id === 'tp_old_plan'), 'includeSuperseded=true 仍可追溯历史');
+
+    const hideRes = await memTool({ action: 'suppress', id: 'tp_new_plan', suppressed: true }, { isOwner: true });
+    assert.equal(hideRes.ok, true);
+    const afterHide = await memTool({ action: 'search', query: '逛展' }, { isOwner: true, conversationKey: 'private:u_sup' });
+    assert.equal(afterHide.topics.some((t) => t.ref_id === 'tp_new_plan'), false, '软屏蔽后不得再召回');
+  } finally {
+    svc.close();
+    try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch {}
+  }
+});
+
+await testCase('Test 82 (P2): 三合一整理 runConsolidate（相对时间锚定+质量检查+聚情景+覆盖）与高频抽查 runSummaryAudit', async () => {
+  const { openDb, closeDb, insertTopic, ensureSubjectForOwner } = await import('../core/memory/memory-db.js');
+  const { runConsolidate, runSummaryAudit } = await import('../core/memory/memory-worker.js');
+  const { checkSummaryQuality } = await import('../core/memory/text-cleaner.js');
+
+  assert.equal(checkSummaryQuality({ summary: '他说去了', rawText: '其实已经取消了改成了下周' }).ok, false);
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mem-p2-consolidate-'));
+  const dbFile = path.join(dir, 'memory.db');
+  try {
+    const db = openDb({ file: dbFile });
+    const anchor = Date.parse('2026-12-14T15:00:00+08:00');
+    const sub = ensureSubjectForOwner('u_con', { db });
+    insertTopic({
+      topic: { id: 'tp_con_old', ownerId: 'u_con', conversationKey: 'private:u_con', dayKey: '2026-12-10', title: '旧酒店预订', summary: '订了A酒店', startedAt: anchor - 4 * 86400000, endedAt: anchor - 4 * 86400000 },
+      rows: [{ id: 1, role: 'user', speaker_id: 'u_con', speaker_name: '主', text: '订A酒店', at: anchor }, { id: 2, role: 'self', speaker_id: 'bot', speaker_name: '她', text: '好', at: anchor + 1 }],
+      db,
+    });
+    db.prepare("UPDATE topic SET dreamed_at = 1 WHERE id = 'tp_con_old'").run();
+
+    insertTopic({
+      topic: { id: 'tp_con_new', ownerId: 'u_con', conversationKey: 'private:u_con', dayKey: '2026-12-14', title: '改订酒店与明天出发', summary: '待整理', startedAt: anchor, endedAt: anchor },
+      rows: [
+        { id: 3, role: 'user', speaker_id: 'u_con', speaker_name: '主', text: 'A酒店退了改订B酒店，明天上午十点出发', at: anchor },
+        { id: 4, role: 'self', speaker_id: 'bot', speaker_name: '她', text: '记下了明天出发', at: anchor + 1 },
+      ],
+      db,
+    });
+
+    let calls = 0;
+    const fakeAsk = async ({ user }) => {
+      calls += 1;
+      if (user.includes('质检员') || user.includes('现概要')) {
+        return JSON.stringify({
+          audits: [{ id: 'tp_con_new', accurate: false, fixedSummary: '已退A改订B酒店，明天上午10点出发' }],
+        });
+      }
+      return JSON.stringify({
+        topics: [{ id: 'tp_con_new', title: '改订B酒店出行', summary: 'A酒店已退改订B酒店，明天上午出发', keywords: ['酒店', '出行'], importance: 60, supersedesId: 'tp_con_old' }],
+        scenes: [{ title: '年底出差住宿', kind: 'episode', cues: ['B酒店', '出发'], summary: '退A改订B酒店并准备明天出发', topicIds: ['tp_con_new'], confidence: 0.85, importance: 60 }],
+        facts: [{ ownerId: 'u_con', kind: 'note', label: '偏好酒店', text: '偏好B酒店', privacy: 'private' }],
+        fragments: [],
+        reason: '单次三合一完成',
+      });
+    };
+
+    const res = await runConsolidate({ now: anchor, db, ask: fakeAsk, force: true });
+    assert.equal(res.ok, true);
+    assert.equal(calls, 1, '三合一整理必须只调 1 次 LLM');
+    assert.equal(res.renamed, 1);
+    assert.equal(res.scenes, 1);
+    assert.equal(res.superseded, 1);
+    const updated = db.prepare("SELECT summary FROM topic WHERE id = 'tp_con_new'").get();
+    assert.match(updated.summary, /明天\(12-15\)/, '概要中的相对时间必须锚定为 明天(12-15)');
+    const oldState = db.prepare("SELECT life_state, superseded_by FROM topic WHERE id = 'tp_con_old'").get();
+    assert.equal(oldState.life_state, 'superseded');
+    assert.equal(oldState.superseded_by, 'tp_con_new');
+
+    // 高频概要抽查：把 hit_count 设到 3，校验 runSummaryAudit 自动修偏并标 audit_at
+    db.prepare("UPDATE topic SET hit_count = 4, audit_at = 0 WHERE id = 'tp_con_new'").run();
+    const auditRes = await runSummaryAudit({ now: anchor + 3600_000, db, ask: fakeAsk, minHits: 3 });
+    assert.equal(auditRes.ok, true);
+    assert.equal(auditRes.checked, 1);
+    assert.equal(auditRes.fixed, 1);
+    const afterAudit = db.prepare("SELECT summary, audit_at FROM topic WHERE id = 'tp_con_new'").get();
+    assert.match(afterAudit.summary, /10点出发/);
+    assert.ok(afterAudit.audit_at > 0);
+    assert.ok(sub.id);
+
+    closeDb({ file: dbFile });
+  } finally {
+    try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch {}
+  }
+});
+
+await testCase('Test 83 (P2): 准实时微整理触发阈值与生命周期统计暴露', async () => {
+  const { MemoryService } = await import('../core/memory/service.js');
+  const { append, insertTopic } = await import('../core/memory/memory-db.js');
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mem-p2-rt-'));
+  const subPaths = { dataDir: dir, charactersDir: path.join(dir, 'characters'), stateDir: path.join(dir, 'state') };
+  fs.mkdirSync(subPaths.charactersDir, { recursive: true });
+  fs.mkdirSync(subPaths.stateDir, { recursive: true });
+  const svc = new MemoryService(subPaths, {
+    characterId: 'cetus',
+    ownerQQ: 'u_rt',
+    memory: { realtimeConsolidate: { enabled: true, minPendingTopics: 3, idleMinutes: 15 } },
+  });
+  try {
+    const db = svc.db();
+    const now = Date.now();
+    append({ conversationKey: 'private:u_rt', ownerId: 'u_rt', speakerId: 'u_rt', speakerName: '主', role: 'user', text: '聊点什么', at: now - 20 * 60_000, db: svc.dbFile });
+    for (let i = 0; i < 3; i += 1) {
+      insertTopic({
+        topic: { id: `tp_rt_${i}`, ownerId: 'u_rt', conversationKey: 'private:u_rt', dayKey: '2026-12-14', title: `待整理${i}`, summary: `待整理${i}`, startedAt: now - 25 * 60_000, endedAt: now - 20 * 60_000 },
+        rows: [{ id: i * 2 + 1, role: 'user', speaker_id: 'u_rt', speaker_name: '主', text: `话${i}`, at: now }, { id: i * 2 + 2, role: 'self', speaker_id: 'bot', speaker_name: '她', text: `答${i}`, at: now + 1 }],
+        db,
+      });
+    }
+    const due = svc.shouldRealtimeConsolidate({ now });
+    assert.equal(due.due, true);
+    assert.equal(due.pending, 3);
+
+    const st = svc.stats();
+    assert.equal(st.lifecycle.topics.probation, 3);
+    assert.equal(st.lifecycle.pendingConsolidate, 3);
+
+    // 新消息刚进来（未满 15 分钟静默）不得打扰活跃聊天
+    append({ conversationKey: 'private:u_rt', ownerId: 'u_rt', speakerId: 'u_rt', speakerName: '主', role: 'user', text: '还在聊', at: now - 60_000, db: svc.dbFile });
+    const busy = svc.shouldRealtimeConsolidate({ now });
+    assert.equal(busy.due, false);
+    assert.equal(busy.reason, 'active-chat');
+  } finally {
+    svc.close();
+    try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch {}
+  }
+});
+
+await testCase('Test 84: 主人直接聊天只记账不占限额（旧账兼容/分类与单人护栏/界面口径/自主来源）', async () => {
+  const { budgetFigures } = await import('../console/public/js/budget-view.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'stellar-owner-chat-ledger-'));
+  const now = Date.now();
+  const day = localDayKey(now);
+  const hour = new Date(now).getHours();
+  const row = (extra) => ({ at: now, day, hour, sessionKey: 'unknown', category: 'other', peerId: '', tokens: 1, buckets: { cacheMiss: 0, cacheHit: 0, cacheWrite: 0, output: 0 }, ...extra });
+  const writeRows = (target, rows) => { fs.mkdirSync(path.dirname(target.monthFile(now)), { recursive: true }); fs.writeFileSync(target.monthFile(now), rows.map((x) => JSON.stringify(x)).join('\n') + '\n'); };
+  const near = (a, b, eps = 1e-6, msg = '') => assert.ok(Math.abs(Number(a) - Number(b)) < eps, `${msg} ${a} != ${b}`);
+  try {
+    const cfg = { ownerQQ: '10001', model: { model: 'dsv4.1' }, budget: { dailyCny: 15, qqDailyCny: 8, biliDailyCny: 6, otherDailyCny: 4 }, qq: { tokenGuard: { nonAdminDailyCostCNY: 1 } } };
+    const ledger = new UsageLedger(dir, cfg);
+    writeRows(ledger, [
+      row({ sessionKey: 'owner:private', category: 'qq', peerId: '10001', ownerChat: true, costCny: 2.1 }),
+      row({ sessionKey: 'owner:private', category: 'qq', peerId: '10001', costCny: 0.4 }),
+      row({ sessionKey: 'owner:private', category: 'qq', peerId: '', costCny: 0.1 }),
+      row({ sessionKey: 'qq:private:20002', category: 'qq', peerId: '20002', ownerChat: false, costCny: 0.95 }),
+      row({ sessionKey: 'qq:group:30003', category: 'qq', peerId: '10001', ownerChat: false, costCny: 0.2 }),
+      row({ sessionKey: 'memory:dream', category: 'other', ownerChat: false, costCny: 0.3 }),
+      row({ sessionKey: 'console:chat', category: 'other', ownerChat: true, costCny: 0.15 }),
+    ]);
+    const sum = ledger.todaySummary(now, { fresh: true });
+    near(sum.totalCostCny, 4.2, 1e-6, '总花费应仍含全部记录');
+    near(sum.ownerChatCostCny, 2.65, 1e-6, 'ownerChat 与旧主人私聊应只记免限额');
+    near(sum.limitedCostCny, 1.55, 1e-6, '限额口径不含 ownerChat');
+    near(sum.byCategory.qq, 3.75);
+    near(sum.limitedByCategory.qq, 1.25, 1e-6, '群内主人发言与旧的 todo 口径仍受限');
+    near(sum.limitedByCategory.other, 0.3);
+    near(sum.limitedByPeer['20002'], 0.95);
+    near(sum.limitedByPeer['10001'], 0.2);
+    near(sum.ratio, 1.55 / 1.5, 1e-5);
+    assert.equal(sum.turns, 7);
+    assert.equal(ledger.checkBudget('qq', '20002').hard, true);
+    assert.equal(ledger.checkBudget('qq', '10001').hard, true, '仅按 peerId 不能判主人私聊');
+    assert.equal(ledger.checkBudget('other').hard, true);
+    const exempt = ledger.checkBudget('qq', '10001', { ownerChat: true });
+    assert.equal(exempt.allowed, true);
+    assert.equal(exempt.exempt, true);
+    assert.equal(exempt.summary.limitedCostCny, sum.limitedCostCny);
+
+    const catDir = path.join(dir, 'category');
+    const catCfg = { ...cfg, budget: { ...cfg.budget, qqDailyCny: 0.5 } };
+    const catLedger = new UsageLedger(catDir, catCfg);
+    writeRows(catLedger, [
+      row({ sessionKey: 'owner:private', category: 'qq', peerId: '10001', ownerChat: true, costCny: 2.1 }),
+      row({ sessionKey: 'qq:private:20002', category: 'qq', peerId: '20002', ownerChat: false, costCny: 0.2 }),
+    ]);
+    assert.equal(catLedger.checkBudget('qq', '20002').allowed, true, '主人花费不能顶爆 qq 分类额度');
+    fs.appendFileSync(catLedger.monthFile(now), JSON.stringify(row({ sessionKey: 'qq:private:20002', category: 'qq', peerId: '20002', ownerChat: false, costCny: 0.3 })) + '\n');
+    catLedger._summaryCache = null;
+    const catBlocked = catLedger.checkBudget('qq', '20002');
+    assert.equal(catBlocked.allowed, false);
+    assert.equal(catBlocked.hard, undefined);
+    assert.match(catBlocked.reason, /qq 通道预算/);
+
+    const peerDir = path.join(dir, 'peer-cap');
+    const peerLedger = new UsageLedger(peerDir, cfg);
+    writeRows(peerLedger, [
+      row({ sessionKey: 'owner:private', category: 'qq', peerId: '10001', ownerChat: true, costCny: 2.1 }),
+      row({ sessionKey: 'qq:private:20002', category: 'qq', peerId: '20002', ownerChat: false, costCny: 0.95 }),
+    ]);
+    assert.equal(peerLedger.checkBudget('qq', '20002').allowed, true, '非主人单人额度按有限口径计算');
+    fs.appendFileSync(peerLedger.monthFile(now), JSON.stringify(row({ sessionKey: 'qq:private:20002', category: 'qq', peerId: '20002', ownerChat: false, costCny: 0.05 })) + '\n');
+    peerLedger._summaryCache = null;
+    const peerBlocked = peerLedger.checkBudget('qq', '20002');
+    assert.equal(peerBlocked.allowed, false);
+    assert.equal(peerBlocked.silent, true);
+    assert.equal(peerBlocked.hard, undefined);
+    assert.match(peerBlocked.reason, /非主人单人每日聊天预算/);
+
+    const recLedger = new UsageLedger(path.join(dir, 'record-cache'), cfg);
+    const usage = { prompt_tokens: 1000, completion_tokens: 10000 };
+    const recA = recLedger.record({ sessionKey: 'owner:private', category: 'qq', peerId: '10001', ownerChat: true, model: 'dsv4.1', usage, at: now });
+    assert.equal(recA.ownerChat, true);
+    assert.ok(recA.costCny > 0);
+    let live = recLedger.todaySummary(now);
+    assert.equal(live.turns, 1);
+    near(live.ownerChatCostCny, recA.costCny, 1e-4);
+    assert.equal(live.limitedCostCny, 0);
+    assert.equal(live.ratio, 0);
+    const recB = recLedger.record({ sessionKey: 'owner:private', category: 'qq', peerId: '10001', ownerChat: true, model: 'dsv4.1', usage, at: now });
+    live = recLedger.todaySummary(now);
+    assert.equal(live.turns, 2);
+    near(live.ownerChatCostCny, recA.costCny + recB.costCny, 1e-4);
+    assert.equal(live.limitedCostCny, 0);
+    const recC = recLedger.record({ sessionKey: 'qq:private:20002', category: 'qq', peerId: '20002', model: 'dsv4.1', usage, at: now });
+    assert.equal(recC.ownerChat, false);
+    live = recLedger.todaySummary(now);
+    assert.equal(live.turns, 3);
+    near(live.limitedCostCny, recC.costCny, 1e-4, '缓存增量只计入受限花费');
+    near(live.limitedByCategory.qq, recC.costCny, 1e-4);
+    near(live.limitedByPeer['20002'], recC.costCny, 1e-4);
+    near(live.ownerChatCostCny, recA.costCny + recB.costCny, 1e-4);
+    near(live.totalCostCny, recA.costCny + recB.costCny + recC.costCny, 2e-4);
+    const raw = fs.readFileSync(recLedger.monthFile(now), 'utf8').trim().split(/\r?\n/).map((line) => JSON.parse(line));
+    assert.deepEqual(raw.map((x) => x.ownerChat), [true, true, false], '新记录必须落盘明确布尔标记');
+
+    const fig = budgetFigures(sum);
+    assert.equal(fig.total, sum.totalCostCny);
+    assert.equal(fig.limited, sum.limitedCostCny);
+    assert.equal(fig.ownerChat, sum.ownerChatCostCny);
+    assert.equal(fig.limit, sum.dailyLimitCny);
+    assert.equal(fig.pct, 100);
+    assert.ok(fig.ratio > 1);
+    const oldFig = budgetFigures({ totalCostCny: 0.4, dailyLimitCny: 1.5 });
+    assert.equal(oldFig.limited, 0.4);
+    assert.equal(oldFig.ownerChat, 0);
+    assert.equal(oldFig.pct, 27);
+
+    const decision = { thought: '想起一件事', seed: '最近好吗' };
+    const buildTask = (target) => AutonomyEngine.prototype._buildTask.call({}, target, decision);
+    assert.equal(buildTask({ kind: 'private', isOwner: true, key: 'private:10001', id: '10001', label: '主人' }).ownerChat, true);
+    assert.equal(buildTask({ kind: 'private', isOwner: false, key: 'private:20002', id: '20002', label: '好友' }).ownerChat, false);
+    assert.equal(buildTask({ kind: 'group', isOwner: true, key: 'group:30003', id: '30003', label: '群' }).ownerChat, false, '主人群聊不是直接主人聊天');
+    assert.equal(buildTask({ kind: 'group', isOwner: false, key: 'group:30004', id: '30004', label: '群' }).ownerChat, false);
+  } finally {
+    try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch {}
+  }
+});
+
+await testCase('Test 85: 受限预算耗尽后主人直接聊天仍可回复、其他入口仍受限，控制台预算接口一致', async () => {
+  const { AgentLoop } = await import('../core/brain/agent-loop.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'stellar-owner-chat-run-'));
+  const now = Date.now();
+  const day = localDayKey(now);
+  const hour = new Date(now).getHours();
+  const row = (extra) => ({ at: now, day, hour, sessionKey: 'unknown', category: 'other', peerId: '', tokens: 1, buckets: { cacheMiss: 0, cacheHit: 0, cacheWrite: 0, output: 0 }, ...extra });
+  const writeRows = (target, rows) => { fs.mkdirSync(path.dirname(target.monthFile(now)), { recursive: true }); fs.writeFileSync(target.monthFile(now), rows.map((x) => JSON.stringify(x)).join('\n') + '\n'); };
+  try {
+    const cfg = { ownerQQ: '10001', model: { model: 'dsv4.1' }, budget: { dailyCny: 15, qqDailyCny: 8, biliDailyCny: 6, otherDailyCny: 4 } };
+    const ledger = new UsageLedger(dir, cfg);
+    writeRows(ledger, [
+      row({ sessionKey: 'owner:private', category: 'qq', peerId: '10001', ownerChat: true, costCny: 2.1 }),
+      row({ sessionKey: 'memory:dream', category: 'other', peerId: '', ownerChat: false, costCny: 1.6 }),
+    ]);
+    assert.equal(ledger.checkBudget('other').hard, true, '其他开销已耗尽硬预算前提');
+    let calls = 0;
+    const llmClient = { chat: async () => { calls += 1; return { model: 'dsv4.1', attempts: 1, finishReason: 'stop', message: { role: 'assistant', content: 'ok' }, usage: { prompt_tokens: 1200, completion_tokens: 100 } }; } };
+    const makeLoop = (usageLedger) => new AgentLoop({
+      paths: app.paths, getConfig: app.getConfig, memoryService: app.memoryService, socialStore: app.socialStore,
+      sessionStore: app.sessionStore, usageLedger, turnTraceStore: app.turnTraceStore, registry: app.registry, llmClient, logger: app.logger,
+    });
+    const ownerRes = await makeLoop(ledger).run({
+      sessionKey: 'test:owner-chat-budget-exempt', conversationKey: 'private:10001', category: 'qq', audience: 'owner',
+      isOwner: true, trusted: true, peerId: '10001', ownerChat: true, eventType: 'test',
+      eventSummary: '主人直接私聊预算豁免回归', queryText: '主人直接私聊预算豁免回归', toolsEnabled: false, maxRounds: 1,
+    });
+    assert.equal(ownerRes.ok, true, `主人直接聊天不应被硬预算拦截：${ownerRes.reason || ''}`);
+    assert.equal(ownerRes.replyText, 'ok');
+    assert.equal(calls, 1);
+    const lastOwnerRow = JSON.parse(fs.readFileSync(ledger.monthFile(now), 'utf8').trim().split(/\r?\n/).pop());
+    assert.equal(lastOwnerRow.sessionKey, 'test:owner-chat-budget-exempt');
+    assert.equal(lastOwnerRow.ownerChat, true);
+    assert.ok(lastOwnerRow.costCny > 0);
+    const afterOwner = ledger.todaySummary(now, { fresh: true });
+    assert.equal(afterOwner.limitedCostCny, 1.6, '主人聊天记账不得写入限额口径');
+    assert.equal(afterOwner.turns, 3);
+    assert.ok(afterOwner.ownerChatCostCny >= 2.1);
+    assert.ok(afterOwner.totalCostCny > 3.7);
+    const blockedRes = await makeLoop(ledger).run({
+      sessionKey: 'test:nonowner-chat-budget-blocked', conversationKey: 'private:20002', category: 'qq', audience: 'group',
+      isOwner: false, trusted: false, peerId: '20002', eventType: 'test',
+      eventSummary: '非主人仍应受限', queryText: '非主人仍应受限', toolsEnabled: false, maxRounds: 1,
+    });
+    assert.equal(blockedRes.ok, false);
+    assert.equal(blockedRes.blocked, true);
+    assert.match(blockedRes.reason, /硬性预算/);
+    assert.equal(calls, 1, '受限入口应在调用大模型前被预算拦截');
+
+    const plainLedger = new UsageLedger(path.join(dir, 'plain'), cfg);
+    const plainRes = await makeLoop(plainLedger).run({
+      sessionKey: 'test:nonowner-chat-limited-default', conversationKey: 'private:20002', category: 'qq', audience: 'group',
+      isOwner: false, trusted: false, peerId: '20002', eventType: 'test',
+      eventSummary: '非主人默认仍计入限额', queryText: '非主人默认仍计入限额', toolsEnabled: false, maxRounds: 1,
+    });
+    assert.equal(plainRes.ok, true, `非主人仍有额度时应可回复：${plainRes.reason || ''}`);
+    assert.equal(calls, 2);
+    const plainRaw = fs.readFileSync(plainLedger.monthFile(now), 'utf8').trim().split(/\r?\n/).map((line) => JSON.parse(line));
+    assert.equal(plainRaw.at(-1).ownerChat, false, '未传 ownerChat 的普通回合必须受限记账');
+    assert.equal(plainLedger.todaySummary(now, { fresh: true }).limitedCostCny, plainRaw.at(-1).costCny);
+
+    // QQ 通道：同一个主人 QQ，只有 private:<ownerQQ> 的入站任务才可标记。
+    const queued = [];
+    const ws = new QqWsTrigger({
+      getConfig: () => ({ ownerQQ: '910001', selfName: 'Cetus', snowluma: { enabled: true, targetUin: '8888000002' }, qq: { enabled: true, debounceMs: 0, allowAllWhenEmpty: false, allowPrivates: ['910002'], allowGroups: ['910003'] } }),
+      socialStore: app.socialStore, waitQueue: app.waitQueue, memoryService: null,
+      eventBus: { enqueue: async (task) => { queued.push(task); return { ok: true, task }; } }, logger: app.logger,
+    });
+    ws.selfId = '8888000002';
+    await ws.ingestEvent({ key: 'private:910001', userId: '910001', sender: '主人', plain: '主人在吗', isOwner: true });
+    await ws.ingestEvent({ key: 'private:910002', userId: '910002', sender: '好友', plain: '在吗' });
+    await ws.ingestEvent({ key: 'group:910003', userId: '910001', sender: '主人', plain: '@Cetus 看这里', isAtSelf: true });
+    assert.ok(queued.length >= 2, `应产生主人私聊与非主人私聊任务，实际 ${queued.length}`);
+    const ownerTask = queued.find((t) => t.sessionKey === 'owner:private');
+    const otherTask = queued.find((t) => t.conversationKey === 'private:910002');
+    const groupTask = queued.find((t) => t.conversationKey === 'group:910003');
+    assert.ok(ownerTask && otherTask && groupTask, '三个入站方向均应入队');
+    assert.equal(ownerTask.ownerChat, true);
+    assert.equal(otherTask.ownerChat, false);
+    assert.equal(groupTask.ownerChat, false, '群里主人发言不得被当作主人直接聊天');
+
+    // 真实控制台路由读取另一个临时账本，避免写入/扰动共享测试账本。
+    const uiLedger = new UsageLedger(path.join(dir, 'ui'), cfg);
+    writeRows(uiLedger, [
+      row({ sessionKey: 'owner:private', category: 'qq', peerId: '10001', ownerChat: true, costCny: 2.1 }),
+      row({ sessionKey: 'memory:dream', category: 'other', ownerChat: false, costCny: 1.6 }),
+    ]);
+    const login = await fetch(`${srv.url}/api/login`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code: srv.auth.passphrase }) });
+    assert.equal(login.status, 200);
+    const cookie = login.headers.get('set-cookie').split(';')[0];
+    const previousLedger = app.usageLedger;
+    app.usageLedger = uiLedger;
+    try {
+      const stRes = await fetch(`${srv.url}/api/status`, { headers: { cookie } });
+      assert.equal(stRes.status, 200);
+      const st = await stRes.json();
+      assert.equal(st.costTodayCny, 3.7);
+      assert.ok(Math.abs(st.ownerChatCostCny - 2.1) < 1e-6);
+      assert.ok(Math.abs(st.limitedCostCny - 1.6) < 1e-6);
+      assert.equal(st.dailyLimitCny, 1.5);
+      const cost = await (await fetch(`${srv.url}/api/cost`, { headers: { cookie } })).json();
+      assert.equal(cost.ok, true);
+      assert.equal(cost.totalCostCny, 3.7);
+      assert.equal(cost.ownerChatCostCny, 2.1);
+      assert.equal(cost.limitedCostCny, 1.6);
+      assert.equal(cost.limitedByCategory.other, 1.6);
+      const plan = await (await fetch(`${srv.url}/api/daily-tasks`, { headers: { cookie } })).json();
+      const budgetTask = plan.tasks?.find((t) => t.id === 'budget');
+      assert.equal(plan.ok, true);
+      assert.equal(budgetTask.progress, '¥1.60 / ¥1.5 · 主人聊天另记 ¥2.10');
+      assert.equal(budgetTask.status, 'done');
+    } finally {
+      app.usageLedger = previousLedger;
+    }
+    const originalRun = app.agentLoop.run;
+    let captured = null;
+    app.agentLoop.run = async (opts) => { captured = opts; return { ok: true, replyText: '控制台回归' }; };
+    try {
+      const chatRes = await fetch(`${srv.url}/api/brain/chat`, { method: 'POST', headers: { 'content-type': 'application/json', cookie }, body: JSON.stringify({ message: '测试控制台直接聊天标记', sessionKey: 'test:console-owner-chat-marker' }) });
+      assert.equal(chatRes.status, 200);
+      const chatData = await chatRes.json();
+      assert.equal(chatData.ok, true);
+      assert.ok(captured, '路由应调用 agentLoop.run');
+      assert.equal(captured.ownerChat, true);
+      assert.equal(captured.sessionKey, 'test:console-owner-chat-marker');
+      assert.equal(captured.category, 'other');
+    } finally {
+      app.agentLoop.run = originalRun;
+    }
+  } finally {
+    try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch {}
+  }
+});
+
+
+await runAutonomyGovernanceTests({ testCase, app, tmpRoot });
+await runSecretaryM1Tests({ testCase, app, tmpRoot, srv });
+await runSecretaryM2Tests({ testCase, app, tmpRoot, srv });
+await runSecretaryM3Tests({ testCase, app, tmpRoot, srv });
+await runSecretaryM4Tests({ testCase, app, tmpRoot, srv });
+await runSecretaryM5Tests({ testCase, app, tmpRoot, srv });
 await srv.close();
 mockLlmServer.close();
 app.stop();

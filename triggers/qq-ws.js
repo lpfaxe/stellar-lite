@@ -4,6 +4,7 @@ import { readOneBotTokens, snowLumaHomeCandidates } from '../tools/qq/snowluma-c
 import { shouldWakeConversation } from '../core/social-v2/index.js';
 import { ChatGuard } from '../core/social-v2/chat-guard.js';
 import { isAudioFileName } from '../tools/media/audio-transcribe.js';
+import { extractCqJsonSummary } from '../core/memory/text-cleaner.js';
 
 function decodeCqAttr(v) {
   return String(v || '')
@@ -48,6 +49,7 @@ export function parseOneBotMessage(rawMsg) {
       });
       return '[语音]';
     });
+    cleaned = cleaned.replace(/\[CQ:json,data=([^\]]+)\]/gi, (_, data) => extractCqJsonSummary(data));
     return { plain: cleaned, images: [], files, records, forwardIds: [], replyToMessageId: '', atTargets: [] };
   }
   const segs = Array.isArray(rawMsg) ? rawMsg : [];
@@ -96,6 +98,9 @@ export function parseOneBotMessage(rawMsg) {
     } else if (t === 'forward' && d.id) {
       forwardIds.push(String(d.id));
       textParts.push(`[转发消息 id=${d.id}]`);
+    } else if (t === 'json') {
+      const card = extractCqJsonSummary(d.data || d);
+      if (card) textParts.push(card);
     }
   }
   return {
@@ -651,6 +656,7 @@ export class QqWsTrigger {
       isOwner: isPrivateOwner,
       trusted: isPrivateOwner,
       peerId: msg.userId,
+      ownerChat: isPrivateOwner,
       eventType: `qq:${decision.reason}`,
     };
 

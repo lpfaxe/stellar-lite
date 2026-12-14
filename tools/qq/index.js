@@ -26,6 +26,7 @@ import { atomicWriteJson } from '../../core/config.js';
 import { closeGate, assessConversationClosure, makeClosureRecord } from '../../core/social-v2/index.js';
 import { normalizeAutonomyConfig } from '../../core/autonomy/store.js';
 import { nowInfo } from '../../core/time-format.js';
+import { ArtifactError } from '../../core/artifacts/store.js';
 
 function readJsonList(file, fallback = []) {
   if (!fs.existsSync(file)) return fallback;
@@ -37,7 +38,7 @@ function readJsonList(file, fallback = []) {
   }
 }
 
-export function createQqTool({ paths, getConfig, socialStore, waitQueue, stickers, slang, memoryService, onebot, outboxPush, spillStore = null, inboxStore = null, eventBus = null, getEventBus = null, autonomyStore = null }) {
+export function createQqTool({ paths, getConfig, socialStore, waitQueue, stickers, slang, memoryService, onebot, outboxPush, spillStore = null, inboxStore = null, eventBus = null, getEventBus = null, autonomyStore = null, governor = null, artifacts = null }) {
   const contactsFile = path.join(paths.stateDir, 'contacts.json');
   const todosFile = path.join(paths.stateDir, 'todos.json');
   const askOwnerFile = path.join(paths.stateDir, 'owner-questions.json');
@@ -169,7 +170,13 @@ export function createQqTool({ paths, getConfig, socialStore, waitQueue, sticker
     return ids;
   }
 
-  async function dispatchTextOrSegments(key, text, { replyToMessageId = '', atUserId = '', extraSegments = [] } = {}) {
+  // 每次真正落到 OneBot 的消息/动作由宿主治理器计一次；simulated 不占额度，失败由治理器回滚。
+  async function governedSend(ctx, meta, fn) {
+    if (governor && typeof governor.runSend === 'function') return await governor.runSend(ctx || {}, meta, fn);
+    return await fn();
+  }
+
+  async function dispatchTextOrSegments(key, text, { replyToMessageId = '', atUserId = '', extraSegments = [] } = {}, ctx = {}) {
     const cfg = getConfig();
     assertOutboundSafe(text, {
       protectedIds: protectedIdsOf(cfg),
@@ -191,13 +198,14 @@ export function createQqTool({ paths, getConfig, socialStore, waitQueue, sticker
       return { simulated: true, key, text };
     }
     try {
-      const res = isGroup
-        ? await onebot.sendGroupMsg(targetId, segs)
-        : await onebot.sendPrivateMsg(targetId, segs);
+      const res = await governedSend(ctx, { kind: 'message', target: key }, () => isGroup
+        ? onebot.sendGroupMsg(targetId, segs)
+        : onebot.sendPrivateMsg(targetId, segs));
       return { sent: true, key, messageId: res?.message_id || '' };
     } catch (err) {
-      if (outboxPush) {
-        outboxPush({ key, text, replyToMessageId, atUserId, error: err?.message ?? String(err) });
+      // 被额度/急停拒绝不是网络抖动：不能塞进 outbox 等定时器绕过治理。
+      if (outboxPush && err?.code !== 'governance_denied' && err?.code !== 'governance_stopped') {
+        outboxPush({ key, text, replyToMessageId, atUserId, error: err?.message ?? String(err), executionPrincipal: governor?.principalOf ? governor.principalOf(ctx) : 'owner' });
       }
       throw err;
     }
@@ -215,6 +223,11 @@ export function createQqTool({ paths, getConfig, socialStore, waitQueue, sticker
       ? normalizeConversationKey(explicitKeyRaw)
       : String(ctx.conversationKey || '').trim();
     if (!act) throw new Error('qq 工具缺少 action 参数（可用 tool_help(topic="qq") 查看）');
+    // 自主任务没有当前对话会话；send_file 仅允许主人本人，省略 key 时也只能解析为主人私聊。
+    if (!key && act === 'send_file' && ctx?.autonomySelf) {
+      const autoDeliveryOwner = String(cfg.ownerQQ || '').trim();
+      if (autoDeliveryOwner) key = `private:${autoDeliveryOwner}`;
+    }
 
     if (act === 'contacts') {
       checkPermission(ctx, 'owner');
@@ -337,7 +350,7 @@ export function createQqTool({ paths, getConfig, socialStore, waitQueue, sticker
         status: 'pending',
       });
       if (cfg.ownerQQ && cfg.snowluma?.enabled) {
-        await dispatchTextOrSegments(`private:${cfg.ownerQQ}`, `[替人问主人 #${rec.id}]（来自 ${key}）：${rec.question}\n可直接私聊回复：「回复 ${rec.id} 你的答复」`);
+        await dispatchTextOrSegments(`private:${cfg.ownerQQ}`, `[替人问主人 #${rec.id}]（来自 ${key}）：${rec.question}\n可直接私聊回复：「回复 ${rec.id} 你的答复」`, {}, ctx);
       }
       return { ok: true, questionId: rec.id, notifiedOwner: Boolean(cfg.ownerQQ) };
     }
@@ -381,6 +394,68 @@ export function createQqTool({ paths, getConfig, socialStore, waitQueue, sticker
     key = normalizeConversationKey(key);
     const st = socialStore.get(key);
     requireSessionAuth(key, st, args.token, ctx);
+
+    if (act === 'send_file') {
+      // 只交付受管产物：模型给产物编号，宿主从 ArtifactStore 取字节；不接受文件路径或外链。
+      const ownerQQ = String(cfg.ownerQQ || '').trim();
+      const ownerKey = ownerQQ ? `private:${ownerQQ}` : '';
+      if (!ownerQQ || key !== ownerKey) throw new ArtifactError('send_file 只能把受管产物交付到主人本人私聊；其他目标不允许', 'artifact_delivery_owner_only');
+      const pathFields = ['filePath', 'file_path', 'path', 'file', 'url', 'fileUrl', 'downloadPath', 'download_path', 'buffer', 'bytes', 'content', 'base64'];
+      if (pathFields.some((k) => Object.prototype.hasOwnProperty.call(args, k))) throw new ArtifactError('send_file 只接受受管产物编号与版本，不接受本地或网络路径；请先通过 office 登记产物', 'artifact_path_not_allowed');
+      if (!artifacts || typeof artifacts.readForDownload !== 'function' || typeof artifacts.beginDelivery !== 'function') throw new ArtifactError('受管产物库尚未启用，无法交付文件', 'artifact_store_unavailable');
+      if (typeof onebot?.uploadPrivateFile !== 'function') throw new ArtifactError('当前 OneBot 适配器不支持文件上传，文件未发送', 'qq_file_delivery_unavailable');
+      if (!cfg.snowluma?.enabled) return { ok: false, action: 'send_file', sent: false, simulated: true, code: 'delivery_simulated', error: 'QQ 通道未启用，文件未发送' };
+      const artifactId = String(args.artifactId || args.artifact_id || '').trim();
+      if (!artifactId) throw new ArtifactError('send_file 需要受管产物 artifactId（可选 version）', 'invalid_artifact_id');
+      const requested = args.version === undefined || args.version === null || args.version === '' ? undefined : args.version;
+      const record = await artifacts.readForDownload(artifactId, requested);
+      const artifact = record.artifact;
+      const agentName = cfg.selfName || 'Cetus';
+      const delivery = await artifacts.beginDelivery({ artifact_id: artifact.artifact_id, version: artifact.version, target: 'owner', principal: governor?.principalOf ? governor.principalOf(ctx) : 'owner' });
+      const base = { action: 'send_file', deliveryId: delivery.delivery_id, artifactId: artifact.artifact_id, version: artifact.version, filename: artifact.filename, bytes: artifact.bytes, sha256: artifact.sha256, mimeType: artifact.mime_type };
+      const uncertainText = (err) => ['TimeoutError', 'AbortError'].includes(err?.name) || /timeout|timed out|超时|abort|fetch failed|network|ECONN|EPIPE|ENOTFOUND|socket|terminated|bad gateway|service unavailable|HTTP 5\d\d/i.test(String(err?.message || err || ''));
+      let finalResult = null;
+      try {
+        finalResult = await governedSend(ctx, { kind: 'file', target: key }, async () => {
+          let raw;
+          try {
+            raw = await onebot.uploadPrivateFile(ownerQQ, { file: `base64://${record.bytes.toString('base64')}`, name: artifact.filename });
+          } catch (err) {
+            const uncertain = uncertainText(err);
+            const code = uncertain ? 'delivery_unknown' : 'delivery_failed';
+            const detail = String(err?.message || err || 'unknown').replace(/base64:\/\/[A-Za-z0-9+/=]+/g, '[redacted]').slice(0, 200);
+            let saved;
+            try { saved = await artifacts.failDelivery(delivery.delivery_id, { uncertain, errorCode: code, errorSummary: uncertain ? '文件上传出现网络或回执异常，无法确认送达；需人工核对，不自动重发' : `文件上传明确失败：${detail}` }); } catch {}
+            if (uncertain) return { ok: false, sent: false, deliveryPending: true, code: 'delivery_unknown', status: 'pending', deliveryId: delivery.delivery_id, error: '文件发送结果未知，需核对主人是否收到；不会自动重发' };
+            return { ok: false, sent: false, code: 'delivery_failed', status: saved?.status || 'failed', deliveryId: delivery.delivery_id, error: '文件投递失败：' + detail };
+          }
+          const fileId = String(raw?.file_id || raw?.fileId || '').trim();
+          if (!fileId) {
+            try { await artifacts.failDelivery(delivery.delivery_id, { uncertain: true, errorCode: 'delivery_unknown', errorSummary: 'OneBot 上传回执缺少 file_id，无法确认是否送达，不自动重发' }); } catch {}
+            return { ok: false, sent: false, deliveryPending: true, code: 'delivery_unknown', status: 'pending', deliveryId: delivery.delivery_id, error: '发送结果未知：OneBot 回执缺少 file_id，需核对后由主人决定是否重试' };
+          }
+          try {
+            const stored = await artifacts.completeDelivery(delivery.delivery_id, { file_id: fileId, ...(raw?.message_id ? { message_id: String(raw.message_id) } : {}) });
+            return { ok: true, sent: true, action: 'send_file', status: 'confirmed', deliveryId: delivery.delivery_id, artifactId: artifact.artifact_id, version: artifact.version, filename: artifact.filename, mimeType: artifact.mime_type, bytes: artifact.bytes, size: artifact.bytes, sha256: artifact.sha256, receipt: stored.receipt || { file_id: fileId }, messageId: stored.receipt?.message_id || '' };
+          } catch (err) {
+            try { await artifacts.failDelivery(delivery.delivery_id, { uncertain: true, errorCode: 'receipt_persist_failed', errorSummary: '上传已有回执，但本地投递状态写入失败；需核对，不自动重发' }); } catch {}
+            return { ok: false, sent: false, deliveryPending: true, code: 'delivery_unknown', status: 'pending', deliveryId: delivery.delivery_id, error: '上传已有回执但状态保存异常，请核对文件是否收到；不会自动重发' };
+          }
+        });
+      } catch (err) {
+        if (err?.code === 'governance_denied' || err?.code === 'governance_stopped') {
+          try { await artifacts.failDelivery(delivery.delivery_id, { uncertain: false, errorCode: err.code, errorSummary: '执行治理拒绝，文件未发送' }); } catch {}
+        }
+        throw err;
+      }
+      if (!finalResult || finalResult.deliveryPending) return { ...base, ...(finalResult || {}), ok: false, sent: false, status: 'pending', deliveryPending: true, code: finalResult?.code || 'delivery_unknown', error: finalResult?.error || '文件发送结果未知，需主人核对，不自动重发' };
+      if (finalResult.ok !== true) return { ...base, ...finalResult, ok: false, sent: false };
+      try {
+        socialStore?.appendInbound?.(key, { isSelf: true, sender: agentName, text: `[文件] ${artifact.filename}`, plain: `[文件] ${artifact.filename}`, messageId: finalResult.receipt?.message_id || '' });
+        memoryService?.appendSelf?.({ conversationKey: key, speakerName: agentName, text: `[文件] ${artifact.filename}` });
+      } catch {}
+      return { ...base, ...finalResult, ok: true, sent: true, status: 'confirmed', receipt: finalResult.receipt };
+    }
 
     if (act === 'snapshot' || act === 'unread') {
       const afterSeq = Number(args.afterSeq) || 0;
@@ -527,7 +602,7 @@ export function createQqTool({ paths, getConfig, socialStore, waitQueue, sticker
       if (!targetUserId) throw new Error('群聊拍一拍需要 targetUserId');
       if (!cfg.snowluma?.enabled) return { simulated: true, poked: targetUserId };
       const groupId = key.startsWith('group:') ? key.replace('group:', '') : '';
-      return await onebot.sendPoke(targetUserId, groupId);
+      return await governedSend(ctx, { kind: 'poke', target: key || `private:${targetUserId}` }, () => onebot.sendPoke(targetUserId, groupId));
     }
 
     if (act === 'sticker_send') {
@@ -537,7 +612,7 @@ export function createQqTool({ paths, getConfig, socialStore, waitQueue, sticker
       if (!cfg.snowluma?.enabled) return { simulated: true, sticker: found.id };
       const seg = resolveStickerImageSeg(found.file);
       const targetId = key.replace(/^(group|private):/, '');
-      return key.startsWith('group:') ? await onebot.sendGroupMsg(targetId, [seg]) : await onebot.sendPrivateMsg(targetId, [seg]);
+      return await governedSend(ctx, { kind: 'sticker', target: key }, () => key.startsWith('group:') ? onebot.sendGroupMsg(targetId, [seg]) : onebot.sendPrivateMsg(targetId, [seg]));
     }
 
     if (act === 'sticker_image') {
@@ -625,7 +700,7 @@ export function createQqTool({ paths, getConfig, socialStore, waitQueue, sticker
       if (!cfg.snowluma?.enabled) return { ok: true, simulated: true, filePath: loaded.from, source: loaded.from };
       const seg = { type: 'image', data: { file: `base64://${buf.toString('base64')}` } };
       const targetId = key.replace(/^(group|private):/, '');
-      const res = key.startsWith('group:') ? await onebot.sendGroupMsg(targetId, [seg]) : await onebot.sendPrivateMsg(targetId, [seg]);
+      const res = await governedSend(ctx, { kind: 'image', target: key }, () => key.startsWith('group:') ? onebot.sendGroupMsg(targetId, [seg]) : onebot.sendPrivateMsg(targetId, [seg]));
       socialStore.appendInbound(key, {
         isSelf: true,
         sender: cfg.selfName || 'Cetus',
@@ -1061,11 +1136,11 @@ export function createQqTool({ paths, getConfig, socialStore, waitQueue, sticker
       } else {
         segments = [{ type: 'share', data: { url, title, content, image } }];
       }
-      const r = await dispatchTextOrSegments(key, '', { extraSegments: segments });
+      const r = await dispatchTextOrSegments(key, '', { extraSegments: segments }, ctx);
       // 卡片后补一条可点链接（Vela 同款兜底：部分 QQ 会把小程序卡显示成「内测中」）
       const linkText = String(share.linkText || '').trim();
       if (linkText && r.sent) {
-        try { await dispatchTextOrSegments(key, linkText, {}); } catch {}
+        try { await dispatchTextOrSegments(key, linkText, {}, ctx); } catch {}
       }
       return { ok: true, action: 'share_card', mode, key, title, url, sent: r.sent === true, simulated: r.simulated === true, messageId: r.messageId || '' };
     }
@@ -1102,7 +1177,7 @@ export function createQqTool({ paths, getConfig, socialStore, waitQueue, sticker
         const r = await dispatchTextOrSegments(key, text, {
           replyToMessageId: i === 0 ? effectiveReplyTo : '',
           atUserId: i === 0 ? (args.atUserId || '') : '',
-        });
+        }, ctx);
         socialStore.appendInbound(key, {
           isSelf: true,
           sender: cfg.selfName || 'Cetus',
@@ -1131,7 +1206,7 @@ export function createQqTool({ paths, getConfig, socialStore, waitQueue, sticker
         } else {
           const seg = resolveStickerImageSeg(found.file);
           const targetId = key.replace(/^(group|private):/, '');
-          stickerSent = key.startsWith('group:') ? await onebot.sendGroupMsg(targetId, [seg]) : await onebot.sendPrivateMsg(targetId, [seg]);
+          stickerSent = await governedSend(ctx, { kind: 'sticker', target: key }, () => key.startsWith('group:') ? onebot.sendGroupMsg(targetId, [seg]) : onebot.sendPrivateMsg(targetId, [seg]));
         }
       }
 

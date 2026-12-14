@@ -80,6 +80,8 @@ export class OutboxQueue {
       attempts: 0,
       nextRetryAt: Date.now() + 30_000,
       lastError: String(entry.error || ''),
+      // 保留消息来源：自主消息即使进入重试队列，也必须继续受外发额度和急停治理。
+      executionPrincipal: ['owner', 'autonomy', 'scheduled'].includes(entry.executionPrincipal) ? entry.executionPrincipal : 'autonomy',
       createdAt: Date.now(),
     };
     data.items.push(rec);
@@ -92,7 +94,7 @@ export class OutboxQueue {
     return this.load().items;
   }
 
-  async flush({ onebot, getConfig, force = false } = {}) {
+  async flush({ onebot, getConfig, force = false, governor = null } = {}) {
     const cfg = getConfig();
     if (!cfg.snowluma?.enabled || !onebot) return { attempted: 0, sent: 0, remaining: this.list().length };
     const data = this.load();
@@ -113,10 +115,29 @@ export class OutboxQueue {
         if (item.atUserId) segs.push({ type: 'at', data: { qq: item.atUserId } });
         segs.push({ type: 'text', data: { text: item.text } });
         const target = item.key.replace(/^(group|private):/, '');
-        if (item.key.startsWith('group:')) await onebot.sendGroupMsg(target, segs);
-        else await onebot.sendPrivateMsg(target, segs);
+        const sendNow = () => item.key.startsWith('group:') ? onebot.sendGroupMsg(target, segs) : onebot.sendPrivateMsg(target, segs);
+        // 升级前落盘的老条目没有来源标记，保守按自主额度重放，不能借补发绕开新治理。
+        const principal = item.executionPrincipal || 'autonomy';
+        if (governor && typeof governor.runSend === 'function' && principal !== 'owner') {
+          const retryCtx = principal === 'scheduled'
+            ? { isOwner: true, trusted: true, executionSource: 'scheduled' }
+            : { autonomySelf: true, executionSource: 'autonomy' };
+          await governor.runSend(retryCtx, { kind: 'outbox', target: item.key }, sendNow);
+        } else {
+          await sendNow();
+        }
         sent += 1;
       } catch (err) {
+        if (err?.code === 'governance_stopped') {
+          // 急停期间原样留在队列，不计失败次数，也不发送。
+          remain.push(item);
+          continue;
+        }
+        if (err?.code === 'governance_denied') {
+          item.lastError = err?.message ?? String(err);
+          this._writeDeadLetter(item, now);
+          continue;
+        }
         item.attempts = (item.attempts || 0) + 1;
         item.lastError = err?.message ?? String(err);
         this.failedFlushCount += 1;

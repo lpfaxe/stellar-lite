@@ -68,6 +68,14 @@ export class EventBus {
     return { drained: this.activeKeys.size === 0, remaining: this.activeKeys.size };
   }
 
+  // 供自主调度检查同一会话是否已排队/运行，避免在慢回合期间重复制造同 key 的任务。
+  hasSessionWork(key) {
+    const k = String(key || 'default');
+    if (this.activeKeys.has(k)) return true;
+    const q = this.queues.get(k);
+    return Array.isArray(q) && q.length > 0;
+  }
+
   _recordFailure(entry) {
     this.failureCount += 1;
     this.lastFailure = entry;

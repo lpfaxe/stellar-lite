@@ -4,6 +4,33 @@
 
 ---
 
+## [0.3.0] - 2026-12-15
+
+### 记忆系统 v2 与运行时可靠性
+- 记忆库 Schema v8：2-gram FTS5 中文检索、情景/事实/见闻双轨融合、紧凑记忆包、生命周期与纠错覆盖；寒暄和纯串联不复述无关记忆。
+- 记忆信用以实际召回/使用为据；看图回写可作为后续检索线索；新增 `npm run eval:memory` 离线基准。
+- 记忆写入/索引事务化，剪窗临时文件原子替换，维护互斥、失败计数与降级可观测；QQ 空间 AVIF 异步并发、B站风控重试、表单发布与参数校验补强。
+
+### 预算与自主执行边界
+- 主人本人私聊与控制台直接对话照常计费但不占每日硬限/分类限/单人限；群聊、非主人与后台任务仍受限。控制台分开显示「计入限额」与「主人聊天另记」。
+- 新增 ExecutionGovernor：统一执行来源、剥离非主人来源的 force、按真实出口与目的地计次；QQ/空间/B站/小镇写与 Office 生成都有每日自主额度，敏感删除拒绝。
+- 急停贯穿模型轮次、每次工具调用、QQ 发送、outbox 与定时器；错误不落入 outbox 绕道；失败退避、在途去重；独立状态与无正文审计。
+
+### Secretary：真实 Office 产物、台账与总闸
+- **Office 网关**（经 tool_use 按需，不占默认工具列）：Excel `comparison_matrix`（三表/筛选/统计）、Word `report`/`minutes`/`memo`、PowerPoint `briefing`/`review`/`status_update`，共 7 个真实格式模板。
+- Word 支持标题/正文/要点/表格/图片/来源/页眉页脚页码；PPT 支持 16:9 固定版式/表格/图片/原生图表/备注/页码。可选依赖精确锁定 exceljs@4.4.0、docx@9.16.2、pptxgenjs@4.0.1，缺包或不兼容清楚报错且不影响核心。
+- 受管产物目录：不可变版本、SHA-256、模板与回读校验元数据、鉴权下载；危险公式样文字纯文本化，禁宏/ActiveX/外部关系与危险嵌入；生成后 ZIP/OOXML 重开核对结构与内容（不代替真实 Office/WPS 视觉验收）。
+- **QQ send_file**：只认已登记的受管产物 ID/版本且只发主人私聊，不接受任意路径/URL；仅真实 file_id 回执才确认，超时或缺回执转待核对、占额度且不自动重发。
+- **工作台账**：主人明确委托建项并定义验收标准；草稿默认不自动跑，主人授权后才到期跟进。独立 SQLite、轮次/时限/费用/每日运行上限、预算前置、急停；模型只能提交完成候选，宿主逐件核验产物/回执及覆盖后才可完成，否则待主人验收。失败退避，进程重启不重放旧尝试；后台工作运行禁止对外发送写操作。
+- **单一总闸与候选箱**：新 InitiativeCoordinator 默认关闭、单 timer/单在途，与旧 autonomy 互斥；统一到期工作与新鲜事筛选并共享模型次数/预算。公开 RSS/Atom 来源经规范化 URL/指纹去重/TTL/主题过滤，无候选不调模型；影子模式只进控制台候选箱（keep/dismiss/mute）。
+- **受控朋友分享**：需显式开启总闸、退出试运行与启用 friend，且仅主人 kept 的候选可投递；固定模板只发主人本人私聊，带原文和“只看了标题/摘要、未读全文”的如实限定；朋友 ≤1/日、总自动主动 ≤2/日、免打扰/QQ 限次/急停、无回应弱降温。暂停与静音持久即时；超时/缺回执/回执写入失败进入 pending 不重发。
+- **DSH 宿主接入 no-go**：本版不提供 DSH 网关或任意宿主执行。Windows 同用户隔离不足，须另行证明独立低权身份/容器或 VM、文件/凭据/网络边界与可杀进程树。
+
+### 控制台与交付
+- 新增「办公成果」「工作台账」「自主总闸与新鲜事」三页，桌面侧栏与移动导航可达，沿用控制台登录鉴权与主人写权限。
+- 示例默认：work.enabled=false；coordinator.enabled=false、dryRun=true；coordinator.friend.enabled=false。开启前请按自身需求评估额度、来源和权限。
+- 自动验证 112/112 passed；离线夹具与模拟通道覆盖记忆/预算/治理、三格式文档/安全回读、台账证据/恢复、候选筛选/朋友回执/静音/限次/控制台鉴权。真实 Office/WPS 视觉、真实模型/消息平台/RSS 与跨天长期运行未作为自动测试内容。
+- 运行环境 Node.js ≥22.13；升级前备份 data；记忆 schema 自动迁移 v8，模板清单由 1 扩展到 7，旧 `comparison_matrix v1` 及已登记 Excel 产物保持兼容。
 ## [0.2.0] - 2026-12-14
 
 ### 鱼缸小镇控制台完整可视化界面（2026-12-13 21:56 已部署 ECS 并重启）
@@ -179,7 +206,7 @@
 
 
 ### 群聊主动接话恢复：测试群A 放行 + 25% 主动概率（2026-12-08 10:45）
-- **群消息不再被静默丢弃**：生产配置 `qq.allowGroups` 由 `[]` 改为 `["1139485270"]` 并在控制台登记「测试群A」，群消息现会正常进入会话；该群唤醒概率设为 **25%**（被 @、叫名字、问句仍必回）。
+- **群消息不再被静默丢弃**：生产配置 `qq.allowGroups` 由 `[]` 改为 `["8888000102"]` 并在控制台登记「测试群A」，群消息现会正常进入会话；该群唤醒概率设为 **25%**（被 @、叫名字、问句仍必回）。
 - **已验证**：主人未 @ 说「今天好冷>_<」，Cetus 6 秒内回复「降温了，多穿点」；随后 Vela 两条群消息也正常入库未丢。配置写入即生效、**无需重启**；本轮**未改任何代码**，本机仓库与云端 ECS 代码均未变动。
 
 ### Cetus 跨会话发群消息授权修复 + 群聊同步/身份/发图/记忆全量同步云端 ECS（2026-12-08 00:08）
@@ -248,7 +275,7 @@
 
 ### 方案 A（Tailscale 零公网暴露私网远程控制台 · 全链路完成，2026-12-06 15:35）
 - **HTTPS 代理 Cookie `Secure` 加固**：`console/auth.js` 新增导出 `isSecureRequest(req)`，当 TLS 直连或回环反代携带 `X-Forwarded-Proto: https` 时，`createSessionCookie` 与 `handleLogout` 自动附带 `; Secure` 属性，纯 HTTP 回环访问保持兼容不变；`scripts/test-all.mjs` Test 32 新增对应断言（`32/32 passed`），已同步云端 ECS 并重启 `stellar-lite`。
-- **云端 ECS 接入 Tailscale 并启用 `tailscale serve` + 私网可写白名单**：通过 `pkgs.tailscale.com` Ubuntu 22.04 官方 APT 仓库在 `<ecs-host>` 安装 `tailscale 1.106.4`（`--hostname=stellar-lite --accept-dns=false`），主机授权上线后启用 `tailscale serve --bg --http=80 http://127.0.0.1:3400`（`tailnet only`，仅监听 `tailscale0` 网卡、不开启 Funnel 公网暴露），并经主人确认将 Tailnet 网段前缀 `["100.", "fd7a:115c:a1e0:"]` 写入 `/var/lib/stellar-lite/state/remote-allow.json`。实测通过 `http://stellar-lite.tail220e84.ts.net` 登录、`GET /api/security`（`canWrite: true`）、`GET /api/status`（`wsConnected: true`）均正常，非 Tailnet 伪造 IP 保持只读拦截，控制台端口仍严格仅监听 `127.0.0.1:3400`。
+- **云端 ECS 接入 Tailscale 并启用 `tailscale serve` + 私网可写白名单**：通过 `pkgs.tailscale.com` Ubuntu 22.04 官方 APT 仓库在 `<ecs-host>` 安装 `tailscale 1.106.4`（`--hostname=stellar-lite --accept-dns=false`），主机授权上线后启用 `tailscale serve --bg --http=80 http://127.0.0.1:3400`（`tailnet only`，仅监听 `tailscale0` 网卡、不开启 Funnel 公网暴露），并经主人确认将 Tailnet 网段前缀 `["100.", "fd7a:115c:a1e0:"]` 写入 `/var/lib/stellar-lite/state/remote-allow.json`。实测通过 `https://stellar-lite.example.ts.net` 登录、`GET /api/security`（`canWrite: true`）、`GET /api/status`（`wsConnected: true`）均正常，非 Tailnet 伪造 IP 保持只读拦截，控制台端口仍严格仅监听 `127.0.0.1:3400`。
 
 ### 全栈安全评估与漏洞加固（2026-12-06 14:55）
 - **文件读取与图片夹边界加固**：`core/security/guards.js` 扩展 `FILE_READ_DENY_RE`（封禁 `bili-credentials.json`、`snowluma-webui.pass`、`secrets.json`、`maint-handoff.json`、`password`、`known_hosts*`、`*.ppk` 及 `__`/备份后缀副本），`assertPathInside` 新增祖先符号链接真实路径校验（防符号链接穿透与写入逃逸）；`core/media/image-store.js` 的 `saveFile` 收紧至仅允许 `[mediaDir, filesDir]`，`saveBuffer` 在配额检查后校验图片魔数（`bad_image`）；`core/town/api.js` 与 `core/town/bridge.js` 禁止 `town.bridge.pluginLib` 指向 `dataDir`（防上传文件被动态 `import()`）。
@@ -327,7 +354,7 @@
 ### 聊天限制：AI 账号互呛止损（2026-12-05 17:00）
 - **按会话聊天限制**：新增 `core/social-v2/chat-guard.js`（`normalizeChatGuard` / `evaluateChatGuard` 纯函数 + `class ChatGuard`），主人豁免、普通会话 40 次/时与 200 次/天、`qq.chatGuard.botPeers` 内的 AI 账号 3 次/时且最小间隔 120 秒；被拦返回 `{allowed:false,code,error,hint}`，消息保留未读、不烧回合。
 - **触发入口接入**：`triggers/qq-ws.js` 在 `ingestEvent` 入队前判定并把结果放进 `lastChatGuardBlock`（`status()` 可读）；计数改由 `_enqueueGuarded` 在真正入队时 +1（4 处入队点），避免防抖阶段重复计数。
-- **配置**：`data/config.json` 的 `qq.chatGuard` 登记 `botPeers:["2601728971"]`（原版 Stellar 的 Vela）。新增 AI 好友需同步登记。
+- **配置**：`data/config.json` 的 `qq.chatGuard` 登记 `botPeers:["8888000104"]`（原版 Stellar 的 Vela）。新增 AI 好友需同步登记。
 - **测试**：`scripts/test-all.mjs` 新增 Test 18（AI 3 次/时、120s 间隔、主人豁免、日上限、类计数与 `status`），全量 `18/18 passed`。
 - **失败路径**：`chat_guard.bot_hour_limit / bot_min_gap / hour_limit / day_limit` 四类 `code` + 非空 `error` + `hint`；日志 `qq.chat_guard.blocked` 带 key/user/计数。
 

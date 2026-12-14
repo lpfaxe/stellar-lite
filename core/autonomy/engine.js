@@ -149,6 +149,7 @@ export class AutonomyEngine {
     this.timer = null;
     this.started = false;
     this.running = false;
+    this.freeInFlight = false;
     this.lastResult = null;
     this.lastPlan = null;
   }
@@ -235,9 +236,14 @@ export class AutonomyEngine {
       conversationKey: target.key,
       category: 'qq',
       audience: target.isOwner ? 'owner' : 'group',
-      isOwner: Boolean(target.isOwner),
-      trusted: Boolean(target.isOwner),
+      // 自主联系也是自主回合：即使目标是主人，也不能继承主人的执行权限或 force。
+      autonomySelf: true,
+      isOwner: false,
+      trusted: false,
+      executionSource: 'autonomy',
       peerId: target.id,
+      // 只有主动发给主人的私聊属于主人聊天；自主分析/空白时间仍是受限的 other 花费。
+      ownerChat: target.kind === 'private' && Boolean(target.isOwner),
       eventType: 'autonomy',
       eventSummary: summary,
       queryText: decision.seed || decision.thought || '',
@@ -420,6 +426,11 @@ export class AutonomyEngine {
       this.lastResult = { ok: true, action: 'dry_run', mode: 'free', entry, at: now };
       return this.lastResult;
     }
+    // 慢模型/慢工具期间不能每个 tick 再堆一整个空白回合；只有上一轮真正结束后才允许再排。
+    if (this.freeInFlight || this.eventBus?.hasSessionWork?.('autonomy:free')) {
+      this.lastResult = { ok: false, reason: 'free_in_flight', at: now };
+      return this.lastResult;
+    }
     const maxMindChars = Math.max(100, Number(cfg?.mind?.promptMaxChars) || 600);
     const mindText = this.mind?.snapshotForPrompt
       ? this.mind.snapshotForPrompt({ maxChars: maxMindChars, includePrivate: true })
@@ -443,6 +454,7 @@ export class AutonomyEngine {
       isOwner: false,
       trusted: false,
       autonomySelf: true,
+      executionSource: 'autonomy',
       peerId: '',
       eventType: 'autonomy:free',
       eventSummary: [
@@ -460,12 +472,20 @@ export class AutonomyEngine {
       inboxIds: [],
     };
     this.store.record({ targetKey: 'autonomy:free', status: 'free_turn', reason: 'queued', now });
+    this.freeInFlight = true;
     try {
-      Promise.resolve(this.eventBus.enqueue(task)).catch((err) => {
-        this.logger?.warn?.('autonomy', 'free.enqueue.failed', { error: err?.message ?? String(err) });
-      });
+      Promise.resolve(this.eventBus.enqueue(task)).then(
+        () => { this.freeInFlight = false; },
+        (err) => {
+          this.freeInFlight = false;
+          this.logger?.warn?.('autonomy', 'free.enqueue.failed', { error: err?.message ?? String(err) });
+          try { this.noteFreeOutcome({ acted: false }); } catch {}
+        },
+      );
     } catch (err) {
+      this.freeInFlight = false;
       this.logger?.warn?.('autonomy', 'free.enqueue.failed', { error: err?.message ?? String(err) });
+      try { this.noteFreeOutcome({ acted: false }); } catch {}
     }
     this.lastResult = { ok: true, action: 'free_turn', mode: 'free', task, at: now };
     this.logger?.info?.('autonomy', 'free_turn', { at: now });

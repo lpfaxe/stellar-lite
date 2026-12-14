@@ -19,12 +19,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   openDb, pendingRows, heldRows, segmentRows, insertTopic, insertFragment,
-  markRows, dropStaleHeld, pruneWindow, saveJobState, jobState, dayKey, stats,
+  markRows, dropStaleHeld, pruneWindow, archiveColdTopics, saveJobState, jobState, dayKey, stats,
   promoteTopic, getProfile, upsertProfile, upsertFact, ensureSubjectForOwner, upsertPage, updateTopicTitle, REGIONS,
   listScenes, upsertScene, upsertSceneEdge, setSceneForgetLevel, linkTopicToMatchingScenes, SCENE_EDGE_KINDS,
   resolveDbFile, refreshSceneQuotes, collectSceneTombstones, deleteSceneCascade,
+  markMemorySuperseded, listTopicsForAudit,
 } from './memory-db.js';
 import { extractFacts, looksFactful } from './memory-facts.js';
+import { cleanForMemoryTitle, cleanInboundText, isNoiseOnlyText, normalizeRelativeDatesInText, checkSummaryQuality } from './text-cleaner.js';
 
 const HOLD_MS = 2 * 60 * 60 * 1000;      // 单边段最多挂 2 小时
 const MONOLOGUE_MIN_CHARS = 40;          // 单边独白够长才降级成零碎记忆
@@ -52,22 +54,25 @@ function ymd(at) {
 
 const PURE_GREETING_RE = /^(?:在吗|在不在|你好|哈喽|嗨|早|早安|晚安|忙完啦|周末忙完啦|刚忙完|嗯+|哈哈+|嘿嘿+|好的|哦+|啊+)[？?！!。.~～\s]*$/;
 
-/** 机械标题：优先挑段内第一句非寒暄、信息密度较高的用户消息（24 字内）。 */
+/** 机械标题：清洗 CQ 码与引用壳后，优先挑段内第一句非寒暄、信息密度较高的用户消息（24 字内）。 */
 function autoTitle(rows) {
   const userTexts = rows
     .filter((r) => r.role === 'user')
-    .map((r) => String(r.text || '').replace(/\s+/g, ' ').trim())
+    .map((r) => cleanForMemoryTitle(r.text, { maxChars: 60 }))
     .filter(Boolean);
-  const informative = userTexts.find((t) => t.length >= 8 && !PURE_GREETING_RE.test(t));
+  const informative = userTexts.find((t) => t.length >= 6 && !PURE_GREETING_RE.test(t) && !isNoiseOnlyText(t));
   const pick = informative
     || (userTexts.length ? userTexts.slice().sort((a, b) => b.length - a.length)[0] : '')
-    || String((rows.find((r) => String(r.text || '').trim()) || {}).text || '').replace(/\s+/g, ' ').trim();
+    || cleanForMemoryTitle((rows.find((r) => String(r.text || '').trim()) || {}).text || '', { maxChars: 60 });
   return pick ? pick.slice(0, 24) : '（未命名话题）';
 }
 
-/** 机械摘要：用户那边前两段拼起来（120 字内）。P1 的复核阶段会改写成更好的。 */
+/** 机械摘要：清洗 CQ 码与引用壳后，用户那边前两段拼起来（120 字内）。后续整理阶段会改写成更好的。 */
 function autoSummary(rows) {
-  const parts = rows.filter((r) => r.role === 'user').map((r) => String(r.text || '').trim()).filter(Boolean);
+  const parts = rows
+    .filter((r) => r.role === 'user')
+    .map((r) => cleanForMemoryTitle(r.text, { maxChars: 80 }) || cleanInboundText(r.text))
+    .filter(Boolean);
   return parts.slice(0, 2).join(' / ').slice(0, 120);
 }
 
@@ -353,15 +358,18 @@ export async function runReview(opts = {}) {
   if (!opts.force && !check.due) return { ok: true, skipped: check.reason, targetDay };
   if (!targetDay) return { ok: true, skipped: 'no-target', targetDay: '' };
 
+  const preserveTimeline = opts.preserveTimeline !== false;
   const cand = reviewCandidates({ targetDay, db });
   const reviewed = cand.topics.length + cand.fragments.length;
   if (!reviewed) {
-    // 没东西可复核：直接清理（只清缓存），不花钱调模型
-    const res = opts.dryRun ? { ok: true, dryRun: true, deleted: {} } : pruneWindow({ targetDay, trashDir: opts.trashDir, db });
+    // 没东西可复核：preserveTimeline=true 时仅冷存低分话题不删原文，不花钱调模型
+    const res = opts.dryRun
+      ? { ok: true, dryRun: true, deleted: {} }
+      : (preserveTimeline ? archiveColdTopics({ targetDay, db }) : pruneWindow({ targetDay, trashDir: opts.trashDir, db }));
     try {
-      saveJobState('window', { dayKey: check.today || ymd(now), cursor: targetDay, state: 'done', lastRunAt: now, lastError: '', stats: { reviewed: 0, promoted: 0, deleted: res.deleted || {} } }, { db });
+      saveJobState('window', { dayKey: check.today || ymd(now), cursor: targetDay, state: 'done', lastRunAt: now, lastError: '', stats: { reviewed: 0, promoted: 0, preservedTimeline: preserveTimeline, cooledTopics: res.cooledTopics || 0, deleted: res.deleted || {} } }, { db });
     } catch {}
-    return { ok: true, targetDay, empty: true, reviewed: 0, promoted: 0, promotedIds: [], deleted: res.deleted || {}, reason: 'nothing-to-review' };
+    return { ok: true, targetDay, empty: true, reviewed: 0, promoted: 0, promotedIds: [], preservedTimeline: preserveTimeline, cooledTopics: res.cooledTopics || 0, deleted: res.deleted || {}, reason: 'nothing-to-review' };
   }
   if (!ask) {
     try { saveJobState('window', { dayKey: check.today || ymd(now), cursor: targetDay, state: 'pending', lastRunAt: now, lastError: 'model-unavailable', stats: { reviewed } }, { db }); } catch {}
@@ -425,25 +433,36 @@ export async function runReview(opts = {}) {
   }
 
   let deleted = {};
+  let cooledTopics = 0;
   if (!opts.dryRun) {
-    // 3B：还有没做完梦的 daily 话题就不 prune（最多拖 7 天，pruneWindow 自己也有 7 天兜底）。
-    const backlog = dreamBacklog({ targetDay, db });
-    if (backlog > 0) {
-      errors.push('prune-deferred: dream-backlog ' + backlog);
+    if (preserveTimeline) {
+      const res = archiveColdTopics({ targetDay, db });
+      if (res.ok) {
+        deleted = res.deleted || {};
+        cooledTopics = Number(res.cooledTopics) || 0;
+      } else {
+        errors.push('archiveCold: ' + (res.reason || 'failed'));
+      }
     } else {
-      const res = pruneWindow({ targetDay, trashDir: opts.trashDir, db });
-      if (res.ok) deleted = res.deleted || {};
-      else errors.push('prune: ' + (res.reason || 'failed'));
+      // 3B：还有没做完梦的 daily 话题就不 prune（最多拖 7 天，pruneWindow 自己也有 7 天兜底）。
+      const backlog = dreamBacklog({ targetDay, db });
+      if (backlog > 0) {
+        errors.push('prune-deferred: dream-backlog ' + backlog);
+      } else {
+        const res = pruneWindow({ targetDay, trashDir: opts.trashDir, db });
+        if (res.ok) deleted = res.deleted || {};
+        else errors.push('prune: ' + (res.reason || 'failed'));
+      }
     }
   }
   try {
     saveJobState('window', {
       dayKey: check.today || ymd(now), cursor: targetDay, state: errors.length ? 'failed' : 'done', lastRunAt: now, lastError: errors[0] || '',
-      stats: { reviewed, promoted: promotedIds.length, rewritten, deleted, reason: String(decision.reason || '').slice(0, 80) },
+      stats: { reviewed, promoted: promotedIds.length, rewritten, preservedTimeline: preserveTimeline, cooledTopics, deleted, reason: String(decision.reason || '').slice(0, 80) },
     }, { db });
   } catch {}
-  log('[memory] 复核 ' + targetDay + '：看过 ' + reviewed + ' 条 / 晋升 ' + promotedIds.length + ' / 改写 ' + rewritten + ' / 删除 话题' + (deleted.topics || 0) + ' 零碎' + (deleted.fragments || 0) + ' 缓存' + (deleted.cache || 0));
-  return { ok: errors.length === 0, targetDay, reviewed, promoted: promotedIds.length, promotedIds, rewritten, deleted, errors, reason: String(decision.reason || '') };
+  log('[memory] 复核 ' + targetDay + '：看过 ' + reviewed + ' 条 / 晋升 ' + promotedIds.length + ' / 改写 ' + rewritten + (preserveTimeline ? (' / 冷存 ' + cooledTopics) : (' / 删除 话题' + (deleted.topics || 0) + ' 零碎' + (deleted.fragments || 0) + ' 缓存' + (deleted.cache || 0))));
+  return { ok: errors.length === 0, targetDay, reviewed, promoted: promotedIds.length, promotedIds, rewritten, preservedTimeline: preserveTimeline, cooledTopics, deleted, errors, reason: String(decision.reason || '') };
 }
 
 /**
@@ -488,10 +507,15 @@ export function runWindow(opts = {}) {
     const s = stats({ db });
     return { ok: true, dryRun: true, targetDay, before: s };
   }
+  const preserveTimeline = opts.preserveTimeline !== false;
   try {
-    const res = pruneWindow({ targetDay, trashDir: opts.trashDir, db });
-    saveJobState('window', { dayKey: check.today || ymd(now), cursor: targetDay, state: 'done', lastRunAt: now, lastError: '', stats: res.deleted || {} }, { db });
-    log('[memory] 窗口清理 ' + targetDay + '：话题 ' + (res.deleted?.topics || 0) + ' / 零碎 ' + (res.deleted?.fragments || 0) + ' / 缓存 ' + (res.deleted?.cache || 0));
+    const res = preserveTimeline
+      ? archiveColdTopics({ targetDay, db })
+      : pruneWindow({ targetDay, trashDir: opts.trashDir, db });
+    saveJobState('window', { dayKey: check.today || ymd(now), cursor: targetDay, state: 'done', lastRunAt: now, lastError: '', stats: { preservedTimeline: preserveTimeline, cooledTopics: res.cooledTopics || 0, deleted: res.deleted || {} } }, { db });
+    log(preserveTimeline
+      ? ('[memory] 时间表保留冷存 ' + targetDay + '：转冷话题 ' + (res.cooledTopics || 0))
+      : ('[memory] 窗口清理 ' + targetDay + '：话题 ' + (res.deleted?.topics || 0) + ' / 零碎 ' + (res.deleted?.fragments || 0) + ' / 缓存 ' + (res.deleted?.cache || 0)));
     return res;
   } catch (error) {
     const message = error?.message ?? String(error);
@@ -897,14 +921,23 @@ export function purgeSceneTombstones({ now = Date.now(), olderThanDays = 90, dry
  * 阶梯只降级、不真删；4 级先当墓碑留 90 天，再由 purgeSceneTombstones 导出后删除。
  * 判据是「最后一次活动」，包括被检索注入（retrieval_log）—— 否则天天用的情景会因为没手点而变墓碑。
  */
-export function runSceneMaintenance({ now = Date.now(), db: conn, dryRun = false, force = false, purgeLimit = 20, log = () => {} } = {}) {
+export function runSceneMaintenance({ now = Date.now(), db: conn, dryRun = false, force = false, purgeLimit = 20, decay = null, elapsedDays = 1, log = () => {} } = {}) {
   const db = conn || openDb();
   const today = ymd(now);
   const prev = jobState('scene-forget', { db });
   if (!force && prev && String(prev.state) === 'done' && String(prev.day_key || '') === today) {
     return { ok: true, skipped: 'done-today', today, decayed: 0, raised: 0 };
   }
-  const rows = db.prepare("SELECT id, title, kind, importance, forget_level, created_at, updated_at, updated_by, last_hit_at FROM memory_scene WHERE status != 'merged' AND forget_level < 4").all();
+  const decayCfg = decay && typeof decay === 'object' ? decay : {};
+  const probationDays = Math.max(1, Number(decayCfg.probationDays) || 7);
+  const probationHalf = Math.max(1, Number(decayCfg.probationHalfLifeDays) || 5);
+  const topicHalf = Math.max(1, Number(decayCfg.topicHalfLifeDays) || 21);
+  const sceneHalf = Math.max(1, Number(decayCfg.sceneHalfLifeDays) || 45);
+  const coldThreshold = Math.max(0.02, Math.min(0.6, Number(decayCfg.coldThreshold) || 0.15));
+  const stepDays = Math.max(0.1, Number(elapsedDays) || 1);
+  const importanceFloor = (imp) => (imp >= 70 ? 0.45 : (imp >= 50 ? 0.25 : 0));
+
+  const rows = db.prepare("SELECT id, title, kind, importance, activation, life_state, hit_count, forget_level, created_at, updated_at, updated_by, last_hit_at, suppressed FROM memory_scene WHERE status != 'merged' AND forget_level < 4").all();
   const ret = new Map();
   try {
     for (const r of db.prepare('SELECT scene_id, MAX(at) AS at FROM memory_retrieval_log GROUP BY scene_id').all()) ret.set(String(r.scene_id), Number(r.at) || 0);
@@ -928,20 +961,347 @@ export function runSceneMaintenance({ now = Date.now(), db: conn, dryRun = false
     plan.push({ id: String(s.id), title: String(s.title || ''), from: lv, to: target, ageDays: Math.round(ageDays), important, kind: schema ? 'schema' : 'episode' });
   }
   let purge = { ok: true, dryRun, candidates: 0, purged: 0, plan: [] };
+  let topicsDecayed = 0;
+  let topicsCooled = 0;
+  let scenesCooled = 0;
   if (!dryRun) {
-    try {
-      db.prepare('UPDATE memory_scene SET activation = MAX(0, activation * 0.97) WHERE status != \'merged\' AND forget_level < 4').run();
-    } catch {}
+    // 1) 话题双速指数连续衰减 + 试用期退位 + importance 地板保护
+    const topicRows = db.prepare("SELECT id, activation, life_state, importance, hit_count, created_at FROM topic WHERE COALESCE(suppressed, 0) = 0 AND COALESCE(life_state, 'probation') != 'superseded'").all();
+    const updTopic = db.prepare('UPDATE topic SET activation = ?, life_state = ? WHERE id = ?');
+    for (const t of topicRows) {
+      const life = String(t.life_state || 'probation');
+      const imp = Number(t.importance) || 0;
+      const floor = importanceFloor(imp);
+      const tHalf = life === 'probation' ? probationHalf : topicHalf;
+      const curAct = Number.isFinite(Number(t.activation)) ? Number(t.activation) : 0.70;
+      const nextAct = Math.max(floor, curAct * Math.pow(0.5, stepDays / tHalf));
+      const ageDays = Math.max(0, (now - (Number(t.created_at) || now)) / 86400000);
+      let nextLife = life;
+      if (life === 'probation' && (Number(t.hit_count) || 0) === 0 && (ageDays >= probationDays || nextAct < 0.35)) {
+        nextLife = 'active';
+      }
+      if (nextAct < coldThreshold && imp < 50) {
+        if (nextLife !== 'cold') topicsCooled += 1;
+        nextLife = 'cold';
+      }
+      updTopic.run(nextAct, nextLife, String(t.id));
+      topicsDecayed += 1;
+    }
+
+    // 2) 情景双速指数连续衰减 + importance 地板保护
+    const updScene = db.prepare('UPDATE memory_scene SET activation = ?, life_state = ? WHERE id = ?');
+    for (const s of rows) {
+      if (Number(s.suppressed) === 1) continue;
+      const life = String(s.life_state || 'probation');
+      if (life === 'superseded') continue;
+      const imp = Number(s.importance) || 0;
+      const floor = importanceFloor(imp);
+      const baseHalf = String(s.kind) === 'schema' ? sceneHalf * 2 : sceneHalf;
+      const tHalf = life === 'probation' ? probationHalf : baseHalf;
+      const curAct = Number.isFinite(Number(s.activation)) ? Number(s.activation) : 0.70;
+      const nextAct = Math.max(floor, curAct * Math.pow(0.5, stepDays / tHalf));
+      const ageDays = Math.max(0, (now - (Number(s.created_at) || now)) / 86400000);
+      let nextLife = life;
+      if (life === 'probation' && (Number(s.hit_count) || 0) === 0 && (ageDays >= probationDays || nextAct < 0.35)) {
+        nextLife = 'active';
+      }
+      if (nextAct < coldThreshold && imp < 50) {
+        if (nextLife !== 'cold') scenesCooled += 1;
+        nextLife = 'cold';
+      }
+      updScene.run(nextAct, nextLife, String(s.id));
+    }
+
     for (const one of plan) {
       try { setSceneForgetLevel({ sceneId: one.id, level: one.to, reason: 'maintenance age=' + one.ageDays + 'd', db }); } catch {}
     }
     try { purge = purgeSceneTombstones({ now, db, limit: purgeLimit, dryRun: false, log }); } catch (e) { purge = { ok: false, error: String(e?.message ?? e), purged: 0 }; }
-    try { saveJobState('scene-forget', { dayKey: today, state: 'done', lastRunAt: now, lastError: '', stats: { decayed: rows.length, raised: plan.length, purged: purge.purged || 0, levels: plan.map((x) => x.id + ':' + x.to).slice(0, 20) } }, { db }); } catch {}
-    if (plan.length) log('[memory] 情景遗忘：' + plan.length + ' 个降级（' + plan.slice(0, 5).map((x) => x.title + '→' + x.to).join('；') + '）');
+    try { saveJobState('scene-forget', { dayKey: today, state: 'done', lastRunAt: now, lastError: '', stats: { decayed: rows.length, topicsDecayed, topicsCooled, scenesCooled, raised: plan.length, purged: purge.purged || 0, levels: plan.map((x) => x.id + ':' + x.to).slice(0, 20) } }, { db }); } catch {}
+    if (plan.length || topicsCooled || scenesCooled) {
+      log('[memory] 连续衰减维护：话题 ' + topicsDecayed + '（转冷 ' + topicsCooled + '） / 情景 ' + rows.length + '（转冷 ' + scenesCooled + '，遗忘降级 ' + plan.length + '）');
+    }
   } else {
     try { purge = purgeSceneTombstones({ now, db, limit: purgeLimit, dryRun: true, log }); } catch (e) { purge = { ok: false, error: String(e?.message ?? e), purged: 0 }; }
   }
-  return { ok: true, dryRun, today, decayed: dryRun ? 0 : rows.length, raised: plan.length, plan: plan.slice(0, 40), purge };
+  return { ok: true, dryRun, today, decayed: dryRun ? 0 : rows.length, topicsDecayed, topicsCooled, scenesCooled, raised: plan.length, plan: plan.slice(0, 40), purge };
+}
+
+/**
+ * 三合一离线整理（v2）：单次 LLM 调用完成「标题/带绝对日期概要 + 多对多聚情景 + 识别覆盖旧事 + 补充硬事实 + 零碎路由」，
+ * 替代过去 runDream → runDreamScenes → runReview 的三趟调用，离线 token 砍半以上。
+ */
+export async function runConsolidate({ now = Date.now(), db: conn, ask = null, log = () => {}, force = false, maxTopics = 12, window: win = null, realtime = false } = {}) {
+  const db = conn || openDb();
+  const today = ymd(now);
+  const days = windowDays(win);
+  if (!force && !realtime) {
+    const prev = jobState('consolidate', { db });
+    if (prev && String(prev.state) === 'done' && String(prev.day_key || '') === today) {
+      return { ok: true, skipped: 'done-today', topics: 0 };
+    }
+  }
+  const cand = dreamCandidates({ now, db, days, maxTopics });
+  if (!cand.topics.length && !cand.fragments.length) {
+    if (!realtime) {
+      try { saveJobState('consolidate', { dayKey: today, cursor: cand.since, state: 'done', lastRunAt: now, lastError: '', stats: { topics: 0 } }, { db }); } catch {}
+      try { saveJobState('dream', { dayKey: today, cursor: cand.since, state: 'done', lastRunAt: now, lastError: '', stats: { topics: 0, via: 'consolidate' } }, { db }); } catch {}
+    }
+    return { ok: true, realtime, topics: 0, renamed: 0, scenes: 0, links: 0, facts: 0, fragments: 0, superseded: 0, qualityFlags: 0, empty: true };
+  }
+  if (typeof ask !== 'function') {
+    return { ok: false, skipped: 'model-unavailable', topics: cand.topics.length };
+  }
+
+  const subjectIds = [...new Set(cand.topics.map((t) => t.subjectId).filter(Boolean))];
+  const existingScenes = [];
+  const seenScenes = new Set();
+  for (const sid of subjectIds) {
+    for (const s of listScenes({ subjectId: sid, limit: 40, db })) {
+      if (!['active', 'candidate'].includes(String(s.status)) || Number(s.suppressed) === 1 || String(s.life_state || '') === 'superseded') continue;
+      if (seenScenes.has(String(s.id))) continue;
+      seenScenes.add(String(s.id));
+      existingScenes.push({ id: String(s.id), title: String(s.title || ''), kind: String(s.kind || 'episode'), cues: Array.isArray(s.cues) ? s.cues : [] });
+    }
+  }
+  const ownerIds = [...new Set(cand.topics.map((t) => t.ownerId).filter(Boolean))];
+  const existingTopics = [];
+  for (const oid of ownerIds.slice(0, 6)) {
+    for (const oldT of db.prepare("SELECT id, owner_id, day_key, title, summary FROM topic WHERE owner_id = ? AND COALESCE(dreamed_at, 0) > 0 AND COALESCE(life_state, 'probation') != 'superseded' ORDER BY ended_at DESC LIMIT 8").all(oid)) {
+      existingTopics.push({ id: String(oldT.id), ownerId: String(oldT.owner_id), dayKey: String(oldT.day_key), title: String(oldT.title || '').slice(0, 20) });
+    }
+  }
+
+  const promptLines = [
+    '你是 Stellar 的记忆三合一整理器。一次性输出干净标题/摘要、情景聚类、旧事覆盖关系、硬事实与零碎路由，只回 JSON，不编造原文没有的事。',
+    '',
+    '## 新话题原文（按 id）',
+    ...(cand.topics.length ? cand.topics.map((t) => `### ${t.id} [${t.dayKey}] owner=${t.ownerId} subject=${t.subjectId || '-'}\n${t.text || t.summary || t.title}`) : ['（无）']),
+    '',
+    '## 已有近期话题（如新话题明确推翻/更新了旧事，请在 supersedesId 填旧 id）',
+    ...(existingTopics.length ? existingTopics.map((t) => `- ${t.id} [${t.dayKey}] owner=${t.ownerId}｜${t.title}`) : ['（无）']),
+    '',
+    '## 已有情景（能对上就沿用相同标题，不要跨主体合并）',
+    ...(existingScenes.length ? existingScenes.slice(0, 30).map((s) => `- ${s.id}｜${s.title}｜${s.kind}｜线索:${s.cues.slice(0, 5).join('/')}`) : ['（无）']),
+    '',
+    '## 零碎收件箱',
+    ...(cand.fragments.length ? cand.fragments.map((f) => `- #${f.id} [${f.facet || 'note'}] ${f.text}`) : ['（无）']),
+    '',
+    '只输出一个 JSON 对象：{"topics":[{"id":"tp_...","title":"≤20字","summary":"≤60字","keywords":["..."],"importance":0,"supersedesId":""}],"scenes":[{"title":"≤20字","kind":"episode|schema","cues":["..."],"summary":"≤120字","pattern":"","responseHint":"","topicIds":["tp_..."],"confidence":0.6,"importance":30,"supersedesSceneId":""}],"facts":[{"ownerId":"...","kind":"note|like|dislike|birthday","label":"...","text":"...","privacy":"private"}],"fragments":[{"id":1,"status":"promoted|deferred|archived","note":"..."}],"reason":"一句话"}',
+  ];
+
+  let decision = null;
+  let askError = '';
+  try {
+    const text = await ask({
+      system: '你是 Stellar 的记忆整理器。只输出合法 JSON，不写解释，不编造原文没有的事实。',
+      user: promptLines.join('\n'),
+      maxTokens: 2200,
+      reasoningEffort: 'low',
+    });
+    decision = parseReviewJson(text);
+    if (!decision) askError = 'model-returned-non-json';
+  } catch (error) {
+    askError = error?.message ?? String(error);
+  }
+  if (!decision || typeof decision !== 'object') {
+    if (!realtime) {
+      try { saveJobState('consolidate', { dayKey: today, cursor: cand.since, state: 'failed', lastRunAt: now, lastError: askError, stats: { topics: cand.topics.length } }, { db }); } catch {}
+    }
+    return { ok: false, realtime, error: askError, topics: cand.topics.length };
+  }
+
+  const byId = new Map(cand.topics.map((t) => [t.id, t]));
+  const topicAnchorMap = new Map();
+  for (const t of cand.topics) {
+    const row = db.prepare('SELECT ended_at FROM topic WHERE id = ?').get(t.id);
+    topicAnchorMap.set(t.id, Number(row?.ended_at) || now);
+  }
+  const errors = [];
+  let renamed = 0;
+  let superseded = 0;
+  let qualityFlags = 0;
+
+  for (const item of (Array.isArray(decision.topics) ? decision.topics.slice(0, 40) : [])) {
+    const id = String(item?.id || '').trim();
+    const meta = byId.get(id);
+    if (!meta) continue;
+    try {
+      const anchoredSummary = normalizeRelativeDatesInText(String(item.summary || ''), topicAnchorMap.get(id) || now);
+      const qCheck = checkSummaryQuality({ summary: anchoredSummary, rawText: meta.text || '' });
+      if (!qCheck.ok) qualityFlags += 1;
+      const r = updateTopicTitle({
+        topicId: id,
+        title: String(item.title || '').slice(0, 24),
+        summary: anchoredSummary.slice(0, 120),
+        keywords: Array.isArray(item.keywords) ? item.keywords : [],
+        source: 'dream',
+        reason: realtime ? 'consolidate-rt' : 'consolidate',
+        db,
+      });
+      if (r.ok) renamed += 1;
+      const imp = Number(item.importance);
+      if (Number.isFinite(imp) && imp > 0) {
+        db.prepare('UPDATE topic SET importance = MAX(importance, ?) WHERE id = ?').run(Math.min(100, Math.round(imp)), id);
+      }
+      const oldId = String(item.supersedesId || '').trim();
+      if (oldId && oldId !== id) {
+        const oldRow = db.prepare('SELECT owner_id FROM topic WHERE id = ?').get(oldId);
+        if (oldRow && String(oldRow.owner_id) === String(meta.ownerId)) {
+          const supRes = markMemorySuperseded({ refType: 'topic', oldId, newId: id, db });
+          if (supRes.ok) superseded += 1;
+        }
+      }
+    } catch (e) {
+      errors.push('topic ' + id + ': ' + (e?.message ?? e));
+    }
+  }
+
+  let scenes = 0;
+  let links = 0;
+  const createdSceneIds = [];
+  for (const item of (Array.isArray(decision.scenes) ? decision.scenes.slice(0, 8) : [])) {
+    const topicIds = [...new Set((Array.isArray(item?.topicIds) ? item.topicIds : []).map((x) => String(x || '')))].filter((id) => byId.has(id)).slice(0, 6);
+    if (!topicIds.length) continue;
+    const subjects = new Set(topicIds.map((id) => byId.get(id).subjectId).filter(Boolean));
+    if (subjects.size !== 1) { errors.push('scene cross-subject: ' + (item?.title || '')); continue; }
+    const subjectId = [...subjects][0];
+    const first = byId.get(topicIds[0]);
+    const title = String(item?.title || '').replace(/\s+/g, ' ').trim().slice(0, 20);
+    if (!title) continue;
+    const kind = String(item?.kind || 'episode') === 'schema' ? 'schema' : 'episode';
+    const cues = (Array.isArray(item?.cues) ? item.cues : []).map((x) => String(x || '').replace(/\s+/g, ' ').trim().slice(0, 12)).filter(Boolean).slice(0, 6);
+    const res = upsertScene({
+      regionId: 'region_01',
+      subjectId,
+      title,
+      kind,
+      cues,
+      summary: normalizeRelativeDatesInText(String(item?.summary || ''), now).slice(0, 120),
+      pattern: String(item?.pattern || '').slice(0, 100),
+      responseHint: String(item?.responseHint || item?.response_hint || '').slice(0, 80),
+      status: 'active',
+      confidence: Math.max(0, Math.min(1, Number(item?.confidence) || 0.6)),
+      importance: Math.max(0, Math.min(100, Math.round(Number(item?.importance) || 30))),
+      source: 'dream',
+      updatedBy: 'dream',
+      sources: topicIds,
+      replaceSources: true,
+      db,
+    });
+    if (!res.ok) continue;
+    scenes += 1;
+    links += Number(res.linked) || 0;
+    createdSceneIds.push(res.id);
+    const oldSc = String(item?.supersedesSceneId || '').trim();
+    if (oldSc && oldSc !== res.id) {
+      const supSc = markMemorySuperseded({ refType: 'scene', oldId: oldSc, newId: res.id, db });
+      if (supSc.ok) superseded += 1;
+    }
+  }
+  for (const sid of createdSceneIds) {
+    try { refreshSceneQuotes({ sceneId: sid, max: 3, db }); } catch {}
+  }
+
+  let facts = 0;
+  for (const f of (Array.isArray(decision.facts) ? decision.facts.slice(0, 10) : [])) {
+    const oid = String(f?.ownerId || '').trim();
+    const text = normalizeRelativeDatesInText(String(f?.text || '').trim(), now).slice(0, 120);
+    if (!oid || !text) continue;
+    try {
+      upsertFact({
+        ownerId: oid,
+        kind: String(f?.kind || 'note'),
+        label: String(f?.label || '记录').slice(0, 24),
+        text,
+        privacy: ['normal', 'private', 'secret'].includes(f?.privacy) ? f.privacy : 'private',
+        weight: 3,
+        source: 'consolidate',
+        at: now,
+        db,
+      });
+      facts += 1;
+    } catch {}
+  }
+
+  let fragments = 0;
+  const fragIds = new Set(cand.fragments.map((x) => Number(x.id)));
+  for (const item of (Array.isArray(decision.fragments) ? decision.fragments.slice(0, 60) : [])) {
+    const id = Number(item?.id);
+    if (!Number.isFinite(id) || !fragIds.has(id)) continue;
+    const raw = String(item?.status || '').toLowerCase();
+    const status = raw === 'promoted' ? 'promoted' : raw === 'archived' ? 'archived' : 'deferred';
+    const note = String(item?.note || '').slice(0, 120);
+    try {
+      if (status === 'promoted') {
+        db.prepare("UPDATE fragment SET status = 'promoted', tier = 'important', routed_to = ?, promoted_at = ?, resolved_at = ? WHERE id = ?").run(note, now, now, id);
+      } else {
+        db.prepare('UPDATE fragment SET status = ?, routed_to = ?, resolved_at = ? WHERE id = ?').run(status, note, now, id);
+      }
+      fragments += 1;
+    } catch {}
+  }
+
+  const mark = db.prepare('UPDATE topic SET dreamed_at = ? WHERE id = ?');
+  for (const t of cand.topics) { try { mark.run(now, t.id); } catch {} }
+  if (!realtime) {
+    const statsObj = { topics: cand.topics.length, renamed, scenes, links, facts, fragments, superseded, qualityFlags };
+    try { saveJobState('consolidate', { dayKey: today, cursor: cand.since, state: errors.length ? 'failed' : 'done', lastRunAt: now, lastError: errors[0] || '', stats: statsObj }, { db }); } catch {}
+    try { saveJobState('dream', { dayKey: today, cursor: cand.since, state: errors.length ? 'failed' : 'done', lastRunAt: now, lastError: errors[0] || '', stats: { ...statsObj, via: 'consolidate' } }, { db }); } catch {}
+  }
+  log(`[memory] 三合一整理${realtime ? '(准实时)' : ''}：话题 ${cand.topics.length} / 改名 ${renamed} / 情景 ${scenes} / 事实 ${facts} / 覆盖旧事 ${superseded}`);
+  return { ok: errors.length === 0, realtime, topics: cand.topics.length, renamed, scenes, links, facts, fragments, superseded, qualityFlags, errors };
+}
+
+/**
+ * 概要抽查第 3 层（仅针对 hit_count >= minHits 的高频记忆）：
+ * 夜间批量拉取原文比对一次，有偏差则静默重写并记 audit_at，避免错误概要长期误导。
+ */
+export async function runSummaryAudit({ now = Date.now(), db: conn, ask = null, log = () => {}, minHits = 3, limit = 5 } = {}) {
+  const db = conn || openDb();
+  const cands = listTopicsForAudit({ minHits, limit, db });
+  if (!cands.length || typeof ask !== 'function') return { ok: true, checked: 0, fixed: 0 };
+
+  const lines = [
+    '下面是被高频引用过的话题「当前概要」与「原始对话」，请核对概要有没有遗漏关键数字/日期/否定反转或写偏。只输出 JSON。',
+    '',
+  ];
+  for (const c of cands) {
+    lines.push(`### ${c.id}（引用 ${c.hitCount} 次）\n现概要：${c.summary}\n原文：\n${c.rawText}\n`);
+  }
+  lines.push('只输出 JSON：{"audits":[{"id":"tp_...","accurate":true,"fixedSummary":"若不准确给≤60字修正版，否则空串"}]}');
+
+  let decision = null;
+  try {
+    const text = await ask({
+      system: '你是记忆质检员，只输出合法 JSON。',
+      user: lines.join('\n'),
+      maxTokens: 900,
+      reasoningEffort: 'low',
+    });
+    decision = parseReviewJson(text);
+  } catch (error) {
+    return { ok: false, checked: 0, fixed: 0, error: error?.message ?? String(error) };
+  }
+  if (!decision || !Array.isArray(decision.audits)) return { ok: false, checked: 0, fixed: 0, error: 'invalid-audit-json' };
+
+  const byId = new Map(cands.map((c) => [c.id, c]));
+  const markAudit = db.prepare('UPDATE topic SET audit_at = ? WHERE id = ?');
+  let checked = 0;
+  let fixed = 0;
+  for (const a of decision.audits) {
+    const id = String(a?.id || '').trim();
+    const meta = byId.get(id);
+    if (!meta) continue;
+    checked += 1;
+    if (a.accurate === false && String(a.fixedSummary || '').trim()) {
+      const anchored = normalizeRelativeDatesInText(String(a.fixedSummary).trim(), meta.endedAt).slice(0, 120);
+      const r = updateTopicTitle({ topicId: id, summary: anchored, source: 'audit', reason: 'audit', db });
+      if (r.ok) fixed += 1;
+    }
+    try { markAudit.run(now, id); } catch {}
+  }
+  if (checked) log(`[memory] 高频概要抽查：核对 ${checked} 条，修正 ${fixed} 条`);
+  return { ok: true, checked, fixed };
 }
 
 /**

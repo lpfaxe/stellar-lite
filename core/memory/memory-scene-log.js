@@ -38,7 +38,7 @@ function schedule() {
   if (typeof timer.unref === 'function') timer.unref();
 }
 
-function rememberRecall(key, ownerId, hits, at) {
+export function rememberRecall(key, ownerId, hits, at) {
   const k = String(key || '');
   if (!k) return;
   lastRecall.set(k, {

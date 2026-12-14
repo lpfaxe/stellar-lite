@@ -78,6 +78,8 @@ export async function handleOverviewRoutes({ req, res, url, app, auth }) {
       inbox: inboxStore ? inboxStore.stats() : null,
       outboxPending: outbox.list().length,
       costTodayCny: cost.totalCostCny,
+      ownerChatCostCny: Number(cost.ownerChatCostCny) || 0,
+      limitedCostCny: Number.isFinite(Number(cost.limitedCostCny)) ? Number(cost.limitedCostCny) : cost.totalCostCny,
       dailyLimitCny: cost.dailyLimitCny,
       peak: cost.peak,
       canWrite,
@@ -120,6 +122,8 @@ export async function handleOverviewRoutes({ req, res, url, app, auth }) {
   if (url.pathname === '/api/daily-tasks' && req.method === 'GET') {
     const plan = scheduler.generateDailyPlan();
     const cost = usageLedger.todaySummary();
+    const limitedCost = Number.isFinite(Number(cost.limitedCostCny)) ? Number(cost.limitedCostCny) : Number(cost.totalCostCny) || 0;
+    const ownerChatCost = Number(cost.ownerChatCostCny) || 0;
     const memStats = app.memoryService.stats();
     const doneSlots = (plan.slots || []).filter((s) => s.status !== 'pending').length;
     const taskFirst = (plan.disabled || !(plan.slots || []).length)
@@ -130,7 +134,7 @@ export async function handleOverviewRoutes({ req, res, url, app, auth }) {
       tasks: [
         taskFirst,
         { id: 'memory-maint', title: 'SQLite 记忆库切分维护', progress: `${memStats.topics || 0} 话题 / ${memStats.scenes || 0} 情景 / ${memStats.pages || 0} 记忆页`, status: 'done' },
-        { id: 'budget', title: '今日预算守卫', progress: `¥${cost.totalCostCny.toFixed(2)} / ¥${cost.dailyLimitCny}`, status: cost.ratio >= 1 ? 'done' : 'partial' },
+        { id: 'budget', title: '今日预算守卫', progress: `¥${limitedCost.toFixed(2)} / ¥${cost.dailyLimitCny} · 主人聊天另记 ¥${ownerChatCost.toFixed(2)}`, status: cost.ratio >= 1 ? 'done' : 'partial' },
       ],
     });
   }

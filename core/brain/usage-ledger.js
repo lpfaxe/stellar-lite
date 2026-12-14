@@ -66,7 +66,7 @@ export class UsageLedger {
     return [...new Set([prevMonth, curMonth, this.file])];
   }
 
-  record({ sessionKey = 'unknown', category = 'other', peerId = '', model = 'dsv4.1', usage = {}, at = Date.now() } = {}) {
+  record({ sessionKey = 'unknown', category = 'other', peerId = '', model = 'dsv4.1', usage = {}, at = Date.now(), ownerChat = false } = {}) {
     const buckets = openaiUsageToBuckets(usage);
     const { rates, cost } = priceUsage(buckets, { model, at });
     const entry = {
@@ -76,6 +76,7 @@ export class UsageLedger {
       sessionKey,
       category,
       peerId: String(peerId || ''),
+      ownerChat: ownerChat === true,
       model,
       peak: Boolean(rates.peak),
       buckets,
@@ -97,11 +98,18 @@ export class UsageLedger {
       const c = Number(entry.costCny) || 0;
       const cat = s.byCategory[entry.category] !== undefined ? entry.category : 'other';
       s.totalCostCny = Number((s.totalCostCny + c).toFixed(4));
-      s.ratio = s.dailyLimitCny > 0 ? s.totalCostCny / s.dailyLimitCny : 0;
       s.totalTokens += entry.tokens;
       s.byCategory[cat] = (s.byCategory[cat] || 0) + c;
       s.bySession[entry.sessionKey] = (s.bySession[entry.sessionKey] || 0) + c;
       if (entry.peerId) s.byPeer[entry.peerId] = (s.byPeer[entry.peerId] || 0) + c;
+      if (entry.ownerChat) {
+        s.ownerChatCostCny = Number((s.ownerChatCostCny + c).toFixed(4));
+      } else {
+        s.limitedCostCny = Number((s.limitedCostCny + c).toFixed(4));
+        s.limitedByCategory[cat] = (s.limitedByCategory[cat] || 0) + c;
+        if (entry.peerId) s.limitedByPeer[entry.peerId] = (s.limitedByPeer[entry.peerId] || 0) + c;
+      }
+      s.ratio = s.dailyLimitCny > 0 ? s.limitedCostCny / s.dailyLimitCny : 0;
       s.buckets.cacheMiss += entry.buckets.cacheMiss;
       s.buckets.cacheHit += entry.buckets.cacheHit;
       s.buckets.cacheWrite += entry.buckets.cacheWrite;
@@ -138,6 +146,17 @@ export class UsageLedger {
     return out;
   }
 
+  _isOwnerChatRecord(row) {
+    if (!row || typeof row !== 'object') return false;
+    if (typeof row.ownerChat === 'boolean') return row.ownerChat;
+    // 旧账本没有 ownerChat 字段：只把明确属于主人私聊的 QQ 记录归为免限额。
+    const ownerQQ = String(this.cfg?.ownerQQ || '');
+    return Boolean(ownerQQ)
+      && row.category === 'qq'
+      && row.sessionKey === 'owner:private'
+      && String(row.peerId || '') === ownerQQ;
+  }
+
   todaySummary(now = Date.now(), { fresh = false } = {}) {
     const today = localDayKey(now);
     if (!fresh && this._summaryCache && this._summaryCache.day === today && Math.abs(now - this._summaryCache.at) < 30_000) {
@@ -147,10 +166,14 @@ export class UsageLedger {
     const allRows = this.readAll(now);
     const rows = allRows.filter((r) => r.day === today);
     const byCategory = { qq: 0, bili: 0, other: 0 };
+    const limitedByCategory = { qq: 0, bili: 0, other: 0 };
     const bySession = {};
     const byPeer = {};
+    const limitedByPeer = {};
     const buckets = { cacheMiss: 0, cacheHit: 0, cacheWrite: 0, output: 0 };
     let totalCost = 0;
+    let ownerChatCost = 0;
+    let limitedCost = 0;
     let totalTokens = 0;
 
     for (const r of rows) {
@@ -161,6 +184,13 @@ export class UsageLedger {
       byCategory[cat] += c;
       bySession[r.sessionKey] = (bySession[r.sessionKey] || 0) + c;
       if (r.peerId) byPeer[r.peerId] = (byPeer[r.peerId] || 0) + c;
+      if (this._isOwnerChatRecord(r)) {
+        ownerChatCost += c;
+      } else {
+        limitedCost += c;
+        limitedByCategory[cat] += c;
+        if (r.peerId) limitedByPeer[String(r.peerId)] = (limitedByPeer[String(r.peerId)] || 0) + c;
+      }
       if (r.buckets) {
         buckets.cacheMiss += Number(r.buckets.cacheMiss) || 0;
         buckets.cacheHit += Number(r.buckets.cacheHit) || 0;
@@ -186,14 +216,18 @@ export class UsageLedger {
     const summary = {
       day: today,
       totalCostCny: Number(totalCost.toFixed(4)),
+      ownerChatCostCny: Number(ownerChatCost.toFixed(4)),
+      limitedCostCny: Number(limitedCost.toFixed(4)),
       dailyLimitCny: dailyLimit,
-      ratio: dailyLimit > 0 ? totalCost / dailyLimit : 0,
+      ratio: dailyLimit > 0 ? limitedCost / dailyLimit : 0,
       totalTokens,
       cacheHitRate: Number(cacheHitRate.toFixed(4)),
       buckets,
       byCategory,
+      limitedByCategory,
       bySession,
       byPeer,
+      limitedByPeer,
       hourly,
       peak: Boolean(nowRates.peak),
       peakNote: peakNote(DEFAULT_PRICE_TABLE),
@@ -203,19 +237,26 @@ export class UsageLedger {
     return summary;
   }
 
-  checkBudget(category = 'other', peerId = '') {
+  checkBudget(category = 'other', peerId = '', { ownerChat = false } = {}) {
     const sum = this.todaySummary();
+    if (ownerChat === true) {
+      return { allowed: true, exempt: true, summary: sum };
+    }
     const budget = this.cfg.budget || {};
     const hardLimit = effectiveDailyLimit(this.cfg);
-    if (hardLimit > 0 && sum.totalCostCny >= hardLimit) {
-      return { allowed: false, hard: true, reason: `今日硬性预算（¥${hardLimit}）已用尽（已花 ¥${sum.totalCostCny.toFixed(2)}），程序已中止后续模型调用` };
+    // 旧测试桩只有 total/byCategory/byPeer 时按旧口径回退；新账本一律使用剔除主人聊天后的口径。
+    const limitedCost = Number.isFinite(sum.limitedCostCny) ? sum.limitedCostCny : sum.totalCostCny;
+    const limitedByCategory = sum.limitedByCategory || sum.byCategory || {};
+    const limitedByPeer = sum.limitedByPeer || sum.byPeer || {};
+    if (hardLimit > 0 && limitedCost >= hardLimit) {
+      return { allowed: false, hard: true, reason: `今日硬性预算（¥${hardLimit}）已用尽（已花 ¥${limitedCost.toFixed(2)}），程序已中止后续模型调用` };
     }
     const catLimit = category === 'qq' ? budget.qqDailyCny : (category === 'bili' ? budget.biliDailyCny : budget.otherDailyCny);
-    if (catLimit > 0 && (sum.byCategory[category] || 0) >= catLimit) {
+    if (catLimit > 0 && (limitedByCategory[category] || 0) >= catLimit) {
       return { allowed: false, reason: `今日 ${category} 通道预算（¥${catLimit}）已达上限` };
     }
     const nonAdminCap = Number(this.cfg.qq?.tokenGuard?.nonAdminDailyCostCNY) || 0;
-    if (peerId && String(peerId) !== String(this.cfg.ownerQQ || '') && nonAdminCap > 0 && (sum.byPeer[peerId] || 0) >= nonAdminCap) {
+    if (peerId && String(peerId) !== String(this.cfg.ownerQQ || '') && nonAdminCap > 0 && (limitedByPeer[peerId] || 0) >= nonAdminCap) {
       return { allowed: false, reason: `非主人单人每日聊天预算（¥${nonAdminCap}）已用尽`, silent: true };
     }
     return { allowed: true, summary: sum };

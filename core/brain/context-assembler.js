@@ -62,6 +62,9 @@ export function buildStaticSystemPrompt({ paths, cfg, toolOverviewText = '', bil
     '【安全边界】',
     safety.trim(),
     '',
+    '【交互与工具约定】',
+    '回话用 qq(action="reply_and_finish")（最省轮次，参考了记忆就填 usedMemoryIds）或 qq(action="send")；约7成发单条，约3成真有转折补充发两条。私聊回最新一句不传 replyToMessageId；图片调 images(messageId)，发图用 qq(action="send_image")，收表情调 sticker_collect(messageId)，读文件调 read_file(messageId)；空间/动态写传 go:true（禁刷屏/重复）；失败用真人口吻说，禁提接口/SSRF/内网等术语。',
+    '',
     '【工具表总览（详规按需调用 tool_help）】',
     toolOverviewText.trim(),
   ].join('\n').trim();
@@ -189,7 +192,6 @@ export function buildEventUserTurn({
       st.pendingThought ? `待说想法=${st.pendingThought}` : '',
       closureLine ? closureLine.replace(/\n+/g, ' ') : '',
       latestUnread.length ? `最新未读：\n${latestUnread.join('\n')}` : '',
-      '提示：回话用 qq(action="reply_and_finish")（一步回完并收尾最省轮次）或 qq(action="send")；回复节奏约 7 成发单条（messages:["一句"]），约 3 成在真有转折补充时发两条，自然交错别固定每轮两句。私聊回最新一句不要传 replyToMessageId！图片调 images(messageId)，发图用 qq(action="send_image", filePath=本地图片 或 url=图片地址)，收表情直接 sticker_collect(messageId)，文件附件调 read_file(messageId)；空间/动态写操作传 go: true（可自主逛空间、点赞评论，但别刷屏、别重复）；失败时用真人口吻自然说，禁说接口/SSRF/内网等术语。',
     ].filter(Boolean);
     blocks.push(socialBits.join('\n'));
   }

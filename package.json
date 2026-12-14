@@ -1,6 +1,6 @@
 {
   "name": "stellar-lite",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "license": "MIT",
   "description": "Stellar Lite — Model + Memory + Persona + Security Boundary + Unified Tools (QQ / Bilibili / QZone / Media / Web / Town) with standalone console.",
@@ -13,6 +13,7 @@
     "console": "node index.js --console-only",
     "import:stellar": "node scripts/import-from-stellar.mjs",
     "test": "node scripts/test-all.mjs",
+    "eval:memory": "node scripts/eval-memory.mjs",
     "test:maint": "node scripts/test-maint-handoff.mjs",
     "maint:status": "node scripts/maint/sync.mjs status",
     "maint:run": "node scripts/maint/sync.mjs pre-start",
@@ -31,8 +32,11 @@
   },
   "optionalDependencies": {
     "@resvg/resvg-js": "^2.6.2",
+    "docx": "9.16.2",
+    "exceljs": "4.4.0",
     "js-yaml": "^4.3.2",
-    "pdfjs-dist": "^4.10.38"
+    "pdfjs-dist": "^4.10.38",
+    "pptxgenjs": "4.0.1"
   },
   "dependencies": {
     "ssh2": "^1.17.0"

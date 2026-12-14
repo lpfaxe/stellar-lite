@@ -17,6 +17,7 @@ tool_use({ "tool": "<工具名>", "action": "<动作名>", "params": { ... } })
 - wait: 二代仿真等待/观察（参数 key, token, purpose="reply"|"messages", timeoutMs?, quietMs?）。决定潜水前（非明确告别）先等 300000ms 沉睡观察。
 - mark_read / close / wake_config: 提交已读水位 throughSeq、自然收尾或修改唤醒配置（config: {mode, infinite, triggers}）。
 - poke / forward / send_image / list_groups / status: 拍一拍、拆合并转发、发图（filePath=本地图片；url=http(s) 图片地址；也支持 base64:// 与 data:image/...;base64,...）、主人查群列表、查登录态。
+- send_file: 把 office 的受管产物以文件发到主人本人私聊（只传 artifactId, version?；目标 key 必须是 private:<主人QQ>；自主任务可省略 key，仍只能解析到主人本人私聊）。不能传 filePath/path/url/内容，不能发其他联系人或群。只有 OneBot 回执 file_id 才算确认送达；结果未知会停在待核对，不会自动重发。
 - now: 只读时钟（北京时间）。不确定「现在几点 / 今天星期几 / 昨天是几号」时直接问它，别心算；返回 local/date/time/weekday/yesterday/dayBeforeYesterday 与现成的 line。
 - stickers_list / sticker_image / sticker_send / sticker_collect: 查收藏表情、先看某张表情长啥样、发送表情（stickerId="#01"）或直接用 messageId 一步收藏对方发的图/表情。
 - slang_query / slang_submit / contacts / ask_owner / todo: 黑话、通讯录、替人问主人（ask / list / answer）、待办提醒（actionMode="list"|"add"|"done"|"cancel"，支持 dueAt 如「明天 09:00」「30分钟后」及 target）。
@@ -74,6 +75,35 @@ tool_use({ "tool": "<工具名>", "action": "<动作名>", "params": { ... } })
 - save: 新建（title?, text）；标题不填会自动按时间生成。
 - update: 修改（id, title?, text?）。
 - delete: 删除（id）。`,
+
+  office: `【办公产物（tool: office，经 tool_use 按需调用）】
+不是常用工具列成员；只生成受管目录中的真实办公文件，不接受磁盘路径。第一次用先 tool_help(topic="office") / office(action="templates") 看模板。
+动作 action：
+- templates: 查看模板、版本与安全约束。
+- create: 按模板生成产物并自动分配 artifactId，返回版本号、下载地址与校验声明；可选 basedOnArtifactId 另存为新版本（旧版保持只读）。
+- list / get: 列出受管产物或查看某个版本/投递记录（artifactId）。
+全部模板 templateVersion=1；字段以 office(action="templates") 为准：
+- Excel — comparison_matrix：真实 .xlsx，三张工作表「对比矩阵」「统计概览」「说明与来源」。spec：template、title、columns:[{key,label,width?,wrap?}]、rows:[{key:value}]（值限字符串/数字/布尔/null），可选 summary、notes、sources、outputName（.xlsx）。例：tool_use({tool:"office",action:"create",params:{spec:{template:"comparison_matrix",title:"DSH 插件调研对比",columns:[{key:"name",label:"名称"},{key:"pros",label:"优点"},{key:"risks",label:"限制与风险"}],rows:[{name:"…",pros:"…",risks:"…"}],summary:["一句话结论"],sources:["来源：https://…"],outputName:"DSH插件调研.xlsx"}}})。
+- Word — report 调研报告 / minutes 会议纪要 / memo 事项备忘：真实 .docx，固定封面、标题层、正文段落、要点列表、表格、内联图片（PNG/JPEG dataUrl，≤1.5MiB）、页眉页脚与页码、来源。spec：template、title、可选 subtitle/theme(navy|teal|burgundy)/header/footer/details:[{label,value}]/summary/`+"sections"+`:[{heading,paragraphs?,bullets?,table?:{columns,rows},image?:{dataUrl,alt?,caption?,widthPx?},pageBreakBefore?}]/sources/outputName（.docx）。
+- PowerPoint — briefing 汇报演示 / review 项目复盘 / status_update 进展同步：真实 .pptx，16:9 固定版式，封面/目录/章节页/要点/表格/原生图表/图片/演讲者备注/页码。spec：template、title、可选 subtitle/theme(midnight|paper|forest)/author/footer/details/closing:{title,subtitle?,notes?}；sections:[{kind:"bullets"|"table"|"chart"|"image"|"divider",heading,lead?,bullets?,table?:{columns,rows},chart?:{type:"bar"|"line"|"pie",categories,series:[{name,values}]},image?:{dataUrl,alt?,caption?},notes?}]。表格/图表/图片/要点页容量超限会明确报错，请拆页或缩短文字；outputName 以 .pptx 结尾。
+数据只进入文档，不执行公式/链接/宏；看似公式的 Excel 文本按纯文本保存；Word/PPT 拒绝本机路径、远程图片与自定义链接。结构校验与 OOXML 回读通过 ≠ 真实 Office/WPS 视觉验收；给主人时如实说明。需要把产物发主人：tool_use({tool:"qq",action:"send_file",params:{artifactId:"art_…",version:1}})。只接受受管产物，不能给任意本地文件。自主任务每日最多生成 5 份（governance.autonomyDailyOfficeCreates 可调），主人交互直接生成不计此额度；急停与额度均由执行治理统一负责。`,
+
+  work: `【受托工作台账（tool: work，经 tool_use 按需调用；主人控制台可管理）】
+只在主人明确委托或同意跟进后建项；普通聊天不自动建任务。默认先存为等待主人确认的草稿，不进入队列；主人可在控制台同意跟进（或创建时明确 autoFollowUp:true）、暂停、恢复、取消或验收。
+- status / list / get：查看数量、下次到期、运行状态；list 可按 status 过滤；get 查看工作项、最近运行与历史审计（id=work_…）。
+- create：仅主人可用。必填 title、sourceText（原始要求）与 acceptanceCriteria（1–12 条非空标准，可字符串数组或对象数组）。可选 nextStep、nextCheckAt（ISO 时间）、autoFollowUp（默认 false）、priority、maxRoundsPerRun（1–8，默认4）、timeBudgetMs（1000–600000，默认120000）、maxCostPerRunCny（0–5，默认0.05）。不会替模型自派工作。
+- update：仅主人可改 nextStep / nextCheckAt / priority / maxRoundsPerRun / timeBudgetMs / maxCostPerRunCny / autoFollowUp；也可由控制台同意草稿跟进。
+- pause / resume / cancel：仅主人控制；不删除历史产物与审计。
+- report：仅工作运行内部使用（ctx 必须绑定本轮 workRunId 与 workItemId），只保存“待宿主核验的主张”，不能自行标 done、写证据或验收。完成事项时向主人汇报；受管产物用 office create 生成（自动绑定本轮归属），然后在 report.evidence 里写明 artifactId/version 与 covers（覆盖的验收标准编号 C1…）。宿主会重读同工作项、同轮次入库的产物，校验完整性、模板回读通过与全部标准覆盖后，才可自动标为完成；否则停在待主人处理。只有主人能在控制台点击验收。
+后台到期执行（work.enabled=true 时由内建定时器或控制台一次检查触发）有每日运行上限（默认6）、单轮工具/模型有界，失败退避，不继承主人直聊免预算；执行在途只允许只读、本地生成受管产物与 report，禁止任何 QQ/空间/B站/小镇等对外动作。紧急停止会立即阻断。后台仅以受限 other 额度记账。`,
+
+  initiative: `【自主总闸与新鲜事候选箱（仅主人控制台：侧栏「自主总闸」）】
+由宿主 InitiativeCoordinator 统一调度，不是模型工具，模型不能自行开启、调额或发送。默认 coordinator.enabled=false / dryRun=true / friend.enabled=false；启用前需主人明确。与旧 autonomy.enabled=true 互斥，冲突时都不启动；work.enabled 独立控制是否执行到期工作。
+- 总闸同一时刻只允许一个 tick；支持到期工作、公开 RSS/Atom 来源筛选，以及可关闭的朋友分享。旧自主空白时间不会并行运行。
+- 影子模式只抓取、本地规范化/去重/过期/主题过滤并筛成候选推荐，候选出现在控制台；默认绝不自动发 QQ。控制台 keep / dismiss / mute 记录主人的决定。
+- 朋友分享默认关闭，只在总闸开启、dryRun=false、friend.enabled=true、主人私聊通道可用且未暂停/急停时，才可能发送主人已经 keep 且来源仍启用的候选。只发固定主人私聊，每天最多1条（并占主动消息总上限2条）；夜间免打扰，主人未回应有降温冷却，失败/待核对退避。发送前主人静音来源或暂停会取消；已调用网络的发送若超时/缺回执记为待核对且绝不自动重试，不算确认送达。
+- 模型采用共享每日次数与预算限制；未启用、免打扰、预算/额度不足、急停或旧自主冲突时报告原因，不调用模型。抓取失败会自动退避，故障可见。
+- 控制台可查看来源健康、候选原文链接、筛选说明、费用、审计元数据，添加公开源、静音/恢复来源、暂停/恢复朋友分享、立即检查（仍受同一总闸、急停、预算与免打扰治理）。`,
 
   media: `【媒体、文档与文件柜（tool: media）】
 动作 action：

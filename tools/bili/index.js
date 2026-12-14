@@ -6,7 +6,7 @@ import { assertOutboundSafe, checkPermission } from '../../core/security/guards.
 import { safeFetch, safeFetchBuffer } from '../../core/security/safe-fetch.js';
 import { localDayKey } from '../../core/brain/usage-ledger.js';
 import { FOCUS_TOPICS, parseSearchItem, selectFocusPicks } from './focus-core.mjs';
-import { biliGet, biliPostForm, extractBvid, fetchBiliView, getWbiKeys, readBiliCredentials, signWbiParams } from './api.js';
+import { biliGet, biliGetWbi, biliPostForm, extractBvid, fetchBiliView, readBiliCredentials } from './api.js';
 import { buildSubtitleOutline, fetchAndCacheSubtitles, searchSubtitleBody } from './subtitles.js';
 import { buildBiliVideoIndex, queryBiliVideoIndex } from './video-index.js';
 import { listToday, localDay, patchItem, saveCover, upsertItem } from './watch-pool.mjs';
@@ -174,9 +174,7 @@ export function createBiliTool({ paths, getConfig, qqToolExec, memoryService, so
     if (act === 'search') {
       const q = String(args.query || args.q || '').trim();
       if (!q) throw new Error('search 需要提供 query');
-      const mixin = await getWbiKeys(cookie);
-      const qs = signWbiParams({ search_type: 'video', keyword: q, order: args.order || 'totalrank', page: Number(args.page) || 1 }, mixin);
-      const data = await biliGet(`https://api.bilibili.com/x/web-interface/wbi/search/type?${qs}`, { cookieHeader: cookie });
+      const data = await biliGetWbi('https://api.bilibili.com/x/web-interface/wbi/search/type', { search_type: 'video', keyword: q, order: args.order || 'totalrank', page: Number(args.page) || 1 }, { cookieHeader: cookie });
       const list = (data.result || []).slice(0, Math.min(20, Number(args.limit) || 8)).map((v) => ({
         bvid: v.bvid,
         aid: v.aid,
@@ -213,13 +211,11 @@ export function createBiliTool({ paths, getConfig, qqToolExec, memoryService, so
       if (cache.day === day && args.refresh !== true && Array.isArray(cache.picks) && cache.picks.length) {
         return cache;
       }
-      const mixin = await getWbiKeys(cookie);
       const candidates = [];
       for (const topic of FOCUS_TOPICS) {
         for (const kw of topic.queries.slice(0, 2)) {
           try {
-            const qs = signWbiParams({ search_type: 'video', keyword: kw, order: topic.order, page: 1 }, mixin);
-            const res = await biliGet(`https://api.bilibili.com/x/web-interface/wbi/search/type?${qs}`, { cookieHeader: cookie });
+            const res = await biliGetWbi('https://api.bilibili.com/x/web-interface/wbi/search/type', { search_type: 'video', keyword: kw, order: topic.order, page: 1 }, { cookieHeader: cookie });
             for (const raw of (res.result || []).slice(0, 8)) {
               const parsed = parseSearchItem(raw, topic);
               if (parsed) candidates.push(parsed);
@@ -470,10 +466,13 @@ export function createBiliTool({ paths, getConfig, qqToolExec, memoryService, so
     }
 
     if (act === 'comment_del') {
-      const dry = requireDryOrGo(args, { oid: args.oid, rpid: args.rpid });
+      const oid = String(args.oid ?? '').trim();
+      const rpid = String(args.rpid ?? '').trim();
+      if (!/^\d+$/.test(oid) || !/^\d+$/.test(rpid)) throw new Error('comment_del 需要合法的 oid 与 rpid（纯数字）');
+      const dry = requireDryOrGo(args, { oid, rpid });
       if (dry) return dry;
-      await biliPostForm('https://api.bilibili.com/x/v2/reply/del', { type: '1', oid: String(args.oid), rpid: String(args.rpid) }, { cookieHeader: cookie, csrf: creds?.bili_jct });
-      return { ok: true, deleted: args.rpid };
+      await biliPostForm('https://api.bilibili.com/x/v2/reply/del', { type: '1', oid, rpid }, { cookieHeader: cookie, csrf: creds?.bili_jct });
+      return { ok: true, deleted: rpid };
     }
 
     if (act === 'dynamic_list') {
@@ -509,22 +508,19 @@ export function createBiliTool({ paths, getConfig, qqToolExec, memoryService, so
         }
       }
       if (!cookie || !creds?.bili_jct) throw new Error('发动态需要登录 B站凭据');
-      const body = {
-        dyn_req: {
-          content: { contents: [{ raw_text: text, type: 1, biz_id: '' }] },
-          scene: 1,
-          meta: { app_meta: { from: 'create.dynamic.web', mobi_app: 'web' } },
+      // 统一走 biliPostForm：JSON 体、csrf 放 query，并复用风控重试与可读错误。
+      const res = await biliPostForm('https://api.bilibili.com/x/dynamic/feed/create/dyn', {}, {
+        cookieHeader: cookie,
+        csrf: creds.bili_jct,
+        jsonBody: {
+          dyn_req: {
+            content: { contents: [{ raw_text: text, type: 1, biz_id: '' }] },
+            scene: 1,
+            meta: { app_meta: { from: 'create.dynamic.web', mobi_app: 'web' } },
+          },
         },
-      };
-      const res = await fetch(`https://api.bilibili.com/x/dynamic/feed/create/dyn?csrf=${encodeURIComponent(creds.bili_jct)}`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', cookie, 'user-agent': 'Mozilla/5.0' },
-        body: JSON.stringify(body),
-        signal: AbortSignal.timeout(15000),
       });
-      const json = await res.json();
-      if (json.code !== 0) throw new Error(`发动态失败(${json.code}): ${json.message || '未知错误'}`);
-      const dynId = json.data?.dyn_id_str || json.data?.dyn_id || '';
+      const dynId = res?.dyn_id_str || res?.dyn_id || '';
       const dyn = readJson(stateFiles.dynamics, { items: [] });
       dyn.items.unshift({ id: dynId, kind: args.kind || act, bvid: args.bvid || '', text, at: Date.now() });
       atomicWriteJson(stateFiles.dynamics, { items: dyn.items.slice(0, 100) });

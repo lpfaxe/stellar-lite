@@ -26,7 +26,8 @@ export async function handleMemoryRoutes({ req, res, url, app, auth }) {
 
   if (url.pathname === '/api/memory/topic' && req.method === 'GET') {
     const id = url.searchParams.get('id') || '';
-    const t = memoryService.readTopic(id, { full: true, maxChars: 8000 });
+    const ownerId = url.searchParams.get('ownerId') || '';
+    const t = memoryService.readTopic(id, { full: true, maxChars: 8000, ownerId });
     if (!t) return sendJson(res, 404, { ok: false, message: '未找到话题' });
     return sendJson(res, 200, { ok: true, topic: t });
   }
@@ -195,7 +196,7 @@ export async function handleMemoryRoutes({ req, res, url, app, auth }) {
   if (url.pathname === '/api/memory/profiles/run' && req.method === 'POST') {
     if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
     const r = await memoryService.runMaintenance({ runProfileJob: true, ask: app.askDream });
-    return sendJson(res, 200, r);
+    return sendJson(res, r?.ok === false ? 409 : 200, r);
   }
 
   if (url.pathname === '/api/memory/zones' && req.method === 'GET') {
@@ -206,19 +207,29 @@ export async function handleMemoryRoutes({ req, res, url, app, auth }) {
   if (url.pathname === '/api/memory/maintenance' && req.method === 'POST') {
     if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
     const r = await memoryService.runMaintenance();
-    return sendJson(res, 200, r);
+    return sendJson(res, r?.ok === false ? 409 : 200, r);
   }
 
   if (url.pathname === '/api/memory/dream' && req.method === 'POST') {
     if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
     const r = await memoryService.runMaintenance({ runDreamJob: true, runReviewJob: true, force: true, ask: app.askDream });
-    return sendJson(res, 200, r);
+    return sendJson(res, r?.ok === false ? 409 : 200, r);
   }
 
   if (url.pathname === '/api/memory/review' && req.method === 'POST') {
     if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
     const r = await memoryService.runMaintenance({ runReviewJob: true, force: true, ask: app.askDream });
-    return sendJson(res, 200, r);
+    return sendJson(res, r?.ok === false ? 409 : 200, r);
+  }
+
+  if (url.pathname === '/api/memory/suppress' && req.method === 'POST') {
+    if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
+    const body = await readJsonBody(req);
+    const id = String(body.id || '').trim();
+    if (!id) return sendJson(res, 400, { ok: false, message: '缺少记忆 id' });
+    const refType = body.refType === 'scene' || id.startsWith('sc_') ? 'scene' : 'topic';
+    const r = memoryService.setSuppressed({ refType, id, suppressed: body.suppressed !== false });
+    return sendJson(res, r?.ok === false ? 400 : 200, r);
   }
 
   if (url.pathname === '/api/notepad/list' && req.method === 'GET') {

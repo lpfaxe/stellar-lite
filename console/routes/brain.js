@@ -213,6 +213,8 @@ export async function handleBrainRoutes({ req, res, url, app, auth }) {
       audience: 'owner',
       isOwner: true,
       trusted: true,
+      // 此接口只供主人控制台直接对话（独立沙箱或主人私聊视角），不属于后台任务。
+      ownerChat: true,
       eventType: 'console:chat',
       eventSummary: message,
       queryText: message,

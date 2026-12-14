@@ -19,7 +19,7 @@ function fmtHm(mins) {
 }
 
 export class LiteScheduler {
-  constructor({ paths, getConfig, eventBus, outbox, onebot, memoryService, inboxStore = null, biliTool, rssStore, askDream, mind = null, logger }) {
+  constructor({ paths, getConfig, eventBus, outbox, onebot, memoryService, inboxStore = null, biliTool, rssStore, askDream, mind = null, logger, governor = null }) {
     this.paths = paths;
     this.getConfig = getConfig;
     this.eventBus = eventBus;
@@ -32,6 +32,7 @@ export class LiteScheduler {
     this.askDream = askDream || null;
     this.mind = mind || null;
     this.logger = logger;
+    this.governor = governor;
     this.planFile = path.join(paths.stateDir, 'daily-plan.json');
     this.todosFile = path.join(paths.stateDir, 'todos.json');
     this.commentCursorFile = path.join(paths.biliDir, 'comment-watch-cursor.json');
@@ -39,6 +40,7 @@ export class LiteScheduler {
     this.timer = null;
     this.lastTripleDay = '';
     this.lastMaintAt = 0;
+    this.lastRealtimeConsolidateAt = 0;
     this.lastDreamDay = '';
     this.lastProfileDay = '';
     this.pendingDream = false;
@@ -191,6 +193,7 @@ export class LiteScheduler {
           audience: 'owner',
           isOwner: true,
           trusted: true,
+          executionSource: 'scheduled',
           eventType: 'bili:comment_reply',
           eventSummary: `B站收到 ${fresh.length} 条新评论回复，首条来自「${fresh[0]?.user?.nickname || '网友'}」：${String(fresh[0]?.item?.source_content || '').slice(0, 100)}。请调用 bili(action="comment_digest") 决定是否回复。`,
           queryText: 'B站评论回复',
@@ -351,6 +354,7 @@ export class LiteScheduler {
       audience: 'public',
       isOwner: false,
       trusted: false,
+      executionSource: 'scheduled',
       inboxTriage: true,
       inboxIds: claimed.map((c) => c.id),
       eventType: 'inbox:triage',
@@ -380,8 +384,9 @@ export class LiteScheduler {
     this.ticking = true;
     try {
       const cfg = this.getConfig();
-      await this.outbox.flush({ onebot: this.onebot, getConfig: this.getConfig });
-
+      // 急停优先于补发队列：停止状态下不能先把 outbox 里的旧消息刷到外部。
+      if (this.eventBus.isStopped()) return { ok: true, stopped: true };
+      await this.outbox.flush({ onebot: this.onebot, getConfig: this.getConfig, governor: this.governor });
       if (this.eventBus.isStopped()) return { ok: true, stopped: true };
 
       const d = new Date(now);
@@ -406,6 +411,7 @@ export class LiteScheduler {
               audience: 'owner',
               isOwner: true,
               trusted: true,
+              executionSource: 'scheduled',
               eventType: 'bili:clock',
               eventSummary: `B站生物钟到点（${slot.time}）：按需调用 bili(action="status") 查看今日进度与 focus/feed，浏览感兴趣的内容并按状态决定是否评论、发动态或写日记。`,
               queryText: 'B站生物钟',
@@ -473,6 +479,7 @@ export class LiteScheduler {
               audience: 'owner',
               isOwner: true,
               trusted: true,
+              executionSource: 'scheduled',
               eventType: 'rss:new_items',
               eventSummary: `RSS 订阅有 ${res.newCount} 条新更新，可整理要点通过 qq 分享给主人：\n${preview}`,
               queryText: 'RSS 订阅更新',
@@ -494,7 +501,13 @@ export class LiteScheduler {
             const sdata = JSON.parse(fs.readFileSync(scoresFile, 'utf8'));
             const todayScores = (sdata.days?.[today] || []).slice().sort((a, b) => (b.score || 0) - (a.score || 0));
             if (todayScores[0]?.bvid && this.biliTool) {
-              await this.biliTool({ action: 'triple', bvid: todayScores[0].bvid, go: true }, { isOwner: true, trusted: true });
+              const tripleArgs = { action: 'triple', bvid: todayScores[0].bvid, go: true };
+              const tripleCtx = { isOwner: true, trusted: true, executionSource: 'scheduled', sessionKey: 'bili:main', conversationKey: 'bili:main' };
+              if (this.governor && typeof this.governor.invoke === 'function') {
+                await this.governor.invoke('bili', tripleArgs, tripleCtx, (a, c) => this.biliTool(a, c));
+              } else {
+                await this.biliTool(tripleArgs, tripleCtx);
+              }
             }
           }
           this.lastTripleDay = today;
@@ -553,6 +566,7 @@ export class LiteScheduler {
                   audience: destKey.startsWith('group:') ? 'group' : (targetIsOwner ? 'owner' : 'private'),
                   isOwner: targetIsOwner,
                   trusted: true,
+                  executionSource: 'scheduled',
                   eventType: 'todo:due',
                   eventSummary: `待办到点提醒：${item.text}（请通过 qq 或控制台确认并调用 qq(action="todo", actionMode="done", id="${item.id}")）`,
                   queryText: item.text,
@@ -627,6 +641,13 @@ export class LiteScheduler {
             this.maintNextRetryAt = 0;
           }
           delete this.lastErrors.memoryMaint;
+          if (!shouldDreamNow && modelAllowed && cfg.memory?.realtimeConsolidate?.enabled !== false && now - this.lastRealtimeConsolidateAt >= 30 * 60_000) {
+            const rtDue = this.memoryService.shouldRealtimeConsolidate?.({ now });
+            if (rtDue?.due) {
+              this.lastRealtimeConsolidateAt = now;
+              await this.memoryService.runRealtimeConsolidate({ ask: this.askDream, now });
+            }
+          }
         } catch (err) {
           const msg = err?.message ?? String(err);
           if (shouldDreamNow) this.pendingDream = true;

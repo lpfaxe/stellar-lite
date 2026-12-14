@@ -47,7 +47,15 @@ CREATE TABLE IF NOT EXISTS topic (
   subject_id TEXT NOT NULL DEFAULT '',
   -- 标题来源：auto=切分机械标题，dream=做梦整理，manual=人改（永不自动覆盖）
   title_source TEXT NOT NULL DEFAULT 'auto',
-  dreamed_at INTEGER NOT NULL DEFAULT 0
+  dreamed_at INTEGER NOT NULL DEFAULT 0,
+  -- v8（Memory v2）：话题活跃度、试用期/冷存/覆盖生命周期、软屏蔽与引用统计
+  activation REAL NOT NULL DEFAULT 0.70,
+  life_state TEXT NOT NULL DEFAULT 'probation',
+  superseded_by TEXT NOT NULL DEFAULT '',
+  suppressed INTEGER NOT NULL DEFAULT 0,
+  hit_count INTEGER NOT NULL DEFAULT 0,
+  last_hit_at INTEGER NOT NULL DEFAULT 0,
+  audit_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_topic_cat ON topic(owner_id, tier, ended_at DESC);
 CREATE INDEX IF NOT EXISTS idx_topic_day ON topic(day_key, tier);
@@ -153,6 +161,19 @@ END;
 CREATE TRIGGER IF NOT EXISTS search_doc_au AFTER UPDATE ON search_doc BEGIN
   INSERT INTO search_fts(search_fts, rowid, body) VALUES('delete', old.id, old.body);
   INSERT INTO search_fts(rowid, body) VALUES (new.id, new.body);
+END;
+
+-- ⑦b 中文 2-gram 倒排索引（v8）：消灭 LIKE '%xx%' 全表扫描，支持 O(log N) BM25 检索
+CREATE VIRTUAL TABLE IF NOT EXISTS search_bigram_fts USING fts5(bigrams, content='search_doc', content_rowid='id', tokenize='unicode61');
+CREATE TRIGGER IF NOT EXISTS search_doc_bigram_ai AFTER INSERT ON search_doc BEGIN
+  INSERT INTO search_bigram_fts(rowid, bigrams) VALUES (new.id, new.bigrams);
+END;
+CREATE TRIGGER IF NOT EXISTS search_doc_bigram_ad AFTER DELETE ON search_doc BEGIN
+  INSERT INTO search_bigram_fts(search_bigram_fts, rowid, bigrams) VALUES('delete', old.id, old.bigrams);
+END;
+CREATE TRIGGER IF NOT EXISTS search_doc_bigram_au AFTER UPDATE ON search_doc BEGIN
+  INSERT INTO search_bigram_fts(search_bigram_fts, rowid, bigrams) VALUES('delete', old.id, old.bigrams);
+  INSERT INTO search_bigram_fts(rowid, bigrams) VALUES (new.id, new.bigrams);
 END;
 
 -- ⑧ 任务台账（后台任务幂等 + 可观测）
@@ -304,6 +325,10 @@ CREATE TABLE IF NOT EXISTS memory_scene (
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
   updated_by TEXT NOT NULL DEFAULT 'manual',
+  -- v8（Memory v2）：试用期/冷存/覆盖生命周期与软屏蔽
+  life_state TEXT NOT NULL DEFAULT 'probation',
+  superseded_by TEXT NOT NULL DEFAULT '',
+  suppressed INTEGER NOT NULL DEFAULT 0,
   UNIQUE(region_id, subject_id, kind, title)
 );
 CREATE INDEX IF NOT EXISTS idx_scene_region ON memory_scene(region_id, status, updated_at DESC);
@@ -348,7 +373,11 @@ CREATE TABLE IF NOT EXISTS memory_retrieval_log (
   source TEXT NOT NULL DEFAULT 'wake',
   used INTEGER NOT NULL DEFAULT 0,
   credit REAL NOT NULL DEFAULT 0,
-  at INTEGER NOT NULL
+  at INTEGER NOT NULL,
+  -- v8（Memory v2）：统一记录话题级与情景级引用回写及信号来源
+  ref_type TEXT NOT NULL DEFAULT 'scene',
+  ref_id TEXT NOT NULL DEFAULT '',
+  credit_source TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_rlog_at ON memory_retrieval_log(at DESC);
 CREATE INDEX IF NOT EXISTS idx_rlog_scene ON memory_retrieval_log(scene_id, at DESC);

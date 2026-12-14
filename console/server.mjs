@@ -9,8 +9,11 @@ import { handleOpsRoutes } from './routes/ops.js';
 import { handleAccessRoutes } from './routes/access.js';
 import { handleTownRoutes } from './routes/town.js';
 import { handleMediaRoutes } from './routes/media.js';
+import { handleArtifactsRoutes } from './routes/artifacts.js';
 import { handleInboxRoutes } from './routes/inbox.js';
 import { handleNotesRoutes } from './routes/notes.js';
+import { handleWorkRoutes } from './routes/work.js';
+import { handleInitiativeRoutes } from './routes/initiative.js';
 
 export function startConsoleServer(app, { portOverride = null, hostOverride = null } = {}) {
   const cfg = app.getConfig();
@@ -81,6 +84,9 @@ export function startConsoleServer(app, { portOverride = null, hostOverride = nu
         if (await handleAccessRoutes(ctx) || res.headersSent) return undefined;
         if (await handleTownRoutes(ctx) || res.headersSent) return undefined;
         if (await handleMediaRoutes(ctx) || res.headersSent) return undefined;
+        if (await handleArtifactsRoutes(ctx) || res.headersSent) return undefined;
+        if (await handleWorkRoutes(ctx) || res.headersSent) return undefined;
+        if (await handleInitiativeRoutes(ctx) || res.headersSent) return undefined;
         if (await handleInboxRoutes(ctx) || res.headersSent) return undefined;
         if (await handleNotesRoutes(ctx) || res.headersSent) return undefined;
         return sendJson(res, 404, { ok: false, message: `未知接口：${url.pathname}` });

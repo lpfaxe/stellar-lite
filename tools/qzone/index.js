@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { atomicWriteJson } from '../../core/config.js';
 import { assertOutboundSafe, assertPathInside } from '../../core/security/guards.js';
 import { safeFetchBuffer } from '../../core/security/safe-fetch.js';
@@ -56,19 +56,77 @@ function isVisionMime(mime) {
 }
 
 // m.qpic.cn 默认给 AVIF（模型不接受），用本机 ffmpeg 转成 JPEG，顺便缩到 1600px 内。
-function convertToJpeg(buf) {
-  try {
-    const r = spawnSync('ffmpeg', [
+// 必须异步：转码一次要几百毫秒，同步会卡住整个机器人进程（含 QQ 心跳与其它会话）。
+const FFMPEG_CONCURRENCY = 2;
+const FFMPEG_MAX_OUTPUT = 24 * 1024 * 1024;
+let ffmpegActive = 0;
+const ffmpegWaiters = [];
+
+function acquireFfmpegSlot() {
+  return new Promise((resolve) => {
+    if (ffmpegActive < FFMPEG_CONCURRENCY) {
+      ffmpegActive += 1;
+      resolve();
+    } else {
+      ffmpegWaiters.push(resolve);
+    }
+  });
+}
+
+function releaseFfmpegSlot() {
+  const next = ffmpegWaiters.shift();
+  if (next) next();
+  else ffmpegActive = Math.max(0, ffmpegActive - 1);
+}
+
+export async function convertToJpeg(buf, { bin = 'ffmpeg', prefixArgs = [], timeoutMs = 20000, maxBytes = FFMPEG_MAX_OUTPUT } = {}) {
+  await acquireFfmpegSlot();
+  return new Promise((resolve) => {
+    let settled = false;
+    let child = null;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      releaseFfmpegSlot();
+      resolve(value);
+    };
+    const timer = setTimeout(() => {
+      try { child?.kill('SIGKILL'); } catch {}
+      finish(null);
+    }, Math.max(1000, Number(timeoutMs) || 20000));
+    const args = [
+      ...(Array.isArray(prefixArgs) ? prefixArgs : []),
       '-hide_banner', '-loglevel', 'error',
       '-i', 'pipe:0',
       '-frames:v', '1',
       '-vf', "scale='min(1600,iw)':-2",
       '-f', 'image2pipe', '-vcodec', 'mjpeg',
       'pipe:1',
-    ], { input: buf, maxBuffer: 24 * 1024 * 1024, timeout: 20000, windowsHide: true });
-    if (r.status === 0 && r.stdout && r.stdout.length > 128) return r.stdout;
-  } catch {}
-  return null;
+    ];
+    try {
+      child = spawn(bin, args, { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
+    } catch {
+      finish(null);
+      return;
+    }
+    const chunks = [];
+    let size = 0;
+    child.stdout.on('data', (chunk) => {
+      if (settled) return;
+      size += chunk.length;
+      if (size > maxBytes) {
+        try { child.kill('SIGKILL'); } catch {}
+        finish(null);
+        return;
+      }
+      chunks.push(chunk);
+    });
+    child.on('error', () => finish(null));
+    child.on('close', (code) => finish(code === 0 && size > 128 ? Buffer.concat(chunks) : null));
+    child.stdin.on('error', () => {});
+    try { child.stdin.end(buf); } catch { finish(null); }
+  });
 }
 
 export function parseQzoneCardRef({ url = '', tid = '', uin = '' } = {}) {
@@ -293,7 +351,7 @@ export function createQzoneTool({ paths, getConfig, onebot, memoryService, appro
         if (isVisionMime(mime)) {
           out.push({ mime, base64: dl.buffer.toString('base64'), label: labelPrefix });
         } else {
-          const jpeg = convertToJpeg(dl.buffer);
+          const jpeg = await convertToJpeg(dl.buffer);
           if (jpeg) out.push({ mime: 'image/jpeg', base64: jpeg.toString('base64'), label: labelPrefix });
         }
       } catch {}
