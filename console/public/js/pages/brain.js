@@ -1,7 +1,8 @@
 import { api } from '../api.js';
 import { esc, fmtBytes, fmtTime, toast } from '../ui.js';
 
-export async function renderBrain(host, { refreshStatusBar }) {
+export async function renderBrain(host, pageCtx = {}) {
+  const { refreshStatusBar } = pageCtx;
   const [ctx, persona, safety, cfgRes, tracesRes, charsRes, sessRes] = await Promise.all([
     api.get('/api/brain/context?sessionKey=owner:private'),
     api.get('/api/brain/persona'),
@@ -17,15 +18,12 @@ export async function renderBrain(host, { refreshStatusBar }) {
   const traces = tracesRes.traces || [];
   const characters = charsRes.characters || [];
   const sessions = sessRes.sessions || [];
-  const toolNames = Object.keys(enabledTools).length
-    ? Object.keys(enabledTools)
-    : ['tool_help', 'tool_use', 'qq', 'bili', 'qzone', 'memory', 'notepad', 'media', 'web', 'town', 'rss'];
 
   host.innerHTML = `
     <section class="card">
       <div class="card-head">
-        <h3>角色切换与新建（当前：${esc(charsRes.current || 'cetus')}）</h3>
-        <span class="muted">切换角色会同时切换其专属 persona.md 与独立 memory.db</span>
+        <h3>当前实例内切换角色卡（当前：${esc(charsRes.current || 'deepseek')}）</h3>
+        <span class="muted">${esc(charsRes.multiInstanceHint || '仅切换当前实例的 persona.md 与 memory.db；多 AI 并行防串台请使用「多角色管理」独立实例')}</span>
       </div>
       <div class="row" style="margin-bottom:10px">
         <select id="charSelect" style="max-width:260px">
@@ -121,7 +119,7 @@ export async function renderBrain(host, { refreshStatusBar }) {
           <div class="field-stack"><label>Max Tool Rounds</label><input id="mMaxRounds" type="number" min="1" max="20" value="${esc(cfg.model?.maxToolRounds ?? 10)}"></div>
           <div class="field-stack"><label>请求超时（ms）</label><input id="mTimeout" type="number" step="1000" value="${esc(cfg.model?.timeoutMs ?? 90000)}"></div>
           <div class="field-stack"><label>轻记忆索引上限（字符）</label><input id="mMemChars" type="number" step="50" value="${esc(cfg.context?.memoryIndexMaxChars ?? 600)}"></div>
-          <div class="field-stack"><label>水桶压缩阈值（高/低水位）</label><div class="row"><input id="mHighWater" type="number" value="${esc(cfg.context?.highWaterMsgs ?? 40)}" style="max-width:90px"><input id="mLowWater" type="number" value="${esc(cfg.context?.lowWaterMsgs ?? 14)}" style="max-width:90px"></div></div>
+          <div class="field-stack"><label>上下文压缩阈值（估算 token，整次请求；达标后压到约 60%）</label><input id="mCompactThreshold" type="number" min="2000" step="1000" value="${esc(cfg.context?.compactThresholdTokens ?? 40000)}"></div>
         </div>
         <div class="grid-3" style="margin:10px 0 12px">
           ${Object.entries(enabledTools).map(([k, v]) => `
@@ -155,15 +153,9 @@ export async function renderBrain(host, { refreshStatusBar }) {
           <button id="chatSend" class="btn sm" style="flex-shrink:0">发送测试</button>
         </div>
 
-        <div class="card-head" style="margin-top:8px"><h3>5. 10 网关工具直调调试台（主人权限）</h3></div>
-        <div class="row" style="margin-bottom:8px">
-          <select id="toolExecName" style="max-width:150px">
-            ${toolNames.map((t) => `<option value="${esc(t)}">${esc(t)}</option>`).join('')}
-          </select>
-          <input id="toolExecArgs" value='{"action":"regions"}' placeholder='JSON 参数，如 {"action":"status"}'>
-          <button id="toolExecBtn" class="btn sm" style="flex-shrink:0">执行</button>
-        </div>
-        <pre id="toolExecOut" class="preview" style="max-height:170px">等待执行…</pre>
+        <div class="card-head" style="margin-top:8px"><h3>5. 工具调用与调试入口</h3></div>
+        <p class="muted">这里不再提供重复的工具执行表单或直调监听。工具启用状态仍可在上方第 3 节查看；实际调用、调试与调用记录统一到工具中心，沿用原有权限与服务端的单一处理逻辑，避免两套入口。</p>
+        <div class="row" style="margin-bottom:8px"><button id="openToolsCenter" type="button" class="btn sm" data-open-page="tools">前往工具中心</button></div>
       </div>
     </section>
 
@@ -194,11 +186,15 @@ export async function renderBrain(host, { refreshStatusBar }) {
       <div class="list" id="traceList">
         ${traces.length ? traces.map((t) => {
           const hitPct = Math.round((t.cacheHitRate || 0) * 100);
+          const d = t.qqTextDelivery;
+          const timing = Number.isFinite(d?.beforeQueueMs) ? ` · 入队前 ${d.beforeQueueMs}ms · 排队 ${d.queueMs}ms · 首条正文回执 ${d.firstReceiptMs == null ? "暂无" : d.firstReceiptMs + "ms"}` : "";
+          const label = d && ({confirmed:'已获发送回执',partial:'部分有回执',queued:'发送时已入队',unconfirmed:'发送未确认',no_attempt:'无文字发送记录'})[d.state];
           const toolsSummary = (t.tools || []).map((x) => `${x.tool}.${x.action || '-'} (${x.resultChars}字/${x.durationMs}ms)`).join(' · ') || '无工具调用';
           return `
             <div class="list-item" style="align-items:flex-start">
               <div style="flex:1;min-width:0">
                 <div><b>${esc(t.sessionKey)}</b> <span class="tag">${esc(t.eventType)}</span> <span class="tag">${esc(t.model)}</span> <small class="muted">${fmtTime(t.at)}</small></div>
+                ${label ? `<div class="tag">本会话 QQ 文字 · ${d.duringMedia ? "媒体处理中插话 · " : ""}${esc(label)} · 回执 ${esc(String(d.receipts))}/${esc(String(d.expected))} · 入队 ${esc(String(d.queued))} · 自动补发 ${esc(String(d.automatic))}${esc(timing)}</div>` : ''}
                 <div class="muted" style="margin-top:4px">缓存命中 <b>${hitPct}%</b>（命中 ${esc(t.totalUsage?.cacheHit || 0)} / 未命中 ${esc(t.totalUsage?.cacheMiss || 0)} / 输出 ${esc(t.totalUsage?.output || 0)}） · 共 ${esc((t.rounds || []).length)} 轮</div>
                 <div class="muted" style="margin-top:3px">工具链路：${esc(toolsSummary)}${t.heaviestTool ? ` ｜ 最占字数：${esc(t.heaviestTool.tool)} (${esc(t.heaviestTool.chars)}字)` : ''}</div>
               </div>
@@ -215,7 +211,7 @@ export async function renderBrain(host, { refreshStatusBar }) {
       await api.post('/api/brain/characters/switch', { characterId });
       toast(`已切换到角色：${characterId}`);
       await refreshStatusBar();
-      await renderBrain(host, { refreshStatusBar });
+      await renderBrain(host, pageCtx);
     } catch (err) { toast(err.message, true); }
   });
 
@@ -226,7 +222,7 @@ export async function renderBrain(host, { refreshStatusBar }) {
       await api.post('/api/brain/characters/switch', { characterId, selfName });
       toast(`已创建并切换到角色：${characterId}`);
       await refreshStatusBar();
-      await renderBrain(host, { refreshStatusBar });
+      await renderBrain(host, pageCtx);
     } catch (err) { toast(err.message, true); }
   });
 
@@ -268,8 +264,7 @@ export async function renderBrain(host, { refreshStatusBar }) {
         },
         context: {
           memoryIndexMaxChars: Number(document.getElementById('mMemChars').value) || 600,
-          highWaterMsgs: Number(document.getElementById('mHighWater').value) || 40,
-          lowWaterMsgs: Number(document.getElementById('mLowWater').value) || 14,
+          compactThresholdTokens: Math.max(2000, Number(document.getElementById('mCompactThreshold').value) || 40000),
         },
         budget: { dailyCny: Number(document.getElementById('mDailyCny').value) || 15 },
         tools: { enabled: toolsEnabled },
@@ -323,19 +318,8 @@ export async function renderBrain(host, { refreshStatusBar }) {
     toast(`已清空 ${sessionKey} 会话历史`);
   });
 
-  document.getElementById('toolExecBtn')?.addEventListener('click', async () => {
-    const out = document.getElementById('toolExecOut');
-    try {
-      const tool = document.getElementById('toolExecName').value;
-      const argsText = document.getElementById('toolExecArgs').value.trim() || '{}';
-      const args = JSON.parse(argsText);
-      out.textContent = '执行中…';
-      const r = await api.post('/api/brain/tool-exec', { tool, args });
-      out.textContent = JSON.stringify(r, null, 2);
-    } catch (err) {
-      out.textContent = `错误：${err.message}`;
-      toast(err.message, true);
-    }
+  host.querySelector('#openToolsCenter')?.addEventListener('click', () => {
+    if (typeof pageCtx.openPage === 'function') pageCtx.openPage('tools');
   });
 
   host.querySelectorAll('.js-sess-view').forEach((btn) => {
@@ -352,11 +336,11 @@ export async function renderBrain(host, { refreshStatusBar }) {
       if (!confirm(`确定清空会话 ${btn.dataset.key} 的上下文历史？`)) return;
       await api.post('/api/brain/sessions/reset', { sessionKey: btn.dataset.key });
       toast(`已清空 ${btn.dataset.key}`);
-      await renderBrain(host, { refreshStatusBar });
+      await renderBrain(host, pageCtx);
     });
   });
 
   document.getElementById('refreshTraces')?.addEventListener('click', async () => {
-    await renderBrain(host, { refreshStatusBar });
+    await renderBrain(host, pageCtx);
   });
 }

@@ -15,3 +15,25 @@ undefined/
 _probe*
 _argtest*
 docs/_probe_write.md
+data-vela/
+[[]object Object]/
+__pycache__/
+*.pyc
+reports/
+
+# Private runtime configuration and generated material.
+/local-instances.json
+/local-plans.json
+*.sqlite
+*.sqlite3
+*.db
+*.db-wal
+*.db-shm
+*.pem
+*.key
+*.pfx
+*.zip
+*.bak
+*.png.tmp
+
+.venv-test/

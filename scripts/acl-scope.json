@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "description": "Default Windows DACL scope for registered role data homes and their dedicated common parent. Add exact paths of any sensitive local or migration backups to targets in a private scope file; never target shared roots or ancestors. This public template does not enumerate any deployment-specific backup inventory.",
+  "registry": "..\\local-instances.json",
+  "includeRegistryRoles": true,
+  "includeDataParent": true,
+  "targets": []
+}

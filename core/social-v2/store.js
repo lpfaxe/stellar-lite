@@ -3,6 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { atomicWriteJson } from '../config.js';
 import { normalizeClosureRecord } from './conversation-closure.js';
+import { toPublicCard } from '../qq/share-card.js';
 
 export function defaultWakeConfig() {
   return {
@@ -126,8 +127,18 @@ export class SocialV2Store {
     return Object.values(this.data.conversations);
   }
 
+  hasInbound(key,msg) {
+    const id=String(msg?.messageId||'');
+    const st=this.data.conversations[key];
+    return Boolean(id&&!msg?.isPoke&&st?.recentMessages?.some(x=>x.messageId===id&&x.userId===String(msg.userId||'')&&!x.isSelf));
+  }
+
   appendInbound(key, msg = {}) {
     const st = this.get(key);
+    if(this.hasInbound(key,msg)){
+      const item=st.recentMessages.find(x=>x.messageId===String(msg.messageId)&&x.userId===String(msg.userId||'')&&!x.isSelf);
+      return {st,item,duplicate:true};
+    }
     const seq = st.nextSeq++;
     const item = {
       seq,
@@ -147,8 +158,10 @@ export class SocialV2Store {
       hasMedia: Boolean(msg.hasMedia),
       images: Array.isArray(msg.images) ? msg.images.slice(0, 6) : [],
       files: Array.isArray(msg.files) ? msg.files.slice(0, 6) : [],
+      videoAttachmentRefs: Array.isArray(msg.videoAttachmentRefs) ? msg.videoAttachmentRefs.slice(0, 6).map((v) => ({ ref: String(v?.ref || '').slice(0, 80), name: String(v?.name || '').slice(0, 120), size: Math.max(0, Number(v?.size) || 0) })).filter((v) => /^vfile:[0-9a-f]{16,80}$/i.test(v.ref)) : [],
       records: Array.isArray(msg.records) ? msg.records.slice(0, 4) : [],
       forwardIds: Array.isArray(msg.forwardIds) ? msg.forwardIds.slice(0, 10) : [],
+      cards: Array.isArray(msg.cards) ? msg.cards.slice(0, 8).map((c) => toPublicCard(c)).filter(Boolean) : [],
     };
     st.recentMessages.push(item);
     if (st.recentMessages.length > 60) st.recentMessages = st.recentMessages.slice(-60);

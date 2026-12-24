@@ -29,7 +29,7 @@ const OWNER_PATCH_KEYS = ['nextStep', 'nextCheckAt', 'priority', 'maxRoundsPerRu
 function oneLine(value, max = 300) { return String(value == null ? '' : value).replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max); }
 
 // 该网关不含 accept：主人验收只能由控制台宿主路由直接调用台账；模型不能替主人点验收。
-export function createWorkTool({ ledger, runner = null, getConfig = () => ({}), now = () => Date.now() } = {}) {
+export function createWorkTool({ ledger, runner = null, delegationService = null, getConfig = () => ({}), now = () => Date.now() } = {}) {
   if (!ledger) throw new WorkError('work 工具需要工作台账', 'work_config_error');
   const tool = async function workTool(args = {}, ctx = {} ) {
     const act = String(args?.action || '').trim().toLowerCase();
@@ -44,14 +44,37 @@ export function createWorkTool({ ledger, runner = null, getConfig = () => ({}), 
       const enabled = getConfig()?.work?.enabled === true;
       return { ok: true, action: 'status', counts: ledger.counts(), nextDue: ledger.nextDue(now()), running: Boolean(runner?.busy), lastTick: runner?.lastTickSummary || null, enabled, config: { enabled } };
     }
-    if (act === 'list') return { ok: true, action: 'list', items: ledger.list({ status: oneLine(args.status, 40), limit: args.limit }), counts: ledger.counts() };
+    if (act === 'list') {
+      const items = ledger.list({ status: oneLine(args.status, 40), limit: args.limit });
+      const delegations = delegationService?.listSafeByWorkItems?.(items.map((x) => x.id)) || {};
+      return { ok: true, action: 'list', items, counts: ledger.counts(), ...(Object.keys(delegations).length ? { delegations } : {}) };
+    }
     if (act === 'get') {
       const id = oneLine(args.id, 120); if (!id) throw new WorkError('work get 需要 id', 'work_invalid_input');
       const item = ledger.get(id);
-      return { ok: true, action: 'get', item, runs: ledger.listRuns(id, 20), audit: ledger.auditTrail(id, 50) };
+      const delegation = delegationService?.getSafeByWorkItem?.(id) || null;
+      return { ok: true, action: 'get', item, runs: ledger.listRuns(id, 20), audit: ledger.auditTrail(id, 50), ...(delegation ? { delegation } : {}) };
     }
     if (act === 'create') {
-      const item = ledger.create({ title: args.title, sourceText: args.sourceText, acceptanceCriteria: args.acceptanceCriteria, autoFollowUp: args.autoFollowUp === true, nextCheckAt: args.nextCheckAt, nextStep: args.nextStep, priority: args.priority, maxRoundsPerRun: args.maxRoundsPerRun, timeBudgetMs: args.timeBudgetMs, maxCostPerRunCny: args.maxCostPerRunCny, sourceChannel: oneLine(args.sourceChannel, 40) || 'owner_console' });
+      const forbiddenRecipientKeys = ['target', 'to', 'recipient', 'ownerQQ', 'targetOwnerQQ', 'conversationKey', 'targetConversationKey'];
+      if (forbiddenRecipientKeys.some((k) => Object.prototype.hasOwnProperty.call(args, k))) {
+        throw new WorkError('工作项不允许通过工具参数指定收件人或目标会话', 'work_recipient_forbidden');
+      }
+      if (delegationService && ctx?.isOwner === true && String(ctx?.conversationKey || '').startsWith('private:')) {
+        const cfg = getConfig() || {};
+        if (cfg?.work?.delegation?.enabled === true && delegationService.isEnabled?.() !== false) {
+          const existingDlg = delegationService.findActiveByScope?.({
+            roleId: String(cfg.characterId || cfg.role || 'default'),
+            ownerQQ: String(cfg.ownerQQ || ''),
+            conversationKey: String(ctx.conversationKey),
+            sourceMessageId: String(ctx.requestMessageId || ''),
+          });
+          if (existingDlg) {
+            return { ok: true, action: 'create', reused: true, delegationId: existingDlg.delegationId, item: ledger.get(existingDlg.workItemId) };
+          }
+        }
+      }
+      const item = ledger.create({ title: args.title, sourceText: args.sourceText, acceptanceCriteria: args.acceptanceCriteria, autoFollowUp: args.autoFollowUp === true, nextCheckAt: args.nextCheckAt, nextStep: args.nextStep, priority: args.priority, maxRoundsPerRun: args.maxRoundsPerRun, timeBudgetMs: args.timeBudgetMs, maxCostPerRunCny: args.maxCostPerRunCny, sourceChannel: 'owner_console' });
       return { ok: true, action: 'create', item };
     }
     if (act === 'update') {
@@ -64,8 +87,10 @@ export function createWorkTool({ ledger, runner = null, getConfig = () => ({}), 
     if (act === 'pause' || act === 'resume' || act === 'cancel') {
       const id = oneLine(args.id, 120); if (!id) throw new WorkError('work ' + act + ' 需要 id', 'work_invalid_input');
       const target = act === 'pause' ? 'paused' : act === 'resume' ? 'open' : 'cancelled';
-      const item = ledger.setStatusByOwner(id, target, { by: 'owner_tool', note: oneLine(args.note, 500) });
-      return { ok: true, action: act, item };
+      const note = oneLine(args.note, 500);
+      const item = ledger.setStatusByOwner(id, target, { by: 'owner_tool', note });
+      const delegation = delegationService?.syncWorkItemStatus?.(item.id, item.status, { by: 'owner_tool', reason: note }) || null;
+      return { ok: true, action: act, item, ...(delegation ? { delegation } : {}) };
     }
     if (act === 'accept') throw new WorkError('主人验收必须经控制台工作项的明确验收操作完成', 'work_owner_console_required');
     throw new WorkError('未知 work 动作：' + act, 'work_unknown_action');

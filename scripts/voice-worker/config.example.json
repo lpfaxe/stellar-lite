@@ -1,0 +1,34 @@
+{
+  "provider": "edge-tts",
+  "voice": "zh-CN-XiaoxiaoNeural",
+  "outDir": "",
+  "rvc": {
+    "baseUrl": "http://127.0.0.1:4892",
+    "model": "C:/path/to/model.pth",
+    "index": "C:/path/to/model.index",
+    "baseVoice": "zh-CN-YunyangNeural",
+    "baseRate": "default",
+    "basePitch": "default",
+    "baseVolume": "default",
+    "spkId": 0,
+    "f0Method": "rmvpe",
+    "indexRate": 0.75,
+    "f0UpKey": 0,
+    "resampleSr": 40000,
+    "rmsMixRate": 0.25,
+    "protect": 0.33,
+    "filterRadius": 3
+  },
+  "rvcLifecycle": {
+    "autoStart": false,
+    "idleShutdownMs": 120000,
+    "startTimeoutMs": 120000,
+    "pollIntervalMs": 500,
+    "stopTimeoutMs": 5000,
+    "launch": {
+      "command": "",
+      "args": [],
+      "cwd": ""
+    }
+  }
+}

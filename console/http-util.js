@@ -13,6 +13,7 @@ export function applySecurityHeaders(res) {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('Referrer-Policy', 'same-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
   res.setHeader(
     'Content-Security-Policy',
     "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'",
@@ -118,7 +119,16 @@ export function serveStaticFile(res, publicDir, reqPath) {
     });
     return res.end();
   }
-  const canGzip = st.size >= 1024 && COMPRESSIBLE_EXT.has(ext) && acceptsGzip(res) && res.req?.method !== 'HEAD';
+  if (res.req?.method === 'HEAD') {
+    res.writeHead(200, {
+      'content-type': MIME[ext] || 'application/octet-stream',
+      'cache-control': 'no-cache',
+      'content-length': st.size,
+      etag,
+    });
+    return res.end();
+  }
+  const canGzip = st.size >= 1024 && COMPRESSIBLE_EXT.has(ext) && acceptsGzip(res);
   const stream = fs.createReadStream(realTarget);
   let headersWritten = false;
   stream.on('open', () => {

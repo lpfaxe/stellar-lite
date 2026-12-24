@@ -43,6 +43,20 @@ export async function renderOps(host) {
 
     <section class="card">
       <div class="card-head">
+        <div>
+          <h3>系统体检与瘦身（SQLite WAL 回收 / 旧会话与备份清理）</h3>
+          <small class="muted">压缩并检查 <code>memory.db</code> / <code>work-ledger.db</code> / <code>initiative.db</code>，清理超 30 天非核心旧会话与超量编辑备份。</small>
+        </div>
+        <div class="row">
+          <button id="opsHkPreview" class="btn ghost sm" type="button">预览体检（不删除）</button>
+          <button id="opsHkRun" class="btn sm" type="button">执行瘦身</button>
+        </div>
+      </div>
+      <pre id="hkOut" class="preview" style="display:none"></pre>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
         <h3>高级配置 JSON 编辑器（自动保护已脱敏密钥不覆盖）</h3>
         <button id="rawCfgSave" class="btn sm">保存 JSON 配置</button>
       </div>
@@ -113,6 +127,19 @@ export async function renderOps(host) {
       toast(`导入完成（成功 ${r.imported?.length || 0} 项）`);
     } catch (err) { toast(err.message, true); }
   });
+
+  const runHk = async (dryRun) => {
+    try {
+      const r = await api.post('/api/ops/housekeeping', { dryRun });
+      const pre = document.getElementById('hkOut');
+      pre.style.display = 'block';
+      pre.textContent = JSON.stringify(r, null, 2);
+      const mb = (Number(r.totalReclaimedBytes || 0) / 1048576).toFixed(2);
+      toast(dryRun ? `体检预览完成：预计可回收 ${mb} MB` : `瘦身完成：已回收 ${mb} MB`);
+    } catch (err) { toast(err.message, true); }
+  };
+  document.getElementById('opsHkPreview')?.addEventListener('click', () => runHk(true));
+  document.getElementById('opsHkRun')?.addEventListener('click', () => runHk(false));
 
   document.getElementById('logLoad')?.addEventListener('click', async () => {
     const ch = document.getElementById('logChan').value;

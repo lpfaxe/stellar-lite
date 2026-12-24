@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { atomicWriteJson } from '../config.js';
+import { DEFAULT_SOCIAL_CONFIG, normalizeSocialConfig } from '../life/social-need.js';
 
 export const DEFAULT_AUTONOMY_CONFIG = Object.freeze({
   enabled: false,
@@ -15,6 +16,7 @@ export const DEFAULT_AUTONOMY_CONFIG = Object.freeze({
   minConfidence: 0.6,
   minGapMinutes: 120,
   maxTargets: 8,
+  social: DEFAULT_SOCIAL_CONFIG,
 });
 
 function boolOr(value, fallback) { return typeof value === 'boolean' ? value : fallback; }
@@ -52,6 +54,7 @@ export function normalizeAutonomyConfig(raw = {}) {
     minConfidence: clampNum(source.minConfidence, DEFAULT_AUTONOMY_CONFIG.minConfidence, 0, 1),
     minGapMinutes: clampInt(source.minGapMinutes, DEFAULT_AUTONOMY_CONFIG.minGapMinutes, 0, 1440),
     maxTargets: clampInt(source.maxTargets, DEFAULT_AUTONOMY_CONFIG.maxTargets, 1, 20),
+    social: normalizeSocialConfig(source.social),
   };
 }
 
@@ -98,7 +101,7 @@ export class AutonomyStore {
   }
   load() {
     const today = localDayKey();
-    if (!fs.existsSync(this.file)) return { version: 1, day: today, counts: {}, total: 0, lastRunAt: 0, lastAction: null, idleStreak: 0, history: [] };
+    if (!fs.existsSync(this.file)) return { version: 1, day: today, counts: {}, total: 0, lastRunAt: 0, lastAction: null, idleStreak: 0, history: [], nextFreeAt: 0, pendingFree: null };
     try {
       const d = JSON.parse(fs.readFileSync(this.file, 'utf8'));
       return {
@@ -110,9 +113,11 @@ export class AutonomyStore {
         lastAction: d?.lastAction || null,
         idleStreak: Math.max(0, Math.min(12, Math.round(Number(d?.idleStreak) || 0))),
         history: Array.isArray(d?.history) ? d.history.slice(-200) : [],
+        nextFreeAt: Math.max(0, Number(d?.nextFreeAt) || 0),
+        pendingFree: d?.pendingFree && typeof d.pendingFree === 'object' && d.pendingFree.turnId ? { turnId: String(d.pendingFree.turnId), at: Number(d.pendingFree.at) || 0, projectId: /^[a-zA-Z0-9_.:-]{1,80}$/.test(String(d.pendingFree.projectId || '')) ? String(d.pendingFree.projectId) : '' } : null,
       };
     } catch {
-      return { version: 1, day: today, counts: {}, total: 0, lastRunAt: 0, lastAction: null, idleStreak: 0, history: [] };
+      return { version: 1, day: today, counts: {}, total: 0, lastRunAt: 0, lastAction: null, idleStreak: 0, history: [], nextFreeAt: 0, pendingFree: null };
     }
   }
   save(data) { atomicWriteJson(this.file, data); }
@@ -130,13 +135,29 @@ export class AutonomyStore {
   idleStreak() {
     return Math.max(0, Math.min(12, Math.round(Number(this.load().idleStreak) || 0)));
   }
-  noteFreeResult({ acted = false, now = Date.now() } = {}) {
+  pendingFree() { return this.load().pendingFree || null; }
+  nextFreeAt() { return Number(this.load().nextFreeAt) || 0; }
+  markFreeDispatched({ turnId = '', now = Date.now(), nextAt = 0, projectId = '' } = {}) {
     const data = this.roll(now);
+    data.pendingFree = { turnId: String(turnId || ''), at: Number(now) || Date.now(), projectId: /^[a-zA-Z0-9_.:-]{1,80}$/.test(String(projectId || '')) ? String(projectId) : '' };
+    if (Number(nextAt) > 0) data.nextFreeAt = Number(nextAt);
+    data.lastDispatchAt = now;
+    this.save(data);
+    return { turnId: data.pendingFree.turnId, at: data.pendingFree.at, projectId: data.pendingFree.projectId, nextFreeAt: data.nextFreeAt };
+  }
+  setNextFreeAt(at = 0) {
+    const data = this.load(); data.nextFreeAt = Math.max(0, Number(at) || 0); this.save(data); return data.nextFreeAt;
+  }
+  noteFreeResult({ acted = false, now = Date.now(), turnId = '', clearPending = true } = {}) {
+    const data = this.roll(now);
+    const pending = data.pendingFree;
+    if (turnId && pending && pending.turnId !== String(turnId)) return { idleStreak: data.idleStreak, acted: Boolean(acted), lastFreeAt: Number(data.lastFreeAt) || 0, duplicate: true };
     const prev = Math.max(0, Math.min(12, Math.round(Number(data.idleStreak) || 0)));
     data.idleStreak = acted ? 0 : Math.min(12, prev + 1);
     data.lastFreeAt = now;
+    if (clearPending && (!turnId || (pending && pending.turnId === String(turnId)))) data.pendingFree = null;
     this.save(data);
-    return { idleStreak: data.idleStreak, acted: Boolean(acted), lastFreeAt: now };
+    return { idleStreak: data.idleStreak, acted: Boolean(acted), lastFreeAt: now, nextFreeAt: Number(data.nextFreeAt) || 0 };
   }
   canInitiate(targetKey, { maxPerPersonPerDay = 5, maxTotalPerDay = 5, now = Date.now() } = {}) {
     const data = this.roll(now);
@@ -146,7 +167,7 @@ export class AutonomyStore {
     if (Number(data.total) >= maxTotalPerDay) return { allowed: false, reason: 'total_daily_cap', count: person, total: data.total };
     return { allowed: true, count: person, total: data.total };
   }
-  record({ targetKey = '', thought = '', intent = '', seed = '', confidence = 0, urgency = 0, status = 'skipped', reason = '', count = false, now = Date.now() } = {}) {
+  record({ targetKey = '', thought = '', intent = '', seed = '', confidence = 0, urgency = 0, status = 'skipped', reason = '', count = false, source = '', now = Date.now() } = {}) {
     const data = this.roll(now);
     if (count) {
       data.counts[targetKey] = (Number(data.counts[targetKey]) || 0) + 1;
@@ -163,6 +184,7 @@ export class AutonomyStore {
       status,
       reason: String(reason || '').slice(0, 300),
     };
+    if (source) entry.source = String(source).slice(0, 40);
     data.lastRunAt = now;
     data.lastAction = entry;
     data.history.push(entry);
@@ -178,6 +200,8 @@ export class AutonomyStore {
       total: Number(data.total) || 0,
       idleStreak: Math.max(0, Math.min(12, Math.round(Number(data.idleStreak) || 0))),
       lastFreeAt: Number(data.lastFreeAt) || 0,
+      nextFreeAt: Number(data.nextFreeAt) || 0,
+      pendingFree: data.pendingFree ? { ...data.pendingFree } : null,
       lastRunAt: data.lastRunAt,
       lastAction: data.lastAction,
       lastEnqueuedAt: (() => {

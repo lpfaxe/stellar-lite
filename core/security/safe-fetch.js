@@ -179,19 +179,33 @@ const ATTEMPT_TIMEOUT_MS = 8000;
 const MAX_ADDRESS_ATTEMPTS = 4;
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
-function attemptOnce(url, address, limit, binary, budgetMs) {
+function attemptOnce(url, address, limit, binary, budgetMs, extraHeaders = null, opts = {}) {
+  const signal = opts?.signal || null;
+  const transport = typeof opts?.transport === 'function' ? opts.transport : null;
   return new Promise((resolve) => {
     let settled = false;
     let req;
     let response;
+    const onAbort = () => {
+      const error = Object.assign(new Error('请求已取消'), { code: 'aborted' });
+      fail(error, false);
+      try { req?.destroy(error); } catch {}
+      try { response?.destroy(); } catch {}
+    };
     const settle = (outcome) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      signal?.removeEventListener?.('abort', onAbort);
       resolve(outcome);
     };
     const fail = (error, retryable) => settle({ ok: false, error, retryable: retryable === true });
     const done = (result) => settle({ ok: true, result });
+    if (signal?.aborted) {
+      fail(Object.assign(new Error('请求已取消'), { code: 'aborted' }), false);
+      return;
+    }
+    signal?.addEventListener?.('abort', onAbort, { once: true });
     const timer = setTimeout(() => {
       const error = new Error(`请求超时：${url.hostname}`);
       fail(error, true);
@@ -199,19 +213,32 @@ function attemptOnce(url, address, limit, binary, budgetMs) {
       response?.destroy();
     }, budgetMs);
     const mod = url.protocol === 'https:' ? https : http;
+    const reqFn = transport || mod.request.bind(mod);
     const hostname = url.hostname.replace(/^\[|\]$/g, '');
+    const mergedHeaders = {
+      host: url.host,
+      'user-agent': 'Stellar-Lite/0.1',
+      accept: binary ? 'image/*,*/*;q=0.8' : 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      'accept-language': 'zh-CN,zh;q=0.9',
+    };
+    if (extraHeaders && typeof extraHeaders === 'object') {
+      const lowerHeaders = {};
+      for (const [name, value] of Object.entries(extraHeaders)) lowerHeaders[String(name).toLowerCase()] = value;
+      // Explicit allowlist: caller-supplied range/cookie/uifid/referer are needed by authorized media probes.
+      // Never forward a Host override; mergedHeaders.host is always reset to the validated URL's host.
+      for (const name of ['user-agent', 'accept', 'accept-language', 'accept-encoding', 'referer', 'origin', 'range', 'if-range', 'cookie', 'uifid']) {
+        const value = lowerHeaders[name];
+        if (value !== undefined && value !== null && String(value).trim()) mergedHeaders[name] = String(value).replace(/[\r\n]/g, ' ').trim();
+      }
+    }
+    mergedHeaders.host = url.host;
     try {
-      req = mod.request({
+      req = reqFn({
         hostname: address,
         port: url.port || (url.protocol === 'https:' ? 443 : 80),
         path: url.pathname + url.search,
         method: 'GET',
-        headers: {
-          host: url.host,
-          'user-agent': 'Stellar-Lite/0.1',
-          accept: binary ? 'image/*,*/*;q=0.8' : 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-          'accept-language': 'zh-CN,zh;q=0.9',
-        },
+        headers: mergedHeaders,
         servername: url.protocol === 'https:' && !net.isIP(hostname) ? hostname : undefined,
         rejectUnauthorized: url.protocol === 'https:',
         timeout: budgetMs,
@@ -222,9 +249,19 @@ function attemptOnce(url, address, limit, binary, budgetMs) {
         if (settled) { res.destroy(); return; }
         const statusCode = res.statusCode || 0;
         if (REDIRECT_STATUSES.has(statusCode)) {
-          done({ statusCode, redirect: String(res.headers.location || '') });
+          done({ statusCode, headers: res.headers, redirect: String(res.headers.location || '') });
           res.destroy();
           return;
+        }
+        if (binary && res.headers?.['content-length'] != null) {
+          const declaredLen = Number(res.headers['content-length']);
+          if (Number.isFinite(declaredLen) && declaredLen > limit) {
+            const tooLargeError = new Error(`内容超过大小限制（${limit} 字节）`);
+            tooLargeError.code = 'too_large';
+            fail(tooLargeError, false);
+            res.destroy();
+            return;
+          }
         }
         const chunks = [];
         const decoder = binary ? null : new StringDecoder('utf8');
@@ -235,7 +272,7 @@ function attemptOnce(url, address, limit, binary, budgetMs) {
           chunks.push(points.slice(0, remaining).join(''));
           size += Math.min(points.length, remaining);
           if (size >= limit) {
-            done({ statusCode, body: chunks.join(''), truncated: true });
+            done({ statusCode, headers: res.headers, body: chunks.join(''), truncated: true });
             res.destroy();
           }
         };
@@ -244,7 +281,9 @@ function attemptOnce(url, address, limit, binary, budgetMs) {
           if (!binary) { appendText(decoder.write(chunk)); return; }
           size += chunk.length;
           if (size > limit) {
-            fail(new Error(`内容超过大小限制（${limit} 字节）`), false);
+            const tooLargeError = new Error(`内容超过大小限制（${limit} 字节）`);
+            tooLargeError.code = 'too_large';
+            fail(tooLargeError, false);
             res.destroy();
             return;
           }
@@ -252,10 +291,10 @@ function attemptOnce(url, address, limit, binary, budgetMs) {
         });
         res.on('end', () => {
           if (settled) return;
-          if (binary) done({ statusCode, buffer: Buffer.concat(chunks) });
+          if (binary) done({ statusCode, headers: res.headers, buffer: Buffer.concat(chunks) });
           else {
             appendText(decoder.end());
-            done({ statusCode, body: chunks.join(''), truncated: false });
+            done({ statusCode, headers: res.headers, body: chunks.join(''), truncated: false });
           }
         });
       });
@@ -274,7 +313,17 @@ function attemptOnce(url, address, limit, binary, budgetMs) {
   });
 }
 
-async function requestOnce(url, addresses, limit, binary = false, totalTimeoutMs = REQUEST_TIMEOUT_MS) {
+function enforceUrlPolicy(urlPolicy, url, phase = 'initial', hop = 0) {
+  if (typeof urlPolicy !== 'function') return;
+  const verdict = urlPolicy(url, { phase, hop });
+  if (verdict === false) {
+    const err = new Error('URL policy rejected: ' + url.hostname);
+    err.code = 'url_policy_denied';
+    throw err;
+  }
+}
+
+async function requestOnce(url, addresses, limit, binary = false, totalTimeoutMs = REQUEST_TIMEOUT_MS, extraHeaders = null, opts = {}) {
   const list = (Array.isArray(addresses) ? addresses : [addresses]).filter(Boolean);
   if (!list.length) throw new Error(`没有可用地址：${url.hostname}`);
   const timeoutBudget = Number(totalTimeoutMs) > 0 ? Number(totalTimeoutMs) : REQUEST_TIMEOUT_MS;
@@ -282,12 +331,15 @@ async function requestOnce(url, addresses, limit, binary = false, totalTimeoutMs
   let lastError = null;
   const attempts = Math.min(list.length, MAX_ADDRESS_ATTEMPTS);
   for (let i = 0; i < attempts; i += 1) {
+    if (opts?.signal?.aborted) {
+      throw Object.assign(new Error('请求已取消'), { code: 'aborted' });
+    }
     const remaining = deadline - Date.now();
     if (remaining <= 250) break;
     const budget = list.length === 1
       ? timeoutBudget
       : Math.min(Math.max(ATTEMPT_TIMEOUT_MS, Math.floor(timeoutBudget / 2)), remaining);
-    const outcome = await attemptOnce(url, list[i], limit, binary, budget);
+    const outcome = await attemptOnce(url, list[i], limit, binary, budget, extraHeaders, opts);
     if (outcome.ok) return outcome.result;
     lastError = outcome.error;
     if (!outcome.retryable) throw outcome.error;
@@ -301,12 +353,14 @@ export async function safeFetch(urlString, optsOrMaxChars = 50000) {
   const timeoutMs = Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : REQUEST_TIMEOUT_MS;
   const MAX_REDIRECTS = 5;
   let { url, addresses } = await validateFetchUrl(urlString);
+  enforceUrlPolicy(opts.urlPolicy, url, 'initial');
   for (let i = 0; i <= MAX_REDIRECTS; i++) {
     const result = await requestOnce(url, addresses, maxChars, false, timeoutMs);
     if (REDIRECT_STATUSES.has(result.statusCode)) {
       if (!result.redirect) throw new Error(`重定向缺少 Location: ${result.statusCode}`);
       const next = new URL(result.redirect, url).toString();
       ({ url, addresses } = await validateFetchUrl(next));
+      enforceUrlPolicy(opts.urlPolicy, url, 'redirect', i + 1);
       continue;
     }
     return {
@@ -315,6 +369,37 @@ export async function safeFetch(urlString, optsOrMaxChars = 50000) {
       statusCode: result.statusCode,
       truncated: result.truncated,
       body: result.body || '',
+    };
+  }
+  throw new Error('重定向次数过多，已停止');
+}
+
+// 抓取任意响应（含非 2xx）的原始字节、响应头与最终 URL，供阅读器解压/识别编码/分类。
+// 重定向每一跳继续走 validateFetchUrl；大小指压缩后的响应体字节数。
+export async function safeFetchResource(urlString, { maxBytes = 4 * 1024 * 1024, timeoutMs = REQUEST_TIMEOUT_MS, maxRedirects = 5, headers = {}, urlPolicy = null } = {}) {
+  const limit = Number(maxBytes) > 0 ? Math.floor(Number(maxBytes)) : 4 * 1024 * 1024;
+  const ttl = Number(timeoutMs) > 0 ? Number(timeoutMs) : REQUEST_TIMEOUT_MS;
+  let { url, addresses } = await validateFetchUrl(urlString);
+  enforceUrlPolicy(urlPolicy, url, 'initial');
+  const reqHeaders = { 'accept-encoding': 'gzip, deflate, br', ...(headers && typeof headers === 'object' ? headers : {}) };
+  const credentialHeaders = Object.keys(reqHeaders).some((k) => /^(?:cookie|uifid|authorization)$/i.test(k));
+  for (let i = 0; i <= maxRedirects; i++) {
+    const result = await requestOnce(url, addresses, limit, true, ttl, reqHeaders);
+    if (REDIRECT_STATUSES.has(result.statusCode)) {
+      if (!result.redirect) throw new Error(`重定向缺少 Location: ${result.statusCode}`);
+      const next = new URL(result.redirect, url).toString();
+      const prevOrigin = url.origin;
+      ({ url, addresses } = await validateFetchUrl(next));
+      if (credentialHeaders && url.origin !== prevOrigin) throw Object.assign(new Error('拒绝将带凭据的请求头跨源转发'), { code: 'url_policy_cross_origin_credentials' });
+      enforceUrlPolicy(urlPolicy, url, 'redirect', i + 1);
+      continue;
+    }
+    return {
+      ok: result.statusCode >= 200 && result.statusCode < 300,
+      url: url.toString(),
+      statusCode: result.statusCode,
+      headers: result.headers || {},
+      buffer: result.buffer || Buffer.alloc(0),
     };
   }
   throw new Error('重定向次数过多，已停止');
@@ -329,15 +414,47 @@ export function looksLikeImageBuffer(buf) {
   return false;
 }
 
-export async function safeFetchBuffer(urlString, maxBytes = 8 * 1024 * 1024, { allowNonImage = false, timeoutMs = REQUEST_TIMEOUT_MS } = {}) {
-  const MAX_REDIRECTS = 5;
+// Only used after owner authorization and fresh OneBot resolution. Keep the
+// TCP destination fixed. Never follow redirects or forward cookies.
+export async function fetchAuthorizedQqFile(raw, {maxBytes, timeoutMs, active, expectedSize}) {
+  const {url, addresses} = await validateFetchUrl(raw);
+  if (url.protocol !== 'http:' || url.port || url.hash || net.isIP(url.hostname)!==4 ||
+      addresses.length!==1 || addresses[0]!==url.hostname || isPrivateIp(url.hostname) ||
+      !['rkey','fileType','openid'].every(k=>url.searchParams.has(k)) ||
+      !url.searchParams.get('rkey') || !Number.isSafeInteger(expectedSize) ||
+      expectedSize<1 || expectedSize>maxBytes) throw new Error('qq_file_invalid');
+  const tls = new URL(url);
+  tls.protocol='https:';
+  tls.hostname='multimedia.nt.qq.com.cn';
+  for (const target of [tls,url]) {
+    if (!active()) throw new Error('qq_file_inactive');
+    let res;
+    try {
+      res = await requestOnce(target,addresses,expectedSize+1,true,target===tls?Math.min(7000,timeoutMs):timeoutMs);
+    } catch (err) {
+      if (target===tls && ['ETIMEDOUT','ECONNRESET','ECONNREFUSED','EPROTO'].includes(err.code)) continue;
+      throw err;
+    }
+    if (target===tls && [400,403,404,421].includes(res.statusCode)) continue;
+    if (res.statusCode!==200 || !Buffer.isBuffer(res.buffer) || res.buffer.length!==expectedSize ||
+        (res.headers?.['content-length']!=null && Number(res.headers['content-length'])!==expectedSize))
+      throw new Error('qq_file_response_invalid');
+    return res.buffer;
+  }
+  throw new Error('qq_file_failed');
+}
+
+export async function safeFetchBuffer(urlString, maxBytes = 8 * 1024 * 1024, { allowNonImage = false, timeoutMs = REQUEST_TIMEOUT_MS, urlPolicy = null, maxRedirects = 5 } = {}) {
+  const MAX_REDIRECTS = Math.max(0, Math.min(10, Number.isFinite(Number(maxRedirects)) ? Math.floor(Number(maxRedirects)) : 5));
   let { url, addresses } = await validateFetchUrl(urlString);
+  enforceUrlPolicy(urlPolicy, url, 'initial');
   for (let i = 0; i <= MAX_REDIRECTS; i++) {
     const result = await requestOnce(url, addresses, maxBytes, true, timeoutMs);
     if (REDIRECT_STATUSES.has(result.statusCode)) {
       if (!result.redirect) throw new Error(`重定向缺少 Location: ${result.statusCode}`);
       const next = new URL(result.redirect, url).toString();
       ({ url, addresses } = await validateFetchUrl(next));
+      enforceUrlPolicy(urlPolicy, url, 'redirect', i + 1);
       continue;
     }
     if (result.statusCode < 200 || result.statusCode >= 300) {
@@ -349,6 +466,76 @@ export async function safeFetchBuffer(urlString, maxBytes = 8 * 1024 * 1024, { a
     return { url: url.toString(), statusCode: result.statusCode, buffer: result.buffer };
   }
   throw new Error('重定向次数过多，已停止');
+}
+
+// Dedicated restricted attachment fetch for ordinary subbrains.
+// Global safeFetchBuffer keeps allowNonImage=false; non-image binary streaming is
+// permitted ONLY through this explicit restricted path with zero redirects,
+// SSRF private-IP checks, caller urlPolicy, byte limit, and AbortSignal cancellation.
+export async function safeFetchRestrictedAttachment(urlString, {
+  maxBytes = 32 * 1024 * 1024,
+  timeoutMs = REQUEST_TIMEOUT_MS,
+  signal = null,
+  urlPolicy = null,
+  headers = null,
+  transport = null,
+  resolveAddresses = null,
+} = {}) {
+  if (signal?.aborted) {
+    throw Object.assign(new Error('请求已取消'), { code: 'aborted' });
+  }
+  const limit = Math.max(1, Math.floor(Number(maxBytes) || 32 * 1024 * 1024));
+  const ttl = Number(timeoutMs) > 0 ? Number(timeoutMs) : REQUEST_TIMEOUT_MS;
+
+  let url;
+  try {
+    url = new URL(String(urlString ?? '').trim());
+  } catch {
+    throw Object.assign(new Error('URL 无效'), { code: 'invalid_url' });
+  }
+  if (!['http:', 'https:'].includes(url.protocol)) {
+    throw Object.assign(new Error('仅允许 http/https'), { code: 'url_policy_denied' });
+  }
+  if (url.username || url.password) {
+    throw Object.assign(new Error('URL 不能包含凭据'), { code: 'url_policy_denied' });
+  }
+  enforceUrlPolicy(urlPolicy, url, 'initial', 0);
+
+  let addresses;
+  if (typeof resolveAddresses === 'function') {
+    const rawAddrs = await resolveAddresses(url.hostname);
+    addresses = (Array.isArray(rawAddrs) ? rawAddrs : [rawAddrs]).map((a) => String(a || '').trim()).filter(Boolean);
+    if (!addresses.length) throw Object.assign(new Error(`域名解析失败：${url.hostname}`), { code: 'dns_failed' });
+    for (const addr of addresses) {
+      if (isPrivateIp(addr)) {
+        throw Object.assign(new Error(`禁止访问内网或保留地址：${addr}`), { code: 'ssrf_private_ip' });
+      }
+    }
+  } else {
+    ({ addresses } = await validateFetchUrl(url.toString()));
+  }
+
+  const reqHeaders = { accept: '*/*', ...(headers && typeof headers === 'object' ? headers : {}) };
+  const result = await requestOnce(url, addresses, limit, true, ttl, reqHeaders, { signal, transport });
+  if (REDIRECT_STATUSES.has(result.statusCode)) {
+    throw Object.assign(new Error(`附件下载禁止重定向：HTTP ${result.statusCode}`), {
+      code: 'redirect_denied',
+      statusCode: result.statusCode,
+    });
+  }
+  if (result.statusCode !== 200) {
+    throw Object.assign(new Error(`附件抓取失败：HTTP ${result.statusCode}`), {
+      code: 'http_status_error',
+      statusCode: result.statusCode,
+    });
+  }
+  return {
+    ok: true,
+    url: url.toString(),
+    statusCode: result.statusCode,
+    headers: result.headers || {},
+    buffer: result.buffer || Buffer.alloc(0),
+  };
 }
 
 function postJsonAttempt(url, address, { headers = {}, body = '{}', timeoutMs = 15000, maxBytes = 2 * 1024 * 1024 } = {}) {

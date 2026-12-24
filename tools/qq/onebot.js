@@ -1,3 +1,8 @@
+import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
+import { once } from 'node:events';
+import crypto from 'node:crypto';
 import { discoverSnowLumaConnection } from './snowluma-conn.js';
 
 export class OneBotClient {
@@ -174,6 +179,189 @@ export class OneBotClient {
       file: String(file || ''),
       name: String(name || 'artifact.xlsx'),
       upload_file: true,
+    });
+  }
+
+  // 可选流式私聊文件上传：沿用既有受信 endpoint/token 与完全一致的 JSON 格式，
+  // 边读文件边按 3 字节边界流式编码 base64 直写 HTTP 请求体，避免整文件多份内存复制与 15s 默认超时。
+  // 注：尚需针对真实 SnowLuma 大文件（如 128 MiB）单独完成活体核验；超时/网络异常绝不自动重试。
+  async uploadPrivateFileStream(userId, {
+    filePath,
+    name = 'artifact.xlsx',
+    expectedBytes = null,
+    expectedSha256 = '',
+    timeoutMs = 10 * 60 * 1000,
+    maxBytes = 128 * 1024 * 1024,
+  } = {}) {
+    const preErr = (message, code) => {
+      const err = new Error(message);
+      err.code = code;
+      err.notSent = true;
+      return err;
+    };
+    const targetPath = String(filePath || '');
+    if (!targetPath) throw preErr('流式上传缺少文件路径', 'cabinet_bad_path');
+    const maxAllowed = Number.isFinite(Number(maxBytes)) && Number(maxBytes) > 0 ? Number(maxBytes) : 128 * 1024 * 1024;
+    const effTimeout = Math.max(1000, Math.min(30 * 60 * 1000, Number(timeoutMs) || 10 * 60 * 1000));
+
+    const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
+    let fd;
+    try {
+      fd = fs.openSync(targetPath, openFlags);
+    } catch (err) {
+      if (err?.code === 'ELOOP') throw preErr('禁止流式上传符号链接或目录联接', 'cabinet_symlink_denied');
+      if (err?.code === 'ENOENT') throw preErr('待上传文件不存在', 'cabinet_not_found');
+      err.notSent = true;
+      throw err;
+    }
+
+    let st;
+    try {
+      st = fs.fstatSync(fd);
+      if (!st.isFile()) throw preErr('待上传目标不是普通文件', 'cabinet_not_regular_file');
+      if (st.size <= 0) throw preErr('待上传文件为空（0 字节）', 'cabinet_file_empty');
+      if (st.size > maxAllowed) throw preErr(`待上传文件超出上限（${maxAllowed} 字节）`, 'cabinet_file_too_large');
+      if (expectedBytes !== null && expectedBytes !== undefined && st.size !== Number(expectedBytes)) {
+        throw preErr('待上传文件大小已变化', 'cabinet_file_changed');
+      }
+    } catch (err) {
+      try { fs.closeSync(fd); } catch {}
+      throw err;
+    }
+
+    let ep;
+    let url;
+    try {
+      ep = await this.resolveEndpoint();
+      url = new URL(`${ep.httpUrl}/upload_private_file`);
+      if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+        throw preErr('OneBot 上传端点协议不支持', 'onebot_bad_endpoint');
+      }
+    } catch (err) {
+      try { fs.closeSync(fd); } catch {}
+      err.notSent = true;
+      throw err;
+    }
+
+    const uid = Number(userId) || String(userId);
+    const safeFileName = String(name || 'artifact.xlsx');
+    const prefix = Buffer.from(`{"user_id":${JSON.stringify(uid)},"file":"base64://`, 'utf8');
+    const suffix = Buffer.from(`","name":${JSON.stringify(safeFileName)},"upload_file":true}`, 'utf8');
+    const b64Len = Math.ceil(st.size / 3) * 4;
+    const contentLength = prefix.length + b64Len + suffix.length;
+    const headers = {
+      'content-type': 'application/json',
+      'content-length': String(contentLength),
+    };
+    if (ep.token) headers.authorization = `Bearer ${ep.token}`;
+
+    const transport = url.protocol === 'https:' ? https : http;
+    const maxResponseBytes = 2 * 1024 * 1024;
+    const srcStream = fs.createReadStream(targetPath, { fd, autoClose: true, highWaterMark: 3 * 64 * 1024 });
+
+    return await new Promise((resolve, reject) => {
+      let settled = false;
+      let timer = null;
+      let req = null;
+
+      const finishErr = (err) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        srcStream.destroy();
+        if (req && !req.destroyed) req.destroy();
+        reject(err);
+      };
+      const finishOk = (val) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        srcStream.destroy();
+        resolve(val);
+      };
+
+      timer = setTimeout(() => {
+        const err = new Error(`OneBot(upload_private_file) 流式上传超时（${effTimeout}ms）`);
+        err.code = 'ETIMEDOUT';
+        err.name = 'TimeoutError';
+        finishErr(err);
+      }, effTimeout);
+
+      srcStream.on('error', (err) => finishErr(err));
+
+      req = transport.request(url, { method: 'POST', headers }, (res) => {
+        const chunks = [];
+        let respBytes = 0;
+        res.on('data', (chunk) => {
+          respBytes += chunk.length;
+          if (respBytes > maxResponseBytes) {
+            const err = new Error('OneBot(upload_private_file) 响应体超出上限');
+            err.code = 'onebot_response_too_large';
+            res.destroy(err);
+            finishErr(err);
+            return;
+          }
+          chunks.push(chunk);
+        });
+        res.on('error', (err) => finishErr(err));
+        res.on('end', () => {
+          if (settled) return;
+          const text = Buffer.concat(chunks).toString('utf8');
+          let json = null;
+          try { json = JSON.parse(text); } catch {}
+          const statusCode = Number(res.statusCode) || 0;
+          if (statusCode < 200 || statusCode >= 300 || (json && ((json.retcode !== undefined && Number(json.retcode) !== 0) || String(json.status || '').toLowerCase() === 'failed'))) {
+            const err = new Error(`OneBot(upload_private_file) 失败 (HTTP ${statusCode})`);
+            err.statusCode = statusCode;
+            finishErr(err);
+            return;
+          }
+          finishOk(json?.data ?? json ?? { ok: true });
+        });
+      });
+
+      req.on('error', (err) => finishErr(err));
+
+      (async () => {
+        try {
+          if (!req.write(prefix)) await once(req, 'drain');
+          const hash = expectedSha256 ? crypto.createHash('sha256') : null;
+          let carry = Buffer.alloc(0);
+          let bytesRead = 0;
+
+          for await (const chunk of srcStream) {
+            if (settled || req.destroyed) return;
+            bytesRead += chunk.length;
+            if (bytesRead > maxAllowed || bytesRead > st.size) {
+              throw new Error('待上传文件在读取过程中大小异常变化');
+            }
+            if (hash) hash.update(chunk);
+            const combined = carry.length ? Buffer.concat([carry, chunk]) : chunk;
+            const rem = combined.length % 3;
+            const encodeEnd = combined.length - rem;
+            if (encodeEnd > 0) {
+              const out = combined.subarray(0, encodeEnd).toString('base64');
+              if (!req.write(out)) await once(req, 'drain');
+            }
+            carry = rem > 0 ? Buffer.from(combined.subarray(encodeEnd)) : Buffer.alloc(0);
+          }
+
+          if (settled || req.destroyed) return;
+          if (bytesRead !== st.size) {
+            throw new Error('待上传文件在读取过程中发生截断或变化');
+          }
+          if (hash && hash.digest('hex') !== String(expectedSha256).toLowerCase()) {
+            throw new Error('待上传文件校验摘要不匹配，已中止发送');
+          }
+          if (carry.length > 0) {
+            if (!req.write(carry.toString('base64'))) await once(req, 'drain');
+          }
+          if (settled || req.destroyed) return;
+          req.end(suffix);
+        } catch (err) {
+          finishErr(err);
+        }
+      })();
     });
   }
 

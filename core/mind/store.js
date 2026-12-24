@@ -80,11 +80,11 @@ export function normalizeIntention(raw = {}) {
   };
 }
 
-export function defaultMindState(now = Date.now()) {
+export function defaultMindState(now = Date.now(), { selfName = '' } = {}) {
   return {
     version: 1,
     affect: { ...AFFECT_DEFAULTS, updatedAt: now },
-    self: { ...normalizeSelf(DEFAULT_SELF), updatedAt: now },
+    self: { ...normalizeSelf({}, { selfName }), updatedAt: now },
     schemas: [],
     habits: {},
     intentions: [],
@@ -98,16 +98,24 @@ export function defaultMindState(now = Date.now()) {
 }
 
 export class MindStore {
-  constructor({ stateDir = '', file = '' } = {}) {
+  constructor({ stateDir = '', file = '', getSelfName = null, selfName = '' } = {}) {
     this.file = file || path.join(stateDir, 'mind.json');
+    this.getSelfName = typeof getSelfName === 'function' ? getSelfName : null;
+    this.fixedSelfName = String(selfName || '').trim();
     fs.mkdirSync(path.dirname(this.file), { recursive: true });
   }
 
+  _selfName() {
+    const dyn = this.getSelfName ? String(this.getSelfName() || '').trim() : '';
+    return dyn || this.fixedSelfName;
+  }
+
   load() {
-    if (!fs.existsSync(this.file)) return defaultMindState();
+    const selfName = this._selfName();
+    if (!fs.existsSync(this.file)) return defaultMindState(Date.now(), { selfName });
     try {
       const raw = JSON.parse(fs.readFileSync(this.file, 'utf8'));
-      const base = defaultMindState();
+      const base = defaultMindState(Date.now(), { selfName });
       const habits = {};
       for (const [k, v] of Object.entries(raw?.habits && typeof raw.habits === 'object' ? raw.habits : {})) {
         habits[k] = normalizeHabit(v);
@@ -115,7 +123,7 @@ export class MindStore {
       return {
         version: 1,
         affect: normalizeAffect(raw?.affect),
-        self: normalizeSelf(raw?.self),
+        self: normalizeSelf(raw?.self, { selfName }),
         schemas: Array.isArray(raw?.schemas) ? raw.schemas.map(normalizeSchema).filter((x) => x.label) : [],
         habits,
         intentions: Array.isArray(raw?.intentions) ? raw.intentions.map(normalizeIntention).filter((x) => x.goal) : [],
@@ -129,12 +137,12 @@ export class MindStore {
         updatedAt: Number(raw?.updatedAt) || base.updatedAt,
       };
     } catch {
-      return defaultMindState();
+      return defaultMindState(Date.now(), { selfName });
     }
   }
 
   save(state) {
-    const s = state && typeof state === 'object' ? state : defaultMindState();
+    const s = state && typeof state === 'object' ? state : defaultMindState(Date.now(), { selfName: this._selfName() });
     atomicWriteJson(this.file, { ...s, updatedAt: Date.now() });
   }
 

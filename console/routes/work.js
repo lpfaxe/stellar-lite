@@ -68,6 +68,9 @@ export async function handleWorkRoutes({ req, res, url, app, auth }) {
         const target = actionM[2] === 'pause' ? 'paused' : actionM[2] === 'resume' ? 'open' : actionM[2] === 'cancel' ? 'cancelled' : 'done';
         // accept 只在这里由已鉴权的控制台主人操作触发，不接受工具/模型参数设置 done。
         item = ledger.setStatusByOwner(id, target, { by: 'owner_console', note: body.note || '' });
+        if (['pause', 'resume', 'cancel'].includes(actionM[2])) {
+          app.delegationService?.syncWorkItemStatus?.(item.id, item.status, { by: 'owner_console', reason: body.note || '' });
+        }
       }
       app.logger?.audit?.('work.item.owner_action', { itemId: item.id, action: actionM[2], status: item.status });
       return sendJson(res, 200, { ok: true, item });

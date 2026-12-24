@@ -143,7 +143,7 @@ export class WorkLedger {
     `);
     const row = this.db.prepare("SELECT value FROM work_meta WHERE key = 'schema_version'").get();
     if (!row) this.db.prepare("INSERT INTO work_meta(key, value) VALUES ('schema_version', '1')").run();
-    else if (String(row.value) !== '1') throw new WorkError('工作台账结构版本不受支持：' + row.value, 'work_schema_unsupported');
+    else if (!['1', '2'].includes(String(row.value))) throw new WorkError('工作台账结构版本不受支持：' + row.value, 'work_schema_unsupported');
   }
 
   _tx(fn) {
@@ -300,7 +300,7 @@ export class WorkLedger {
     }
     if (target === 'open') {
       if (item.status !== 'paused') throw new WorkError('只有已暂停的工作项可以恢复', 'work_invalid_state');
-      const to = item.paused_from || 'open';
+      const to = item.pausedFrom || 'open';
       this._tx(() => { this.db.prepare('UPDATE work_items SET status=?, paused_from=NULL, updated_at=? WHERE id=?').run(to, now, id); this._audit(id, null, 'owner_resumed', { to, note: cleanNote }); });
       return this.get(id);
     }

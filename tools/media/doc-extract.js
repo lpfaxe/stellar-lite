@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
-import zlib from 'node:zlib';
+import {scanZipDirectory,validateZipBudget,inflateBoundedZipEntry} from '../../core/security/bounded-zip.js';
 import { pathToFileURL } from 'node:url';
 import { extractLegacyOffice, isOle2Buffer } from './legacy-office.js';
 
@@ -46,47 +46,16 @@ export function kindLabel(kind) {
   return KIND_LABEL[kind] ?? KIND_LABEL.unknown;
 }
 
+const DOCUMENT_ZIP_POLICY={maxEntryBytes:MAX_ZIP_ENTRY_BYTES,maxTotalBytes:128*1024*1024,maxRatio:250,ratioMinBytes:65536};
 function readZipEntries(buf) {
-  const EOCD = 0x06054b50;
-  let eocd = -1;
-  const floor = Math.max(0, buf.length - 66_000);
-  for (let i = buf.length - 22; i >= floor; i -= 1) {
-    if (buf.readUInt32LE(i) === EOCD) { eocd = i; break; }
-  }
-  if (eocd < 0) throw new Error('压缩包结构异常（找不到目录结尾）');
-  const count = buf.readUInt16LE(eocd + 10);
-  let off = buf.readUInt32LE(eocd + 16);
-  const entries = new Map();
-  for (let i = 0; i < count && off + 46 <= buf.length; i += 1) {
-    if (buf.readUInt32LE(off) !== 0x02014b50) break;
-    const method = buf.readUInt16LE(off + 10);
-    const compSize = buf.readUInt32LE(off + 20);
-    const rawSize = buf.readUInt32LE(off + 24);
-    const nameLen = buf.readUInt16LE(off + 28);
-    const extraLen = buf.readUInt16LE(off + 30);
-    const commentLen = buf.readUInt16LE(off + 32);
-    const localOff = buf.readUInt32LE(off + 42);
-    const name = buf.toString('utf8', off + 46, off + 46 + nameLen);
-    entries.set(name, { method, compSize, rawSize, localOff });
-    off += 46 + nameLen + extraLen + commentLen;
-  }
-  if (!entries.size) throw new Error('压缩包里没有可读条目');
+  const entries=scanZipDirectory(buf);
+  validateZipBudget(entries,DOCUMENT_ZIP_POLICY);
+  entries.tracker={totalBytes:0};
   return entries;
 }
-
-function readZipFile(buf, entries, name) {
-  const e = entries.get(name);
-  if (!e) return null;
-  if (e.rawSize > MAX_ZIP_ENTRY_BYTES) throw new Error('压缩包单条内容过大：' + name);
-  const lo = e.localOff;
-  if (lo + 30 > buf.length || buf.readUInt32LE(lo) !== 0x04034b50) throw new Error('压缩包条目损坏：' + name);
-  const nameLen = buf.readUInt16LE(lo + 26);
-  const extraLen = buf.readUInt16LE(lo + 28);
-  const start = lo + 30 + nameLen + extraLen;
-  const data = buf.subarray(start, start + e.compSize);
-  if (e.method === 0) return Buffer.from(data);
-  if (e.method === 8) return zlib.inflateRawSync(data, { maxOutputLength: MAX_ZIP_ENTRY_BYTES });
-  throw new Error('压缩包里用了不支持的压缩方式(' + e.method + ')：' + name);
+function readZipFile(buf,entries,name) {
+  const e=entries.get(name);
+  return e?inflateBoundedZipEntry(buf,e,DOCUMENT_ZIP_POLICY,entries.tracker):null;
 }
 
 export function detectKind(buffer, fileName = '') {
@@ -313,7 +282,9 @@ export async function loadPdfJs() {
       return await import('../../../stellar/node_modules/pdfjs-dist/legacy/build/pdf.mjs');
     } catch (e2) {
       lastErr = e2;
-      const fallbackUrl = pathToFileURL(path.join(process.env.STELLAR_SOURCE_REPO || 'd:\\桌面\\Dsh\\Robot\\stellar', 'node_modules', 'pdfjs-dist', 'legacy', 'build', 'pdf.mjs')).href;
+      const sourceRepo = process.env.STELLAR_SOURCE_REPO;
+      if (!sourceRepo || !path.isAbsolute(sourceRepo)) throw new Error('PDF 解析组件 pdfjs-dist 不可用：请在项目根目录安装可选依赖，或配置绝对路径 STELLAR_SOURCE_REPO。');
+      const fallbackUrl = pathToFileURL(path.join(sourceRepo, 'node_modules', 'pdfjs-dist', 'legacy', 'build', 'pdf.mjs')).href;
       try {
         return await import(fallbackUrl);
       } catch (e3) {

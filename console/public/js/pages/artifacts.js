@@ -27,7 +27,8 @@ function renderDelivery(d, a) {
     </div>`;
 }
 
-export async function renderArtifacts(host) {
+export async function renderArtifacts(host, { getIdentity } = {}) {
+  const selfName = getIdentity?.()?.selfName || 'AI';
   const data = await api.get('/api/artifacts');
   const items = Array.isArray(data.artifacts) ? data.artifacts : [];
   const pendingCount = items.reduce((n, a) => n + (a.deliveries || []).filter((d) => d.status === 'pending').length, 0);
@@ -44,7 +45,7 @@ export async function renderArtifacts(host) {
       </div>
       <div class="card span-2">
         <div class="card-head"><h3>受管交付，不碰任意路径</h3><span class="tag">office · qq send_file</span></div>
-        <p class="muted">Cetus 通过 office 工具生成真实 Excel（.xlsx）、Word（.docx）和 PowerPoint（.pptx）文件；每次修改另存新版本，旧版字节保持不变。模型发送时只引用产物编号与版本，不能指定本机路径。你可以在这里下载历史版本；不确定是否送达的投递必须由你核对，不会自动重发这个版本。</p>
+        <p class="muted">${esc(selfName)} 通过 office 工具生成真实 Excel（.xlsx）、Word（.docx）和 PowerPoint（.pptx）文件；每次修改另存新版本，旧版字节保持不变。模型发送时只引用产物编号与版本，不能指定本机路径。你可以在这里下载历史版本；不确定是否送达的投递必须由你核对，不会自动重发这个版本。</p>
         <p class="muted">结构与回读校验可以自动完成；是否在你的真实 Office / WPS 里排版无误，仍需你打开查看。</p>
       </div>
     </section>
@@ -77,7 +78,7 @@ export async function renderArtifacts(host) {
             ${deliveries.length ? deliveries.map((d) => renderDelivery(d, a)).join('') : '<div class="list-item"><span class="muted">尚无文件投递记录。</span></div>'}
           </div>
         </article>`;
-      }).join('') : '<div class="list-item"><span class="muted">还没有受管办公产物。当 Cetus 被明确委托制作表格、文档或演示稿时，她可以用 office.create 生成，再用 qq.send_file 交付到主人私聊；完成后会出现在这里。</span></div>'}
+      }).join('') : `<div class="list-item"><span class="muted">还没有受管办公产物。当 ${esc(selfName)} 被明确委托制作表格、文档或演示稿时，她可以用 office.create 生成，再用 qq.send_file 交付到主人私聊；完成后会出现在这里。</span></div>`}
     </section>`;
 
   host.querySelector('#artifactReload')?.addEventListener('click', () => renderArtifacts(host));

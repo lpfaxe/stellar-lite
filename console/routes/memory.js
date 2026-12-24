@@ -1,7 +1,18 @@
+import {randomUUID} from 'node:crypto';
+import {health,resolveReview} from '../../core/memory/truth.js';
 import { sendJson, readJsonBody } from '../http-util.js';
 
 export async function handleMemoryRoutes({ req, res, url, app, auth }) {
-  const { memoryService, paths } = app;
+  const {memoryService,paths}=app;
+  const panelProof=text=>{const cfg=app.getConfig?.()||{};const roleKey=String(cfg.characterId||'');return {panelConfirmed:true,requestId:'panel:'+randomUUID(),speakerId:String(cfg.ownerQQ||''),roleKey,messageAt:Date.now(),eventType:'panel:confirm',conversationKey:'panel:'+roleKey,sessionKey:'panel:'+roleKey,sourceExcerpt:String(text||''),evidenceText:String(text||'')};};
+  if(url.pathname==='/api/memory/health'){
+    if(req.method==='GET')return sendJson(res,200,health(memoryService.db()));
+    if(req.method==='POST'){
+      if(!auth.requireLocalOrAllowedWrite(req,res))return true;
+      const body=await readJsonBody(req);const result=resolveReview(memoryService.db(),body,panelProof(body.text||body.action));
+      return sendJson(res,result.ok?200:409,result);
+    }
+  }
 
   if (url.pathname === '/api/memory/overview' && req.method === 'GET') {
     const ownerId = url.searchParams.get('ownerId') || '';
@@ -163,7 +174,7 @@ export async function handleMemoryRoutes({ req, res, url, app, auth }) {
       text: body.text || '',
       privacy: body.privacy || 'private',
       weight: Number(body.weight) || 3,
-      source: 'manual',
+      source:'manual',...panelProof(body.text),
     });
     return sendJson(res, saved?.ok === false ? 400 : 200, saved);
   }
@@ -172,6 +183,15 @@ export async function handleMemoryRoutes({ req, res, url, app, auth }) {
     if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
     const body = await readJsonBody(req);
     return sendJson(res, 200, memoryService.deleteFact(body.id));
+  }
+
+  if (url.pathname === '/api/memory/claims/history' && req.method === 'GET') {
+    const claimId = Number(url.searchParams.get('id') || url.searchParams.get('claimId') || 0) || 0;
+    const ownerId = url.searchParams.get('ownerId') || '';
+    const limit = Number(url.searchParams.get('limit')) || 100;
+    const r = memoryService.claimHistory({ claimId, ownerId, limit });
+    if (r?.code === 'not_found') return sendJson(res, 404, { ok: false, code: 'not_found', message: '未找到事实记录' });
+    return sendJson(res, r?.ok === false ? 400 : 200, r);
   }
 
   if (url.pathname === '/api/memory/profiles' && req.method === 'GET') {

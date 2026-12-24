@@ -5,13 +5,44 @@ import { LITE_ROOT, createPaths, ensureDataDirs } from './paths.js';
 const EXAMPLE_FILE = path.join(LITE_ROOT, 'config.example.json');
 const DANGEROUS_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
-export function backupFileBeforeEdit(targetFile, backupsDir) {
+export function pruneEditBackups(backupsDir, { keepPerBase = 30 } = {}) {
+  if (!backupsDir || !fs.existsSync(backupsDir)) return { pruned: 0, reclaimedBytes: 0 };
+  const cap = Math.max(1, Number(keepPerBase) || 30);
+  const groups = new Map();
+  for (const name of fs.readdirSync(backupsDir)) {
+    const m = /^(.+?)\.\d{4}-\d{2}-\d{2}T[\d-]+Z\.bak$/.exec(name);
+    if (!m) continue;
+    const base = m[1];
+    if (!groups.has(base)) groups.set(base, []);
+    groups.get(base).push(name);
+  }
+  let pruned = 0;
+  let reclaimedBytes = 0;
+  for (const names of groups.values()) {
+    if (names.length <= cap) continue;
+    names.sort();
+    const toRemove = names.slice(0, names.length - cap);
+    for (const name of toRemove) {
+      const p = path.join(backupsDir, name);
+      try {
+        const st = fs.statSync(p);
+        fs.unlinkSync(p);
+        pruned += 1;
+        reclaimedBytes += Number(st.size) || 0;
+      } catch {}
+    }
+  }
+  return { pruned, reclaimedBytes };
+}
+
+export function backupFileBeforeEdit(targetFile, backupsDir, { keepPerBase = 30 } = {}) {
   if (!targetFile || !fs.existsSync(targetFile)) return null;
   fs.mkdirSync(backupsDir, { recursive: true });
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
   const safeBase = path.basename(targetFile).replace(/[^a-zA-Z0-9._-]/g, '_');
   const dst = path.join(backupsDir, `${safeBase}.${stamp}.bak`);
   fs.copyFileSync(targetFile, dst);
+  try { pruneEditBackups(backupsDir, { keepPerBase }); } catch {}
   return dst;
 }
 
@@ -53,6 +84,31 @@ export function loadDefaultConfig() {
   return JSON.parse(fs.readFileSync(EXAMPLE_FILE, 'utf8'));
 }
 
+// Drop retired scheduler options from the effective configuration and new patches.
+// Existing on-disk snapshots remain untouched; retain manual triple safeguards and
+// the actual inbox Qzone switch, which are independent of these removed schedules.
+export function stripRetiredChannelSettings(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+  const isRecord = x => x && typeof x === 'object' && !Array.isArray(x);
+  const omit = (x, keys) => {
+    const copy = { ...x };
+    for (const key of keys) delete copy[key];
+    return copy;
+  };
+  const out = { ...value };
+  if (isRecord(out.bili)) {
+    out.bili = omit(out.bili, ['night', 'commentWatch']);
+    if (isRecord(out.bili.triple)) out.bili.triple = omit(out.bili.triple, ['enabled', 'time', 'coin']);
+  }
+  if (isRecord(out.qzone)) out.qzone = omit(out.qzone, ['watch']);
+  if (isRecord(out.rss)) out.rss = omit(out.rss, ['pollIntervalMs', 'autoPoll', 'autoNotify']);
+  if (isRecord(out.capabilities)) out.capabilities = omit(out.capabilities, ['listenComment']);
+  if (isRecord(out.autonomy) && isRecord(out.autonomy.social)) {
+    out.autonomy = { ...out.autonomy, social: omit(out.autonomy.social, ['seedMode', 'minNeed', 'maxSeedsPerDay']) };
+  }
+  return out;
+}
+
 export function readConfig(paths = createPaths()) {
   ensureDataDirs(paths);
   const defaults = loadDefaultConfig();
@@ -90,6 +146,12 @@ export function readConfig(paths = createPaths()) {
     merged.audio.asr = merged.audio.asr || {};
     merged.audio.asr.model = envAsrModel;
   }
+  const envAudioEventsUrl = String(process.env.STELLAR_AUDIO_EVENTS_URL || '').trim();
+  if (envAudioEventsUrl) {
+    merged.audio = merged.audio || {};
+    merged.audio.events = merged.audio.events || {};
+    merged.audio.events.workerUrl = envAudioEventsUrl;
+  }
   if (process.env.STELLAR_LITE_PORT) {
     const p = Number(process.env.STELLAR_LITE_PORT);
     if (Number.isInteger(p) && p >= 1 && p <= 65535) merged.console.port = p;
@@ -104,7 +166,7 @@ export function readConfig(paths = createPaths()) {
     merged.ocr = merged.ocr || {};
     merged.ocr.provider = envOcrProv;
   }
-  return merged;
+  return stripRetiredChannelSettings(merged);
 }
 
 const SECRET_FIELD_PATHS = [
@@ -115,6 +177,8 @@ const SECRET_FIELD_PATHS = [
   ['town', 'bridge', 'code'],
   ['audio', 'asr', 'apiKey'],
   ['ocr', 'apiKey'],
+  ['web', 'searchApiKey'],
+  ['web', 'apiKey'],
 ];
 
 function getNestedParent(obj, pathParts) {
@@ -128,7 +192,7 @@ function getNestedParent(obj, pathParts) {
 }
 
 export function redactConfig(cfg) {
-  const copy = JSON.parse(JSON.stringify(cfg || {}));
+  const copy = stripRetiredChannelSettings(JSON.parse(JSON.stringify(cfg || {})));
   const mask = (v) => {
     const s = String(v || '').trim();
     if (!s) return '';
@@ -155,7 +219,7 @@ export function saveConfigPatch(paths, patch) {
   const current = fs.existsSync(paths.configFile)
     ? JSON.parse(fs.readFileSync(paths.configFile, 'utf8'))
     : loadDefaultConfig();
-  const cleanPatch = JSON.parse(JSON.stringify(patch || {}));
+  const cleanPatch = stripRetiredChannelSettings(JSON.parse(JSON.stringify(patch || {})));
   // 防止前端提交脱敏占位符 *** 覆盖真实密钥
   for (const pathParts of SECRET_FIELD_PATHS) {
     const parent = getNestedParent(cleanPatch, pathParts);

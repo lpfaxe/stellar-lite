@@ -587,7 +587,10 @@ export async function runSecretaryM3Tests({ testCase, app, tmpRoot, srv }) {
     const indexHtml = fs.readFileSync(path.join(root, 'console', 'public', 'index.html'), 'utf8');
     const appJs = fs.readFileSync(path.join(root, 'console', 'public', 'js', 'app.js'), 'utf8');
     const pageJs = fs.readFileSync(path.join(root, 'console', 'public', 'js', 'pages', 'work.js'), 'utf8');
-    assert.ok(indexHtml.includes('data-page="work"')); assert.ok(appJs.includes("from './pages/work.js'")); assert.ok(appJs.includes('renderWork')); assert.ok(pageJs.includes('/api/work/tick')); assert.ok(pageJs.includes('data-action="accept"'));
+    const { NAV_GROUPS: WORK_NAV } = await import('../console/public/js/navigation.js');
+    assert.ok(indexHtml.includes('id="mainNav"'), '导航由唯一配置生成');
+    assert.ok(WORK_NAV.some((g) => g.panels.some((p) => p.legacy === 'work' && p.page === 'work' && !p.dev)));
+    assert.ok(appJs.includes("from './pages/work.js'")); assert.ok(appJs.includes('renderWork')); assert.ok(pageJs.includes('/api/work/tick')); assert.ok(pageJs.includes('data-action="accept"'));
     const served = await call('GET', '/js/pages/work.js'); assert.equal(served.status, 200);
     const servedRaw = await (await fetch(base + '/js/pages/work.js', { headers: { cookie } })).text(); assert.ok(servedRaw.includes('renderWork'));
   });

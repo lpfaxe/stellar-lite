@@ -1,17 +1,23 @@
+import { createDouyinBrowserTool } from './douyin/browser-browse.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { assertPathInside } from '../../core/security/guards.js';
 import { safeFetch, safeFetchBuffer } from '../../core/security/safe-fetch.js';
-import { listCabinetNames, saveToCabinet, CABINET_INDEX } from './file-cabinet.js';
+import { listCabinetNames, saveToCabinet, readCabinetPreview } from './file-cabinet.js';
 import { extractDocument, MAX_LARGE_INPUT_BYTES, inspectPdfBuffer } from './doc-extract.js';
 import { pdfOutline, pdfReadDeep, pdfExtractFigure } from './pdf-deep.js';
 import { preloadWebImages, pickWebImages } from './webimg-sheet.js';
 import { isAudioFileName, transcribeAudio } from './audio-transcribe.js';
+import { analyzeAudioEvents, probeAudioEventsHealth } from './audio-events.js';
 import { plotFunction } from './diagram/function-plot.js';
 import { plotCurve } from './diagram/curve-plot.js';
 import { drawMindmap } from './diagram/mindmap.js';
 import { renderSvgToPng } from './diagram/render.js';
+import { VisualArtifactStore } from './diagram/artifacts.js';
+import { VisualService, visualErrorPayload } from './diagram/service.js';
 import { createImageStore } from '../../core/media/image-store.js';
+import { DouyinService } from './douyin/service.js';
+import { createDouyinSourceProvider } from './douyin/provider.js';
 
 const BING_NOISE_RE = /(?:bing\.com\/sa\/simg\/|facebook_sharing|r\.bing\.com\/)/i;
 
@@ -50,19 +56,49 @@ const OWNER_ONLY_MEDIA_ACTIONS = new Set([
   'pdf_figure',
   'spill_read',
   'audio_transcribe',
+  'audio_events',
   'image_save',
   'image_delete',
   'vlog_status',
 ]);
 
-export function createMediaTool({ paths, getConfig, spillStore = null }) {
+export function createMediaTool({ paths, getConfig, spillStore = null, visualArtifacts = null, visualFontResolver = undefined, visualRenderer = undefined, visualLogger = null, douyinService = null, douyinProvider = null, douyinBrowserRunner = null }) {
+  const browseDouyin = createDouyinBrowserTool({ paths, getConfig, runner: douyinBrowserRunner, getAttachmentBuffer: (ref, ctx) => getDouyin().readAttachmentForFrames(ref, ctx) });
   const images = getConfig ? createImageStore({ paths, getConfig }) : null;
   const webimgDir = path.join(paths.mediaDir, 'webimg');
   fs.mkdirSync(webimgDir, { recursive: true });
   fs.mkdirSync(paths.filesDir, { recursive: true });
+  let visuals = null;
+  const getVisuals = () => {
+    if (visuals) return visuals;
+    const store = visualArtifacts || new VisualArtifactStore({ root: path.join(paths.mediaDir, 'visuals'), getConfig, logger: visualLogger });
+    visuals = new VisualService({ store, getConfig, fontResolver: visualFontResolver, renderer: visualRenderer, logger: visualLogger });
+    return visuals;
+  };
+  let douyin = douyinService;
+  const getDouyin = () => {
+    if (douyin) return douyin;
+    douyin = new DouyinService({ paths, getConfig, logger: visualLogger, sourceProvider: douyinProvider || createDouyinSourceProvider({ paths, getConfig, logger: visualLogger }) });
+    return douyin;
+  };
 
   return async function executeMedia(args = {}, ctx = {}) {
     const act = String(args.action || '').trim().toLowerCase();
+    if (act === 'files_list' || act === 'files_read' || act === 'files_save') {
+      const execSource = String(ctx?.executionSource || '').trim().toLowerCase();
+      const execPrincipal = String(ctx?.executionPrincipal || '').trim().toLowerCase();
+      if (
+        !ctx
+        || ctx.isOwner !== true
+        || ctx.autonomySelf === true
+        || Boolean(String(ctx.workRunId || '').trim())
+        || ctx.inboxTriage === true
+        || ['autonomy', 'scheduled', 'proactive', 'work'].includes(execSource)
+        || ['autonomy', 'scheduled'].includes(execPrincipal)
+      ) {
+        throw new Error('权限不足：文件柜操作仅限主人会话执行');
+      }
+    }
     if (OWNER_ONLY_MEDIA_ACTIONS.has(act) && ctx && ctx.isOwner === false) {
       throw new Error('权限不足：文件柜、文档读取与图片夹写入/删除仅限主人会话执行');
     }
@@ -101,16 +137,7 @@ export function createMediaTool({ paths, getConfig, spillStore = null }) {
     }
 
     if (act === 'files_read') {
-      const name = path.basename(String(args.name || '').trim());
-      if (!name || name === CABINET_INDEX) throw new Error('禁止读取文件柜索引或非法文件名');
-      const target = assertPathInside(path.join(paths.filesDir, name), [paths.filesDir]);
-      const buf = fs.readFileSync(target);
-      return {
-        name,
-        bytes: buf.length,
-        text: buf.subarray(0, 64 * 1024).toString('utf8'),
-        truncated: buf.length > 64 * 1024,
-      };
+      return readCabinetPreview(paths.filesDir, args.name);
     }
 
     if (act === 'files_save') {
@@ -136,6 +163,22 @@ export function createMediaTool({ paths, getConfig, spillStore = null }) {
       const r = drawMindmap(args.tree, { width: args.width, height: args.height });
       const out = await renderSvgToPng(r.svg, { width: r.width, prefix: 'mindmap' });
       return { ok: true, file: out.file, width: out.width, height: out.height, bytes: out.bytes, meta: r.meta };
+    }
+
+    // V1–V3：受控 QQ 可视化（生成无外发副作用；模型只拿回不透明编号与尺寸/描述）。
+    if (act === 'diagram_visual') {
+      try { return await getVisuals().createVisual({ args, ctx }); }
+      catch (err) { return visualErrorPayload(err); }
+    }
+
+    if (act === 'diagram_last') {
+      try { return getVisuals().getLast({ ctx }); }
+      catch (err) { return visualErrorPayload(err); }
+    }
+
+    if (act === 'diagram_clear_last') {
+      try { return getVisuals().clearLast({ ctx }); }
+      catch (err) { return visualErrorPayload(err); }
     }
 
     if (act === 'webimg_list') {
@@ -358,6 +401,17 @@ export function createMediaTool({ paths, getConfig, spillStore = null }) {
       };
     }
 
+    if (act === 'douyin_browse' || act === 'douyin_browser_watch') return browseDouyin(act, args, ctx);
+
+    if (act === 'douyin_watch' || act === 'douyin_query') {
+      const svc = getDouyin();
+      try {
+        return act === 'douyin_watch' ? await svc.watch(args, ctx) : await svc.query(args, ctx);
+      } catch (err) {
+        return { ok: false, platform: 'douyin', action: act, code: String(err?.code || 'douyin.error'), error: String(err?.message || err || '抖音操作失败').replace(/\s+/g, ' ').slice(0, 500) };
+      }
+    }
+
     if (act === 'douyin_read') {
       const rawUrl = String(args.url || args.text || '').match(/https?:\/\/[^\s"'<>]+/)?.[0];
       if (!rawUrl) throw new Error('未检测到抖音链接');
@@ -389,6 +443,7 @@ export function createMediaTool({ paths, getConfig, spillStore = null }) {
           } catch {}
         }
       }
+      const eventsHealth = await probeAudioEventsHealth({ cfg });
       return {
         ok: true,
         enabled: audioCfg.enabled !== false,
@@ -396,6 +451,11 @@ export function createMediaTool({ paths, getConfig, spillStore = null }) {
         asrBaseUrl: audioCfg.asr?.baseUrl || '',
         asrModel: audioCfg.asr?.model || '',
         localCmdConfigured: Boolean(audioCfg.localCmd),
+        eventsEnabled: Boolean(eventsHealth.enabled),
+        eventsWorkerUrl: eventsHealth.workerUrl || '',
+        eventsWorkerHealthy: Boolean(eventsHealth.ok),
+        eventsWorkerReachable: Boolean(eventsHealth.reachable),
+        eventsWorkerDetail: eventsHealth,
         voiceDir,
         voiceFiles: files.length,
         voiceBytes: totalBytes,
@@ -410,12 +470,42 @@ export function createMediaTool({ paths, getConfig, spillStore = null }) {
       if (!isAudioFileName(file)) {
         throw new Error(`不支持的音频后缀：${path.extname(file) || '无'}（支持 mp3/wav/m4a/aac/flac/ogg/opus/wma/amr）`);
       }
-      return await transcribeAudio({
+      const tr = await transcribeAudio({
         filePath: file,
         fileName: path.basename(file),
         cfg,
         paths,
         language: args.language || '',
+      });
+      if (args.withEvents === true) {
+        const audioEvents = await analyzeAudioEvents({
+          filePath: file,
+          fileName: path.basename(file),
+          cfg,
+          prompt: String(args.prompt || ''),
+          maxDurationSec: args.maxDurationSec,
+        });
+        return { ...tr, audioEvents };
+      }
+      return tr;
+    }
+
+    if (act === 'audio_events') {
+      const cfg = getConfig ? getConfig() : {};
+      const rawPath = String(args.path || (args.name ? path.join(paths.filesDir, path.basename(String(args.name))) : '')).trim();
+      if (!rawPath) throw new Error('audio_events 需要提供 path 或文件柜文件名 name');
+      const file = assertPathInside(rawPath, [paths.filesDir, paths.mediaDir]);
+      if (!isAudioFileName(file)) {
+        throw new Error(`不支持的音频后缀：${path.extname(file) || '无'}（支持 mp3/wav/m4a/aac/flac/ogg/opus/wma/amr）`);
+      }
+      return await analyzeAudioEvents({
+        filePath: file,
+        fileName: path.basename(file),
+        cfg,
+        prompt: String(args.prompt || ''),
+        maxDurationSec: args.maxDurationSec,
+        includeSed: args.includeSed,
+        includeCaption: args.includeCaption,
       });
     }
 

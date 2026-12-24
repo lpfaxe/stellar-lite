@@ -12,6 +12,11 @@ CREATE TABLE IF NOT EXISTS cache_msg (
   kind TEXT NOT NULL DEFAULT 'text',
   text TEXT NOT NULL DEFAULT '',
   quote_id INTEGER,
+  source_message_id TEXT NOT NULL DEFAULT '',
+  source_role TEXT NOT NULL DEFAULT '',
+  fact_text TEXT NOT NULL DEFAULT '',
+  attachment_ids TEXT NOT NULL DEFAULT '[]',
+  media_caption TEXT NOT NULL DEFAULT '',
   at INTEGER NOT NULL,
   day_key TEXT NOT NULL,
   process_state TEXT NOT NULL DEFAULT 'new',
@@ -55,7 +60,8 @@ CREATE TABLE IF NOT EXISTS topic (
   suppressed INTEGER NOT NULL DEFAULT 0,
   hit_count INTEGER NOT NULL DEFAULT 0,
   last_hit_at INTEGER NOT NULL DEFAULT 0,
-  audit_at INTEGER NOT NULL DEFAULT 0
+  audit_at INTEGER NOT NULL DEFAULT 0,
+  activity_state TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_topic_cat ON topic(owner_id, tier, ended_at DESC);
 CREATE INDEX IF NOT EXISTS idx_topic_day ON topic(day_key, tier);
@@ -85,6 +91,12 @@ CREATE TABLE IF NOT EXISTS topic_msg (
   speaker_name TEXT NOT NULL DEFAULT '',
   text TEXT NOT NULL,
   at INTEGER NOT NULL,
+  source_cache_id INTEGER NOT NULL DEFAULT 0,
+  fact_text TEXT NOT NULL DEFAULT '',
+  source_message_id TEXT NOT NULL DEFAULT '',
+  source_role TEXT NOT NULL DEFAULT '',
+  attachment_ids TEXT NOT NULL DEFAULT '[]',
+  media_caption TEXT NOT NULL DEFAULT '',
   UNIQUE(topic_id, seq)
 );
 CREATE INDEX IF NOT EXISTS idx_tmsg_topic ON topic_msg(topic_id, seq);
@@ -227,10 +239,43 @@ CREATE TABLE IF NOT EXISTS fact (
   at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
   subject_id TEXT NOT NULL DEFAULT '',
+  claim_slot TEXT NOT NULL DEFAULT '',
+  claim_value_norm TEXT NOT NULL DEFAULT '',
+  claim_revision INTEGER NOT NULL DEFAULT 0,
+  claim_status TEXT NOT NULL DEFAULT 'active',
+  claim_parent_id INTEGER NOT NULL DEFAULT 0,
   UNIQUE(owner_id, kind, label)
 );
 CREATE INDEX IF NOT EXISTS idx_fact_owner ON fact(owner_id, weight DESC, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_fact_kind ON fact(kind, updated_at DESC);
+
+-- v9 可更正记忆：fact 是现行值投影；每次说法追加到 revision，不对旧版本做 UPDATE 文本。
+-- 关系（尤其是 old → new）和幂等回执单独保存；证据只存主人原话摘录与来源摘要。
+CREATE TABLE IF NOT EXISTS memory_claim_revision (
+  id INTEGER PRIMARY KEY, claim_id INTEGER NOT NULL, owner_id TEXT NOT NULL, slot_key TEXT NOT NULL,
+  revision_no INTEGER NOT NULL, kind TEXT NOT NULL, label TEXT NOT NULL, value_text TEXT NOT NULL,
+  value_norm TEXT NOT NULL, privacy TEXT NOT NULL DEFAULT 'private', weight INTEGER NOT NULL DEFAULT 3,
+  status TEXT NOT NULL DEFAULT 'active', relation TEXT NOT NULL DEFAULT 'initial', actor TEXT NOT NULL DEFAULT 'owner',
+  evidence_id INTEGER NOT NULL DEFAULT 0, source TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL,
+  UNIQUE(claim_id, revision_no)
+);
+CREATE INDEX IF NOT EXISTS idx_claim_rev_owner ON memory_claim_revision(owner_id, status, value_norm);
+CREATE TABLE IF NOT EXISTS memory_claim_correction (
+  id INTEGER PRIMARY KEY, owner_id TEXT NOT NULL, from_claim_id INTEGER NOT NULL DEFAULT 0, to_claim_id INTEGER NOT NULL DEFAULT 0,
+  from_revision_id INTEGER NOT NULL DEFAULT 0, to_revision_id INTEGER NOT NULL DEFAULT 0, relation TEXT NOT NULL,
+  old_value TEXT NOT NULL DEFAULT '', new_value TEXT NOT NULL DEFAULT '', actor TEXT NOT NULL DEFAULT 'owner',
+  evidence_id INTEGER NOT NULL DEFAULT 0, idempotency_key TEXT NOT NULL, request_hash TEXT NOT NULL,
+  result_json TEXT NOT NULL DEFAULT '{}', created_at INTEGER NOT NULL, UNIQUE(owner_id, idempotency_key)
+);
+CREATE INDEX IF NOT EXISTS idx_claim_corr_from ON memory_claim_correction(from_claim_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_claim_corr_to ON memory_claim_correction(to_claim_id, created_at DESC);
+CREATE TABLE IF NOT EXISTS memory_claim_evidence (
+  id INTEGER PRIMARY KEY, owner_id TEXT NOT NULL, message_excerpt TEXT NOT NULL, message_hash TEXT NOT NULL,
+  note TEXT NOT NULL DEFAULT '', event_type TEXT NOT NULL DEFAULT '', conversation_key TEXT NOT NULL DEFAULT '',
+  session_key TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL,
+  source_message_id TEXT NOT NULL DEFAULT '', speaker_id TEXT NOT NULL DEFAULT '',
+  message_at INTEGER NOT NULL DEFAULT 0, source_role TEXT NOT NULL DEFAULT '', cache_msg_id INTEGER NOT NULL DEFAULT 0
+);
 
 -- ⑫ 记忆分区与主体（2026-11-27）。区域页不存正文，按 region 实时生成；
 --    主体页 memory_page 才是「关于这个人/这件事我现在怎么看」。
@@ -329,6 +374,7 @@ CREATE TABLE IF NOT EXISTS memory_scene (
   life_state TEXT NOT NULL DEFAULT 'probation',
   superseded_by TEXT NOT NULL DEFAULT '',
   suppressed INTEGER NOT NULL DEFAULT 0,
+  activity_state TEXT NOT NULL DEFAULT '',
   UNIQUE(region_id, subject_id, kind, title)
 );
 CREATE INDEX IF NOT EXISTS idx_scene_region ON memory_scene(region_id, status, updated_at DESC);
@@ -398,4 +444,3 @@ CREATE TABLE IF NOT EXISTS memory_scene_quote (
   PRIMARY KEY (scene_id, topic_id, seq)
 );
 CREATE INDEX IF NOT EXISTS idx_squote_scene ON memory_scene_quote(scene_id, score DESC);
-

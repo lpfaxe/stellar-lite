@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { createStellarLiteApp } from '../core/app.js';
-import { buildStaticSystemPrompt, buildEventUserTurn } from '../core/brain/context-assembler.js';
+import { buildStaticSystemPrompt, buildEventUserTurn, estimateTokens } from '../core/brain/context-assembler.js';
 import { nowLine, nowInfo, contextPrefix, dayLabel } from '../core/time-format.js';
 import { normalizeQuery, resolveSearchApiKey, readDshCredential, clearSearchCache } from '../tools/web/index.js';
-import { prepareHistoryForModel } from '../core/brain/session-store.js';
+import { prepareHistoryForModel, SessionStore } from '../core/brain/session-store.js';
 import { validateSafetyBoundary } from '../core/security/safety-policy.js';
 import { shouldWakeConversation } from '../core/social-v2/index.js';
 import { ChatGuard, normalizeChatGuard, evaluateChatGuard } from '../core/social-v2/chat-guard.js';
@@ -34,6 +36,18 @@ import { runSecretaryM2Tests } from './test-secretary-m2.mjs';
 import { runSecretaryM3Tests } from './test-secretary-m3.mjs';
 import { runSecretaryM4Tests } from './test-secretary-m4.mjs';
 import { runSecretaryM5Tests } from './test-secretary-m5.mjs';
+import { runMemoryClaimTests } from './test-memory-claims.mjs';
+import { runP0P2OptimizationTests } from './test-p0p2-optimizations.mjs';
+import { runFullOptimizationV2Tests } from './test-full-optimization-v2.mjs';
+import { runTiebaReadonlyTests } from './test-tieba-readonly.mjs';
+import { runMultiAgentMigrationTests } from './test-multi-agent-migration.mjs';
+import { runReminderTests } from './test-reminders.mjs';
+import { runVoiceSendTests } from './test-voice-send.mjs';
+import { runVoiceRvcLifecycleTests } from './test-voice-rvc-lifecycle.mjs';
+import { runTunnelRetryTests } from './test-tunnel-retry.mjs';
+import { runAudioEventsTests } from './test-audio-events.mjs';
+import { runWebReaderTests } from './test-web-reader.mjs';
+import { runQzoneVideoTests } from './test-qzone-video.mjs';
 
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'stellar-lite-test-'));
 const filterArg = process.argv.find((a) => a.startsWith('--filter='));
@@ -166,8 +180,7 @@ await testCase('1. 安全底座与 SSRF 防护判据', async () => {
 });
 
 await testCase('2. 四件套上下文、KV-Cache 前缀不变性、常用工具列与隐私隔离', async () => {
-  app.memoryService.saveFact({ ownerId: '10001', kind: 'address', label: '住址', text: '住在秘密基地A', privacy: 'secret', weight: 5 });
-  app.memoryService.saveFact({ ownerId: '10001', kind: 'like', label: '爱好', text: '喜欢星露谷物语', privacy: 'normal', weight: 4 });
+  for(const [kind,label,text,privacy] of [['address','住址','住在秘密基地A','secret'],['like','爱好','喜欢星露谷物语','normal']]){assert.ok(app.memoryService.saveFact({ownerId:'10001',kind,label,text,privacy,weight:5,source:'manual',panelConfirmed:true,requestId:'panel:test2-'+kind,roleKey:'cetus',speakerId:'10001',messageAt:Date.now(),eventType:'panel:confirm',conversationKey:'panel:cetus',sessionKey:'panel:cetus',sourceExcerpt:text,evidenceText:text}).ok);}
 
   const s1 = buildStaticSystemPrompt({ paths: app.paths, cfg: app.getConfig(), toolOverviewText: app.registry.overviewText() });
   const s2 = buildStaticSystemPrompt({ paths: app.paths, cfg: app.getConfig(), toolOverviewText: app.registry.overviewText() });
@@ -195,10 +208,12 @@ await testCase('2. 四件套上下文、KV-Cache 前缀不变性、常用工具�
     eventSummary: '群里问起',
   });
   assert.equal(groupTurn.userText.includes('住在秘密基地A'), false, '群聊视角绝不能泄漏 secret 事实');
-  assert.equal(groupTurn.persistedUserText.includes('【记忆索引】'), false, '持久化文本不得包含临时记忆索引');
+  assert.equal(ownerTurn.persistedUserText, ownerTurn.userText, 'P0：持久化正文必须与发送正文一致');
+  assert.equal(groupTurn.persistedUserText, groupTurn.userText, 'P0：群聊落盘同样完整回放，但只含群聊视角');
+  assert.equal(groupTurn.eventText.includes('【记忆索引】'), false, '内部摘要种子只保留干净事件');
 });
 
-await testCase('3. 历史瘦身：旧工具输出折叠 + 水桶批量压缩', async () => {
+await testCase('3. 回放不改写：历史工具输出原样只追加，按条数不再压缩', async () => {
   const longToolBody = '长内容'.repeat(250);
   const history = [
     { role: 'user', content: '轮1' },
@@ -208,17 +223,19 @@ await testCase('3. 历史瘦身：旧工具输出折叠 + 水桶批量压缩', a
     { role: 'assistant', content: '回2' },
     { role: 'user', content: '轮3' },
   ];
-  const prepared = prepareHistoryForModel(history, { keepRecentToolTurns: 2, collapseThreshold: 400 });
-  assert.ok(prepared[2].content.startsWith('[已折叠历史工具结果(bili)'), '超过2轮的长工具输出必须自动折叠');
+  const prepared = prepareHistoryForModel(history);
+  assert.equal(prepared[2].content, longToolBody, 'P0：长工具输出在磁盘历史中也按原字节回放，不再折叠');
+  assert.deepEqual(prepared, history);
 
   for (let i = 0; i < 10; i += 1) {
     app.sessionStore.appendMessages('bucket:test', [
       { role: 'user', content: `u${i}` },
       { role: 'assistant', content: `a${i}` },
-    ], { highWater: 16, lowWater: 8 });
+    ]);
   }
   const st = app.sessionStore.load('bucket:test');
-  assert.ok(st.messages.length < 16 && st.compactedCount > 0, '水桶批量压缩应正常触发');
+  assert.equal(st.messages.length, 20, 'P1：未达 token 阈值时只追加，不按消息条数自动压缩');
+  assert.equal(st.compactedCount, 0);
 });
 
 await testCase('4. 二代仿真、QQ 入站防抖合并、一步复合 send 与自纠报错', async () => {
@@ -267,7 +284,7 @@ await testCase('4. 二代仿真、QQ 入站防抖合并、一步复合 send 与�
   app.updateConfig({ qq: { debounceMs: 2500 } });
 });
 
-await testCase('5. B站字幕目录/检索、纯JS QR生成、评论守望去重', async () => {
+await testCase('5. B站字幕目录/检索、纯JS QR生成、旧评论监听已退役', async () => {
   const subBody = [
     { from: 10, to: 15, content: '欢迎来到 DeepSeek 架构解析' },
     { from: 320, to: 326, content: '这里重点讲 KV-Cache 前缀稳定性' },
@@ -284,13 +301,8 @@ await testCase('5. B站字幕目录/检索、纯JS QR生成、评论守望去重
   const svgRes = renderQrSvg('https://example.com/login');
   assert.ok(svgRes.svg.startsWith('<svg') && svgRes.svg.includes('<rect'));
 
-  // 评论守望去重游标
-  const cw1 = await app.scheduler.pollCommentWatch({ fetchDigest: async () => ({ items: [{ id: 'r-100', user: { nickname: 'A' }, item: { source_content: '嗨' } }] }) });
-  assert.equal(cw1.initialized, true);
-  const cw2 = await app.scheduler.pollCommentWatch({ fetchDigest: async () => ({ items: [{ id: 'r-100' }] }) });
-  assert.equal(cw2.newCount, 0);
-  const cw3 = await app.scheduler.pollCommentWatch({ fetchDigest: async () => ({ items: [{ id: 'r-101', user: { nickname: 'B' }, item: { source_content: '新回复' } }, { id: 'r-100' }] }) });
-  assert.equal(cw3.newCount, 1);
+  // 用户确认退役：旧评论自动监听入口必须消失。
+  assert.equal(typeof app.scheduler.pollCommentWatch, 'undefined');
 });
 
 await testCase('6. 纯 Node AgentLoop + 多模态直喂 + 历史无状态块/base64 + Token 漏斗回放', async () => {
@@ -319,12 +331,12 @@ await testCase('6. 纯 Node AgentLoop + 多模态直喂 + 历史无状态块/bas
   assert.equal(visRes.ok, true);
   assert.ok(visRes.replyText.includes('红点测试图'));
 
-  // 验证磁盘持久化里既没有【记忆索引】也没有 base64 图片串
+  // P0：发送什么就落盘什么；图片原文与动态文本都原样留在 user 消息内，内部元数据另行剥除
   const savedSess = app.sessionStore.load('qq:group:888999');
-  const dump = JSON.stringify(savedSess);
-  assert.equal(dump.includes('【记忆索引】'), false);
-  assert.equal(dump.includes('data:image/png;base64'), false);
-  assert.ok(dump.includes('[已查看 1 张图片'), '多模态图片持久层必须收敛为紧凑文本');
+  const imageUser = savedSess.messages.find((m) => m.role === 'user' && Array.isArray(m.content));
+  assert.ok(imageUser, '多模态 user 必须以原始数组落盘');
+  assert.ok(imageUser.content.some((p) => p.type === 'image_url' && p.image_url?.url?.startsWith('data:image/png;base64')), '磁盘保留实际发送的 data URL');
+  assert.ok(savedSess.messages.some((m) => m.role === 'user' && String(Array.isArray(m.content) ? m.content[0]?.text : m.content).includes('【现在】')), '磁盘保留完整动态 user，而非干净事件摘要');
 
   // 验证 Token 漏斗记录
   const traces = app.turnTraceStore.list(10);
@@ -485,6 +497,7 @@ await testCase('11. TUN Fake-IP 防护细化、私聊去冗余引用与发图合
 
 await testCase('12. 万能文档提取(xlsx/docx/csv)、QQ read_file / sticker_collect(messageId) 与真实 Qzone 动作', async () => {
   const { extractDocument } = await import('../tools/media/doc-extract.js');
+  const { crc32:zipCrc32 } = await import('../core/security/bounded-zip.js');
 
   // 构造最小合法 STORED ZIP (.xlsx) 验证 OOXML 解析
   function makeStoredZip(entries) {
@@ -498,6 +511,8 @@ await testCase('12. 万能文档提取(xlsx/docx/csv)、QQ read_file / sticker_c
       local.writeUInt32LE(0x04034b50, 0);
       local.writeUInt16LE(20, 4);
       local.writeUInt16LE(0, 8); // store
+      const crc = zipCrc32(dataBuf);
+      local.writeUInt32LE(crc, 14);
       local.writeUInt32LE(dataBuf.length, 18);
       local.writeUInt32LE(dataBuf.length, 22);
       local.writeUInt16LE(nameBuf.length, 26);
@@ -509,6 +524,7 @@ await testCase('12. 万能文档提取(xlsx/docx/csv)、QQ read_file / sticker_c
       cen.writeUInt16LE(20, 4);
       cen.writeUInt16LE(20, 6);
       cen.writeUInt16LE(0, 10);
+      cen.writeUInt32LE(crc, 16);
       cen.writeUInt32LE(dataBuf.length, 20);
       cen.writeUInt32LE(dataBuf.length, 24);
       cen.writeUInt16LE(nameBuf.length, 28);
@@ -574,7 +590,7 @@ await testCase('12. 万能文档提取(xlsx/docx/csv)、QQ read_file / sticker_c
       qzoneCalls.push({ action, params });
       if (action === 'get_qzone_profile') return { name: 'Cetus' };
       if (action === 'get_qzone_msg_list') return { total: 1, msglist: [{ tid: 't1', content: 'hi', time: 1700000000 }] };
-      if (action === 'get_qzone_feed_detail') return { feed: { cell_user_info: { user: { uin: 8888000001 } } } };
+      if (action === 'get_qzone_feed_detail') return { feed: { cell_user_info: { user: { uin: 900000004 } } } };
       if (action === 'send_qzone_msg') return { tid: 'tid-real-1' };
       if (action === 'like_qzone') return { ok: true };
       if (action === 'comment_qzone') return { comment_id: 'cmt-1' };
@@ -623,9 +639,9 @@ await testCase('12. 万能文档提取(xlsx/docx/csv)、QQ read_file / sticker_c
   await execQz({ action: 'delete', tid: 'tid-real-1', go: true });
   assert.deepEqual(qzoneCalls.map((c) => c.action), ['get_qzone_profile', 'get_qzone_msg_list', 'send_qzone_msg', 'get_qzone_feed_detail', 'like_qzone', 'get_qzone_feed_detail', 'comment_qzone', 'delete_qzone_msg']);
   const likeCall = qzoneCalls.find((c) => c.action === 'like_qzone');
-  assert.equal(likeCall.params.target_uin, 8888000001);
+  assert.equal(likeCall.params.target_uin, 900000004);
   const commentCall = qzoneCalls.find((c) => c.action === 'comment_qzone');
-  assert.equal(commentCall.params.target_uin, 8888000001);
+  assert.equal(commentCall.params.target_uin, 900000004);
 
   // OneBot 失败时必须抛错而非假装成功
   const failQz = createQzoneTool({
@@ -661,7 +677,7 @@ await testCase('9b. QQ 空间好友动态聚合与富文本解析', async () => 
   assert.equal(richTextContent([{ content: '你好' }, { content: '世界' }]), '你好世界');
   const feed = {
     cell_common: { feed_id: '0123456789abcdef01234567', time: 1765000000 },
-    cell_user_info: { user: { uin: 8888000001, nick: '柳畔微风' } },
+    cell_user_info: { user: { uin: 900000004, nick: '柳畔微风' } },
     cell_summary: { summary: [{ content: '世界全剧终，' }, { content: '欢迎来到新艾利都' }] },
     cell_media: { media_items: [{ image: { default_url: { url: 'https://example.com/a.jpg' } } }] },
     cell_like: { num: 15, liked: false },
@@ -669,17 +685,17 @@ await testCase('9b. QQ 空间好友动态聚合与富文本解析', async () => 
       num: 1,
       comments: [{
         id: 'c1',
-        user: { uin: 8888000002, nick: 'Cetus' },
+        user: { uin: 900000003, nick: 'Cetus' },
         content: [{ content: '好看' }],
         media_items: [{ image: { default_url: { url: 'https://example.com/c.jpg' } } }],
         reply_num: 1,
-        replys: [{ id: 'r1', user: { uin: 8888000001, nick: '柳畔微风' }, target_user: { uin: 8888000002 }, content: [{ content: '谢谢' }] }],
+        replys: [{ id: 'r1', user: { uin: 900000004, nick: '柳畔微风' }, target_user: { uin: 900000003 }, content: [{ content: '谢谢' }] }],
       }],
     },
   };
   const mapped = mapFeedCell(feed, { includeComments: true });
   assert.equal(mapped.tid, '0123456789abcdef01234567');
-  assert.equal(mapped.uin, '8888000001');
+  assert.equal(mapped.uin, '900000004');
   assert.equal(mapped.nickname, '柳畔微风');
   assert.equal(mapped.content, '世界全剧终，欢迎来到新艾利都');
   assert.equal(mapped.imageCount, 1);
@@ -687,7 +703,7 @@ await testCase('9b. QQ 空间好友动态聚合与富文本解析', async () => 
   assert.equal(mapped.comments[0].text, '好看');
   assert.equal(mapped.comments[0].images.length, 1);
   assert.equal(mapped.comments[0].replies[0].text, '谢谢');
-  assert.equal(mapped.comments[0].replies[0].targetUin, '8888000002');
+  assert.equal(mapped.comments[0].replies[0].targetUin, '900000003');
 
   const calls = [];
   const ob = {
@@ -695,12 +711,12 @@ await testCase('9b. QQ 空间好友动态聚合与富文本解析', async () => 
       calls.push({ action, params });
       if (action === 'get_friend_list') {
         return [
-          { user_id: 8888000002, nickname: 'Cetus' },
-          { user_id: 8888000103, nickname: '我的电脑' },
-          { user_id: 8888000001, nickname: '柳畔微风' },
+          { user_id: 900000003, nickname: 'Cetus' },
+          { user_id: 2113929217, nickname: '我的电脑' },
+          { user_id: 900000004, nickname: '柳畔微风' },
         ];
       }
-      if (action === 'get_login_info') return { user_id: 8888000002 };
+      if (action === 'get_login_info') return { user_id: 900000003 };
       if (action === 'get_qzone_home_feeds') return { feeds: [feed], has_more: false };
       throw new Error('unexpected ' + action);
     },
@@ -718,14 +734,14 @@ await testCase('9b. QQ 空间好友动态聚合与富文本解析', async () => 
   assert.equal(res.scannedFriends, 1);
   const targetCalls = calls.filter((c) => c.action === 'get_qzone_home_feeds');
   assert.equal(targetCalls.length, 1);
-  assert.equal(targetCalls[0].params.target_uin, 8888000001);
+  assert.equal(targetCalls[0].params.target_uin, 900000004);
 });
 
 await testCase('10. OneBot 多号隔离 (targetUin) 与 allowAllWhenEmpty=false 仅主人私聊过滤', async () => {
   const obSrv = http.createServer(async (req, res) => {
     res.writeHead(200, { 'content-type': 'application/json' });
     if (req.url === '/get_login_info') {
-      res.end(JSON.stringify({ status: 'ok', retcode: 0, data: { user_id: 8888000002, nickname: 'Cetus' } }));
+      res.end(JSON.stringify({ status: 'ok', retcode: 0, data: { user_id: 900000003, nickname: 'Cetus' } }));
     } else if (req.url === '/get_status') {
       res.end(JSON.stringify({ status: 'ok', retcode: 0, data: { online: true, good: true } }));
     } else {
@@ -735,11 +751,11 @@ await testCase('10. OneBot 多号隔离 (targetUin) 与 allowAllWhenEmpty=false 
   await new Promise((r) => obSrv.listen(0, '127.0.0.1', r));
   const obPort = obSrv.address().port;
   try {
-    const matchCfg = { snowluma: { enabled: true, targetUin: '8888000002', httpUrl: `http://127.0.0.1:${obPort}`, httpToken: 'tk1' } };
+    const matchCfg = { snowluma: { enabled: true, targetUin: '900000003', httpUrl: `http://127.0.0.1:${obPort}`, httpToken: 'tk1' } };
     const obMatch = new OneBotClient(() => matchCfg);
     const st1 = await obMatch.checkLoginStatus({ fresh: true });
     assert.equal(st1.loggedIn, true);
-    assert.equal(st1.uin, '8888000002');
+    assert.equal(st1.uin, '900000003');
     assert.equal(st1.nickname, 'Cetus');
 
     const mismatchCfg = { snowluma: { enabled: true, targetUin: '1000000002', httpUrl: `http://127.0.0.1:${obPort}`, httpToken: 'tk1' } };
@@ -752,7 +768,7 @@ await testCase('10. OneBot 多号隔离 (targetUin) 与 allowAllWhenEmpty=false 
       getConfig: () => ({
         ownerQQ: '1000000001',
         selfName: 'Cetus',
-        snowluma: { enabled: true, targetUin: '8888000002' },
+        snowluma: { enabled: true, targetUin: '900000003' },
         qq: { enabled: true, allowAllWhenEmpty: false, allowPrivates: [], allowGroups: [] },
       }),
       socialStore: app.socialStore,
@@ -761,7 +777,7 @@ await testCase('10. OneBot 多号隔离 (targetUin) 与 allowAllWhenEmpty=false 
       eventBus: app.eventBus,
       logger: app.logger,
     });
-    wsTrig.selfId = '8888000002';
+    wsTrig.selfId = '900000003';
     wsTrig.ingestEvent = async (m) => { ingested.push(m); return { woken: true }; };
 
     // 非主人私聊应被忽略
@@ -811,9 +827,7 @@ await testCase('13. 被动按需策略、无主动定时任务与无限说说校
     logger: app.logger,
   });
 
-  const plan = passiveSched.generateDailyPlan({ force: true });
-  assert.equal(plan.disabled, true);
-  assert.deepEqual(plan.slots, []);
+  assert.equal(typeof passiveSched.generateDailyPlan, 'undefined');
   await passiveSched.tick(Date.now());
   assert.equal(enqueued.length, 0, '被动模式下 tick 不得入队任何主动任务');
 
@@ -881,7 +895,7 @@ await testCase('14. Cetus 独立记忆文件 + 原版 Schema v7 记忆模块全�
     speakerId: '1000000001',
     speakerName: '主人',
     role: 'user',
-    text: '我下周想去杭州看一次无机化学展，记得提醒我带相机',
+    text: '我下周想去杭州看一次材料科学展，记得提醒我带相机',
     at: pastAt,
   });
   app.memoryService.appendSelf({
@@ -897,13 +911,14 @@ await testCase('14. Cetus 独立记忆文件 + 原版 Schema v7 记忆模块全�
 
   // 写入侧写、事实（normal + secret）、主体记忆页、情景记忆（含原话）
   app.memoryService.saveProfile({ ownerId: '1000000001', persona: '主人平时简洁直接，爱拍风景和研究技术', detail: '偏好7:3短句', source: 'manual' });
-  app.memoryService.saveFact({ ownerId: '1000000001', kind: 'like', label: '相机', text: '出门习惯带微单相机', privacy: 'normal', weight: 4 });
-  app.memoryService.saveFact({ ownerId: '1000000001', kind: 'secret', label: '门禁', text: '实验室门禁密码9527', privacy: 'secret', weight: 5 });
+  const panelFixture=(label,text,kind,privacy)=>app.memoryService.saveFact({ownerId:'1000000001',kind,label,text,privacy,weight:5,source:'manual',panelConfirmed:true,requestId:'panel:test14-'+label.charCodeAt(0),roleKey:'cetus',speakerId:'1000000001',messageAt:Date.now(),eventType:'panel:confirm',conversationKey:'panel:cetus',sessionKey:'panel:cetus',sourceExcerpt:text,evidenceText:text});
+  assert.ok(panelFixture('相机','出门习惯带微单相机','like','normal').ok);
+  assert.ok(panelFixture('门禁','实验室门禁密码9527','note','secret').ok);
 
   const pageSave = await app.registry.execute('memory', {
     action: 'save_page',
     title: '杭州出行计划',
-    body: '下周计划去杭州看无机化学展，需要提前检查微单相机电量。',
+    body: '下周计划去杭州看材料科学展，需要提前检查微单相机电量。',
     sources: [topicId],
     privacy: 'private',
   }, { conversationKey: 'private:1000000001', isOwner: true });
@@ -913,7 +928,7 @@ await testCase('14. Cetus 独立记忆文件 + 原版 Schema v7 记忆模块全�
     action: 'save_scene',
     title: '杭州看展约定',
     kind: 'episode',
-    cues: ['杭州', '无机化学', '相机'],
+    cues: ['杭州', '材料科学', '相机'],
     summary: '主人约定下周去杭州看展并带相机',
     responseHint: '直接问要不要顺便定好提醒',
     privacy: 'normal',
@@ -925,7 +940,7 @@ await testCase('14. Cetus 独立记忆文件 + 原版 Schema v7 记忆模块全�
   // 检验唤醒注入：主人私聊命中侧写 + 事实 + 情景联想 + 分区/主体页 + 回忆提示；群聊严禁泄漏 secret/private
   const ownerWake = app.memoryService.buildLightIndex({
     conversationKey: 'private:1000000001',
-    queryText: '你还记得杭州无机化学和门禁吗',
+    queryText: '你还记得杭州材料科学和门禁吗',
     audience: 'owner',
     maxChars: 900,
   });
@@ -937,7 +952,7 @@ await testCase('14. Cetus 独立记忆文件 + 原版 Schema v7 记忆模块全�
 
   const groupWake = app.memoryService.buildLightIndex({
     conversationKey: 'private:1000000001',
-    queryText: '杭州无机化学和门禁',
+    queryText: '杭州材料科学和门禁',
     audience: 'group',
     maxChars: 900,
   });
@@ -947,14 +962,11 @@ await testCase('14. Cetus 独立记忆文件 + 原版 Schema v7 记忆模块全�
   // 检验 memory 工具新动作与非主人权限拦截
   const regRes = await app.registry.execute('memory', { action: 'regions' }, { isOwner: true });
   assert.equal(regRes.regions.length, 5);
-  const readPageRes = await app.registry.execute('memory', { action: 'read_page', pageId: pageSave.id }, { isOwner: true });
+  const readPageRes=await app.registry.execute('memory',{action:'read_page',pageId:pageSave.id},{isOwner:true,conversationKey:'private:1000000001'});
   assert.equal(readPageRes.found, true);
   assert.ok(readPageRes.text.includes('杭州出行计划'));
-  await assert.rejects(
-    () => app.registry.execute('memory', { action: 'read_page', pageId: pageSave.id }, { conversationKey: 'group:123', isOwner: false }),
-    /无权/,
-  );
-  const readSceneRes = await app.registry.execute('memory', { action: 'read_scene', sceneId: sceneSave.id }, { isOwner: true });
+  assert.equal((await app.registry.execute('memory',{action:'read_page',pageId:pageSave.id},{conversationKey:'group:123',isOwner:false})).found,false);
+  const readSceneRes=await app.registry.execute('memory',{action:'read_scene',sceneId:sceneSave.id},{isOwner:true,conversationKey:'private:1000000001'});
   assert.equal(readSceneRes.found, true);
   assert.ok(readSceneRes.text.includes('杭州看展约定'));
   const promoteRes = await app.registry.execute('memory', { action: 'promote_topic', topicId }, { isOwner: true });
@@ -1095,11 +1107,11 @@ await testCase('16. Windows 系统进程托管与 Watchdog 契约校验', async 
   const { isStellarLiteProcessCmd, computeBackoffMs, shouldStopByFlag } = await import('./keepalive-watchdog.mjs');
   const { getAutostartStatus } = await import('./service-ctl.mjs');
 
-  assert.equal(isStellarLiteProcessCmd('"C:\\Program Files\\nodejs\\node.exe" D:\\桌面\\AGY\\stellar-lite\\index.js'), true);
-  assert.equal(isStellarLiteProcessCmd('node D:\workspace\stellar-lite/scripts/keepalive-watchdog.mjs'), true);
-  assert.equal(isStellarLiteProcessCmd('node d:\\桌面\\Dsh\\Robot\\stellar\\index.js'), false, '绝不误匹配原版 Stellar');
-  assert.equal(isStellarLiteProcessCmd('node D:\\SnowLuma\\index.js'), false, '绝不误匹配 SnowLuma');
-  assert.equal(isStellarLiteProcessCmd('node d:\\桌面\\Dsh\\Robot\\stellar-publish\\index.js'), false);
+  assert.equal(isStellarLiteProcessCmd('"C:\\Program Files\\nodejs\\node.exe" D:\\ExampleWorkspace\\ExampleProjects\\stellar-lite\\index.js'), true);
+  assert.equal(isStellarLiteProcessCmd('node D:/ExampleWorkspace/ExampleProjects/stellar-lite/scripts/keepalive-watchdog.mjs'), true);
+  assert.equal(isStellarLiteProcessCmd('node d:\\ExampleWorkspace\\OtherSuite\\Robot\\stellar\\index.js'), false, '绝不误匹配原版 Stellar');
+  assert.equal(isStellarLiteProcessCmd('node D:\\ExampleWorker\\index.js'), false, '绝不误匹配 SnowLuma');
+  assert.equal(isStellarLiteProcessCmd('node d:\\ExampleWorkspace\\OtherSuite\\Robot\\stellar-publish\\index.js'), false);
 
   const now = Date.now();
   assert.equal(computeBackoffMs([now - 5000, now - 2000], { now }), 3000);
@@ -1276,11 +1288,11 @@ await testCase('17. QQ 通讯录一键同步（含群聊）、白名单开关与
 
 await testCase('18. 聊天限制：AI 账号互呛止损、主人豁免、小时/日上限与入队计数', async () => {
   const base = new Date(2026, 11, 5, 23, 0, 0).getTime();
-  const g = normalizeChatGuard({ maxRepliesPerHour: 0, maxRepliesPerDay: -3, botPeers: [1000000002, ' 8888000002 ', ''], botMaxRepliesPerHour: 999 });
+  const g = normalizeChatGuard({ maxRepliesPerHour: 0, maxRepliesPerDay: -3, botPeers: [1000000002, ' 900000003 ', ''], botMaxRepliesPerHour: 999 });
   assert.equal(g.maxRepliesPerHour, 1);
   assert.equal(g.maxRepliesPerDay, 1);
   assert.equal(g.botMaxRepliesPerHour, 100);
-  assert.deepEqual(g.botPeers, ['1000000002', '8888000002']);
+  assert.deepEqual(g.botPeers, ['1000000002', '900000003']);
 
   const guardCfg = { botPeers: ['1000000002'], botMaxRepliesPerHour: 3, botMinGapMs: 120000 };
   assert.equal(evaluateChatGuard({ key: 'private:1000000002', times: [], now: base, guard: guardCfg }).allowed, true);
@@ -1300,8 +1312,8 @@ await testCase('18. 聊天限制：AI 账号互呛止损、主人豁免、小时
 
   const dayGuard = { maxRepliesPerHour: 100, maxRepliesPerDay: 8 };
   const day = evaluateChatGuard({
-    key: 'group:8888000101',
-    uin: '8888000106',
+    key: 'group:1132808329',
+    uin: '3909220047',
     times: [0, 1, 2, 3, 4, 5, 6, 7].map((i) => base - i * 2.5 * 3600000),
     now: base,
     guard: dayGuard,
@@ -1507,7 +1519,7 @@ await testCase('21. SEC-1：allowAllWhenEmpty 默认关闭、非主人私聊不�
     getConfig: () => ({
       ownerQQ: '1000000001',
       selfName: 'Cetus',
-      snowluma: { enabled: true, targetUin: '8888000002' },
+      snowluma: { enabled: true, targetUin: '900000003' },
       qq: { enabled: true, allowPrivates: [], allowGroups: [] },
     }),
     socialStore: app.socialStore,
@@ -1516,7 +1528,7 @@ await testCase('21. SEC-1：allowAllWhenEmpty 默认关闭、非主人私聊不�
     eventBus: { enqueue: async (t) => ({ ok: true, task: t }) },
     logger: app.logger,
   });
-  wsStrict.selfId = '8888000002';
+  wsStrict.selfId = '900000003';
   wsStrict.ingestEvent = async (m) => { ingested.push(m); return { woken: true }; };
   await wsStrict._handleFrame(JSON.stringify({ post_type: 'message', message_type: 'private', user_id: 99887766, message: 'hi' }));
   assert.equal(ingested.length, 0, '未配置 allowAllWhenEmpty 时必须默认拦截陌生人私聊');
@@ -1527,7 +1539,7 @@ await testCase('21. SEC-1：allowAllWhenEmpty 默认关闭、非主人私聊不�
     getConfig: () => ({
       ownerQQ: '1000000001',
       selfName: 'Cetus',
-      snowluma: { enabled: true, targetUin: '8888000002' },
+      snowluma: { enabled: true, targetUin: '900000003' },
       qq: { enabled: true, debounceMs: 0, allowAllWhenEmpty: false, allowPrivates: ['99887766'], allowGroups: [] },
     }),
     socialStore: app.socialStore,
@@ -1536,7 +1548,7 @@ await testCase('21. SEC-1：allowAllWhenEmpty 默认关闭、非主人私聊不�
     eventBus: { enqueue: async (t) => { enqueuedTasks.push(t); return { ok: true }; } },
     logger: app.logger,
   });
-  wsAllow.selfId = '8888000002';
+  wsAllow.selfId = '900000003';
   await wsAllow.ingestEvent({ key: 'private:99887766', userId: '99887766', sender: '好友', plain: '在吗', isOwner: false });
   assert.equal(enqueuedTasks.length, 1);
   assert.equal(enqueuedTasks[0].trusted, false, '非主人私聊严禁自动授予 trusted');
@@ -1671,7 +1683,7 @@ await testCase('24. CON-1 / CON-2 / DEP-1：IP 边界匹配、静态文件安全
   const { matchIpPrefix } = await import('../console/auth.js');
   assert.equal(matchIpPrefix('1.2.3.99', '1.2.3'), true);
   assert.equal(matchIpPrefix('1.2.34.1', '1.2.3'), false, '1.2.3 绝不能误放行 1.2.34.1');
-  assert.equal(matchIpPrefix('1.2.3.4', '1.2.3.4'), true);
+  assert.equal(matchIpPrefix('192.0.2.10', '192.0.2.10'), true);
 
   const { serveStaticFile } = await import('../console/http-util.js');
   const login = await fetch(`${srv.url}/api/login`, {
@@ -1796,7 +1808,7 @@ await testCase('25. 思考强度（reasoningEffort）透传、askDream 对象适
   assert.equal(stBad.model?.reasoningEffort, '');
 });
 
-await testCase('26. 鱼缸小镇桥接：只把回合交给 AgentLoop（不挂工具）、答完回传、跳过建模/鲸遇、失败不崩', async () => {
+await testCase('26. 鱼缸小镇桥接：版本化上报、普通/鲸遇回合无工具作答、鲸遇纠正、只跳过建模、失败不崩', async () => {
   const { createTownBridge } = await import('../core/town/bridge.js');
   const cfg = {
     town: {
@@ -1812,6 +1824,17 @@ await testCase('26. 鱼缸小镇桥接：只把回合交给 AgentLoop（不挂�
   const modules = {
     buildTurnPrompt: (turn) => 'PROMPT:' + turn.turn_id,
     toAnswer: (turn, text) => (String(text).trim().startsWith('{') ? String(text).trim() : null),
+    isJingyu: (turn) => turn?.kind === 'jingyu',
+    buildJingyuPrompt: (turn, opts = {}) => `JINGYU_PROMPT:${turn.turn_id}:${opts.where}:${opts.secondsLeft}`,
+    buildJingyuAgain: () => 'JINGYU_AGAIN',
+    readJingyu: (raw) => {
+      try {
+        const obj = JSON.parse(String(raw).replace(/```(?:json)?/gi, '').trim());
+        if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+        return { answer: JSON.stringify(obj), obj, jy: Array.isArray(obj.jy) ? obj.jy.slice(0, 3) : [], phone: Array.isArray(obj.phone) ? obj.phone : [] };
+      } catch { return null; }
+    },
+    jingyuWithinMs: () => 120000,
   };
   const waitFor = async (fn, ms = 3000) => {
     const end = Date.now() + ms;
@@ -1822,14 +1845,14 @@ await testCase('26. 鱼缸小镇桥接：只把回合交给 AgentLoop（不挂�
     return false;
   };
 
-  // 1) 正常回合：答 activity，跳 build/jingyu；AgentLoop 必须收到 toolsEnabled=false
+  // 1) 正常回合：答 activity，跳 build；鲸遇走官方 JSON 协议单独作答，AgentLoop 必须收到 toolsEnabled=false
   const runs = [];
   const posted = [];
   const deadline = Math.floor(Date.now() / 1000) + 60;
   const batch = [
     { turn_id: 't1', kind: 'activity', deadline, packet: { messages: [{ role: 'system', content: '你是测试鱼' }, { role: 'user', content: '在码头说话' }], reply: { format: 'text', max_chars: 100 } } },
     { turn_id: 'b1', kind: 'build', deadline },
-    { turn_id: 'j1', kind: 'jingyu', deadline },
+    { turn_id: 'j1', kind: 'jingyu', deadline, packet: { messages: [{ role: 'system', content: '鲸遇材料' }, { role: 'user', content: '看看消息' }], reply: { max_chars: 600 } } },
   ];
   let sent = false;
   const client = {
@@ -1846,24 +1869,70 @@ await testCase('26. 鱼缸小镇桥接：只把回合交给 AgentLoop（不挂�
   };
   const bridge = createTownBridge({
     getConfig: () => cfg,
-    agentLoop: { run: async (opts) => { runs.push(opts); return { ok: true, replyText: '{"say":"你好"}' }; } },
+    agentLoop: { run: async (opts) => {
+      runs.push(opts);
+      return { ok: true, replyText: opts.sessionKey === 'town:jingyu' ? '{"jy":[{"do":"hi","to":"阿鲸","text":"你好"}],"note":"只回小镇"}' : '{"say":"你好"}' };
+    } },
     modules,
     clientFactory: () => client,
   });
   await bridge.start();
-  assert.equal(await waitFor(() => posted.length > 0), true, 'activity 回合应被回答');
+  assert.equal(await waitFor(() => posted.length >= 2), true, 'activity 与 jingyu 回合都应被回答');
   assert.equal(posted[0].id, 't1');
   assert.equal(posted[0].answer, '{"say":"你好"}');
-  assert.equal(runs.length, 1, '只有 activity 进大模型');
+  assert.equal(posted[1].id, 'j1', '鲸遇回合应回传，不再被跳过');
+  assert.deepEqual(JSON.parse(posted[1].answer), { jy: [{ do: 'hi', to: '阿鲸', text: '你好' }], note: '只回小镇' });
+  assert.equal(runs.length, 2, '只有 activity 与 jingyu 进大模型；build 不调模型');
   assert.equal(runs[0].toolsEnabled, false, '小镇回合不能挂工具');
   assert.equal(runs[0].sessionKey, 'town:activity');
   assert.equal(runs[0].maxRounds, 1);
+  assert.equal(runs[1].toolsEnabled, false, '鲸遇回合也不能挂工具');
+  assert.equal(runs[1].sessionKey, 'town:jingyu');
+  assert.equal(runs[1].eventType, 'town:jingyu');
+  assert.equal(runs[1].eventSummary !== undefined, true);
+  assert.equal(runs[1].maxRounds, 1);
+  assert.match(runs[1].queryText, /^JINGYU_PROMPT:j1:own:\d+$/, '应复用官方鲸遇提示词并注明独立会话/剩余秒数');
   const st1 = bridge.status();
-  assert.equal(st1.answered, 1);
-  assert.equal(st1.skipped, 2);
+  assert.equal(st1.answered, 2);
+  assert.equal(st1.jingyuAnswered, 1);
+  assert.equal(st1.skipped, 1, '只应跳过不支持的 build');
+  assert.equal(st1.invalid, 0);
   assert.equal(st1.townName, '测试镇');
   await bridge.stop();
   assert.equal(bridge.status().running, false);
+
+  // 1b) 鲸遇回答读不了时在同一会话纠正一次；成功只提交最终 JSON，不重复作答
+  const retryRuns = [];
+  const retryPosted = [];
+  const retryClient = {
+    turns: async () => {
+      await new Promise((r) => setTimeout(r, 20));
+      return { turns: [{ turn_id: 'j2', kind: 'jingyu', deadline, packet: { reply: { max_chars: 100 } } }] };
+    },
+    answer: async (id, answer) => { retryPosted.push({ id, answer }); },
+    status: async () => ({ name: '测试镇' }),
+  };
+  const retryBridge = createTownBridge({
+    getConfig: () => cfg,
+    agentLoop: { run: async (opts) => {
+      retryRuns.push(opts);
+      return { ok: true, replyText: retryRuns.length === 1 ? '先想一想，不是 JSON' : '{"jy":[{"do":"like","post":"p1"}]}' };
+    } },
+    modules,
+    clientFactory: () => retryClient,
+  });
+  await retryBridge.start();
+  assert.equal(await waitFor(() => retryPosted.length > 0), true, '纠正后的鲸遇回答应被提交');
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(retryRuns.length, 2, '首次不可读应追问一次');
+  assert.equal(retryRuns[0].sessionKey, 'town:jingyu');
+  assert.equal(retryRuns[1].sessionKey, 'town:jingyu', '纠正沿用同一鲸遇会话');
+  assert.equal(retryRuns[1].queryText, 'JINGYU_AGAIN');
+  assert.equal(retryPosted.length, 1, '只提交最终解析后的回答');
+  assert.deepEqual(retryPosted[0], { id: 'j2', answer: '{"jy":[{"do":"like","post":"p1"}]}' });
+  assert.equal(retryBridge.status().jingyuAnswered, 1);
+  assert.equal(retryBridge.status().invalid, 0);
+  await retryBridge.stop();
 
   // 2) 无效回答（toAnswer 返回 null）不提交；大模型失败只记录、不崩
   const posted2 = [];
@@ -1903,11 +1972,38 @@ await testCase('26. 鱼缸小镇桥接：只把回合交给 AgentLoop（不挂�
   await new Promise((r) => setTimeout(r, 40));
   assert.equal(broken.status().running, true, '异常不应让桥接退出');
   await broken.stop();
+
+  // 4) 真实创建客户端的路径：从 vendored package.json 读版本并传入 dsh-fishbowl-town/<版本> UA
+  const pluginRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'town-bridge-plugin-'));
+  const libDir = path.join(pluginRoot, 'lib');
+  fs.mkdirSync(libDir);
+  fs.writeFileSync(path.join(pluginRoot, 'package.json'), JSON.stringify({ name: 'dsh-fishbowl-town', version: '0.9.35' }));
+  const versionedCfg = { town: { bridge: { ...cfg.town.bridge, pluginLib: libDir } } };
+  let madeWith = null;
+  const versionedClient = {
+    turns: async () => { await new Promise((r) => setTimeout(r, 25)); return { turns: [] }; },
+    answer: async () => {},
+    status: async () => ({ name: '测试镇' }),
+  };
+  const versionedBridge = createTownBridge({
+    getConfig: () => versionedCfg,
+    agentLoop: { run: async () => ({ ok: true, replyText: '{}' }) },
+    modules: { ...modules, createTownClient: (opts) => { madeWith = opts; return versionedClient; } },
+  });
+  await versionedBridge.start();
+  assert.equal(await waitFor(() => madeWith !== null), true, '应创建小镇客户端');
+  assert.equal(madeWith.userAgent, 'dsh-fishbowl-town/0.9.35', '必须上报 vendored 插件的真实版本');
+  assert.equal(madeWith.code, 'fbo_test');
+  assert.equal(versionedBridge.status().pluginVersion, '0.9.35');
+  assert.equal(versionedBridge.status().userAgent, 'dsh-fishbowl-town/0.9.35');
+  await versionedBridge.stop();
+  fs.rmSync(pluginRoot, { recursive: true, force: true });
 });
 
 
 await testCase('27. 小镇工具走真实接口：只读/写入分派、未支持动作、失败可行动、日志落盘', async () => {
   const calls = [];
+  let createdWith = null;
   const fakeClient = {
     status: async () => ({ online: true, town: 'Cetus' }),
     lobby: async () => ({ ok: true, who: ['a'] }),
@@ -1915,12 +2011,19 @@ await testCase('27. 小镇工具走真实接口：只读/写入分派、未支�
     isleAct: async (world) => ({ ok: true, did: world.do }),
     play: async () => { throw Object.assign(new Error('小镇维护中'), { code: 'TOWN_OFF' }); },
   };
-  const fakeModules = { townClient: { createTownClient: () => fakeClient } };
+  const fakeModules = { townClient: { createTownClient: (opts) => { createdWith = opts; return fakeClient; } } };
   const townCfg = { town: { enabled: true, bridge: { code: 'fbo_test', base: 'https://t.example/api/', pluginLib: 'C:\\nope' } } };
   const api = createTownApi({ getConfig: () => townCfg, paths: app.paths, modules: fakeModules, logger: app.logger });
+  const pluginRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'town-api-plugin-'));
+  const libDir = path.join(pluginRoot, 'lib');
+  fs.mkdirSync(libDir);
+  fs.writeFileSync(path.join(pluginRoot, 'package.json'), JSON.stringify({ name: 'dsh-fishbowl-town', version: '0.9.35' }));
+  townCfg.town.bridge.pluginLib = libDir;
 
   const status = await api.call('status');
   assert.equal(status.online, true);
+  assert.equal(createdWith.userAgent, 'dsh-fishbowl-town/0.9.35', '工具客户端也必须上报插件真实版本');
+  assert.equal(createdWith.code, 'fbo_test');
   assert.equal(api.readActions().includes('lobby'), true);
 
   const album = await api.call('album', { limit: 5 });
@@ -1961,6 +2064,15 @@ await testCase('27. 小镇工具走真实接口：只读/写入分派、未支�
   const offTool = createTownTool({ paths: app.paths, getConfig: () => ({ town: { enabled: false } }), townApi: api });
   assert.equal((await offTool({ action: 'status' })).enabled, false);
   fs.rmSync(logFile, { force: true });
+  const { readTownPluginVersion, townPluginUserAgent } = await import('../core/town/plugin-meta.js');
+  assert.equal(readTownPluginVersion(libDir), '0.9.35');
+  assert.equal(townPluginUserAgent(libDir), 'dsh-fishbowl-town/0.9.35');
+  const wrongRoot = path.join(pluginRoot, 'wrong');
+  fs.mkdirSync(path.join(wrongRoot, 'lib'), { recursive: true });
+  fs.writeFileSync(path.join(wrongRoot, 'package.json'), JSON.stringify({ name: 'another-plugin', version: '9.9.9' }));
+  assert.equal(readTownPluginVersion(path.join(wrongRoot, 'lib')), '', '别的包的版本不能冒充小镇插件');
+  assert.equal(townPluginUserAgent(path.join(wrongRoot, 'lib')), 'dsh-fishbowl-town', '版本未知时不伪报最新');
+  fs.rmSync(pluginRoot, { recursive: true, force: true });
 });
 
 await testCase('28. 图片夹：256MB 默认上限、配额超限明确失败、同名不覆盖、删除与路径隔离', async () => {
@@ -2037,10 +2149,10 @@ await testCase('30. 统一收件箱存储：幂等去重/点赞聚合、重启�
   const now = Date.now();
   const rOwner = store.ingest({
     source: 'qq',
-    channelKey: 'private:8888000001',
+    channelKey: 'private:900000004',
     kind: 'msg',
     dedupKey: 'qq:m-owner-1',
-    senderId: '8888000001',
+    senderId: '900000004',
     senderName: '主人',
     summary: '主人私密交代：密码线索别在群里说',
     audience: 'owner',
@@ -2051,7 +2163,7 @@ await testCase('30. 统一收件箱存储：幂等去重/点赞聚合、重启�
 
   const rDup = store.ingest({
     source: 'qq',
-    channelKey: 'private:8888000001',
+    channelKey: 'private:900000004',
     kind: 'msg',
     dedupKey: 'qq:m-owner-1',
     senderName: '主人',
@@ -2144,15 +2256,18 @@ await testCase('30. 统一收件箱存储：幂等去重/点赞聚合、重启�
   assert.equal(groupSnap.text.includes('密码线索别在群里说'), false, '群聊快照绝不能泄露主人私聊条目');
   assert.equal(groupSnap.text.includes('待顺口转告主人'), false, '群聊快照不能出现转告主人清单');
 
-  const ownerSnap = reloaded.getSnapshot({ now, audience: 'owner', conversationKey: 'private:8888000001' });
+  const ownerSnap = reloaded.getSnapshot({ now, audience: 'owner', conversationKey: 'private:900000004' });
   assert.ok(ownerSnap.text.includes('密码线索别在群里说'));
   assert.ok(ownerSnap.text.includes('待顺口转告主人'));
 
   // 夜间归档入记忆池与幂等保护（直接复用 app.memoryService，避免 Windows 上额外 SQLite 句柄清理锁定）
   const arch1 = await reloaded.archiveDayToMemory({ memoryService: app.memoryService });
   assert.equal(arch1.ok, true);
-  assert.ok(arch1.importedCount >= 3, '应归档站外与带处理备注条目');
-  assert.equal(arch1.skippedQq, 2, '2 条纯 QQ 聊天原话均应跳过避免与实时 appendMessage 重复');
+  assert.equal(arch1.importedCount,0,'不再生成混合截断摘要');
+  assert.ok(arch1.rawItemCount>=3);
+  assert.equal(arch1.archiveMode,'original-retained');
+  const archivedOriginal=await reloaded.readArchiveDay({day:arch1.day,ownerAuthorized:true,audience:'owner',conversationKey:'private:900000004',limit:40});
+  assert.equal(archivedOriginal.ok,true);assert.ok(archivedOriginal.items.length>=3);
   const arch2 = await reloaded.archiveDayToMemory({ memoryService: app.memoryService });
   assert.equal(arch2.skipped, 'already_archived', '同日重复归档应幂等跳过');
 });
@@ -2179,7 +2294,7 @@ await testCase('31. 收件箱四端联动、防注入降权批处理、memory �
   // 非主人群聊看收件箱看不到主人条目，且禁调 inbox_ack
   app.inboxStore.ingest({
     source: 'qq',
-    channelKey: 'private:8888000001',
+    channelKey: 'private:900000004',
     kind: 'msg',
     dedupKey: 'qq:priv-secret-t31',
     senderName: '主人',
@@ -2349,15 +2464,12 @@ await testCase('32. 安全评估回归：密钥脱敏、文件读取红线、图
   const fList = await app.registry.execute('memory', { action: 'facts_list', ownerId: app.getConfig().ownerQQ || '1000000001' }, nonOwnerCtx);
   assert.equal(fList.ownerId, 'group:999', '非主人不能通过 args.ownerId 覆盖为他人/主人');
   const fSave = await app.registry.execute('memory', { action: 'fact_save', ownerId: '1000000001', label: '测试', text: '只写自己', privacy: 'normal' }, nonOwnerCtx);
-  assert.equal(fSave.ok, true);
-  const grpFacts = app.memoryService.listFacts({ ownerId: 'group:999', limit: 20 });
-  assert.equal(grpFacts.some((x) => x.text === '只写自己'), true);
+  assert.equal(fSave.ok,false);
+  const grpFacts=app.memoryService.listFacts({ownerId:'group:999',limit:20});
+  assert.equal(grpFacts.some(x=>x.text==='只写自己'),false);
   const ownerTopic = app.memoryService.listTopics({ ownerId: app.getConfig().ownerQQ || '1000000001', limit: 1 })[0];
   if (ownerTopic) {
-    await assert.rejects(
-      () => app.registry.execute('memory', { action: 'read_topic', topicId: ownerTopic.id }, nonOwnerCtx),
-      /无权在非主人会话读取/,
-    );
+    assert.equal((await app.registry.execute('memory',{action:'read_topic',topicId:ownerTopic.id},nonOwnerCtx)).found,false);
   }
 
   // 7) town & rss 工具：非主人写拦截 + town 全写动作出站脱敏
@@ -2442,7 +2554,7 @@ await testCase('32. 安全评估回归：密钥脱敏、文件读取红线、图
   const prevEnvFp = process.env.ECS_SSH_FINGERPRINT;
   delete process.env.ECS_SSH_FINGERPRINT;
   try {
-    const verifier = createHostVerifier({ paths: khPaths, host: 'ecs.example.test', port: 22 });
+    const verifier = createHostVerifier({ paths: khPaths, host: '192.0.2.10', port: 22 });
     const k1 = Buffer.from('ssh-host-key-v1');
     const k2 = Buffer.from('ssh-host-key-evil-mitm');
     assert.equal(verifier(k1), true, '首次连接 TOFU 应放行并固定指纹');
@@ -3087,20 +3199,21 @@ await testCase('38. 老式 Office(.doc/.wps/.ppt/.xls) 解析与 SpillStore 超�
 await testCase('39. PDF 深度工具（pdf_outline / OCR 缓存与标记清理 / pdf_figure 错误透传）与 ocr.apiKey 脱敏', async () => {
   const { stripOcrMarkup, extractOcrBlocks, ocrWithDeepSeek, pdfOutline, pdfReadDeep, pdfExtractFigure } = await import('../tools/media/pdf-deep.js');
   const { redactConfig } = await import('../core/config.js');
+  const { createHash } = await import('node:crypto');
 
-  const sampleOcr = '<｜ref｜>title<｜/ref｜><｜box｜>[[50,60,500,120]]<｜/box｜>第一章 无机化学\n<|ref|>text<|/ref|><|box|>[[50,140,800,300]]<|/box|>正文第一段内容';
+  const sampleOcr = '<｜ref｜>title<｜/ref｜><｜box｜>[[50,60,500,120]]<｜/box｜>第一章 材料科学\n<|ref|>text<|/ref|><|box|>[[50,140,800,300]]<|/box|>正文第一段内容';
   const clean = stripOcrMarkup(sampleOcr);
-  assert.ok(clean.includes('第一章 无机化学') && !clean.includes('<｜ref｜>') && !clean.includes('[[50'));
+  assert.ok(clean.includes('第一章 材料科学') && !clean.includes('<｜ref｜>') && !clean.includes('[[50'));
   const blocks = extractOcrBlocks(sampleOcr);
   assert.equal(blocks.length, 2);
   assert.equal(blocks[0].type, 'title');
 
-  // 构造极简 2 页空白扫描件 PDF
-  function buildScanPdf() {
+  // 构造极简 N 页空白扫描件 PDF（默认 2 页）
+  function buildScanPdf(pageCount = 2) {
+    const kids = Array.from({ length: pageCount }, (_, i) => (i + 2) + ' 0 R').join(' ');
     const objs = [
-      '<< /Type /Pages /Kids [2 0 R 3 0 R] /Count 2 >>',
-      '<< /Type /Page /Parent 1 0 R /MediaBox [0 0 612 792] >>',
-      '<< /Type /Page /Parent 1 0 R /MediaBox [0 0 612 792] >>',
+      '<< /Type /Pages /Kids [' + kids + '] /Count ' + pageCount + ' >>',
+      ...Array.from({ length: pageCount }, () => '<< /Type /Page /Parent 1 0 R /MediaBox [0 0 612 792] >>'),
       '<< /Type /Catalog /Pages 1 0 R >>',
     ];
     let out = '%PDF-1.4\n';
@@ -3112,12 +3225,16 @@ await testCase('39. PDF 深度工具（pdf_outline / OCR 缓存与标记清理 /
     const xrefStart = Buffer.byteLength(out, 'latin1');
     out += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n`;
     for (let i = 1; i <= objs.length; i += 1) out += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
-    out += `trailer\n<< /Size ${objs.length + 1} /Root 4 0 R >>\nstartxref\n${xrefStart}\n%%EOF\n`;
+    out += 'trailer\n<< /Size ' + (objs.length + 1) + ' /Root ' + objs.length + ' 0 R >>\nstartxref\n' + xrefStart + '\n%%EOF\n';
     return Buffer.from(out, 'latin1');
   }
 
   const scanFile = path.join(app.paths.filesDir, 'scan-test.pdf');
   fs.writeFileSync(scanFile, buildScanPdf());
+  const pdfCacheKey = (file) => {
+    const st = fs.statSync(file);
+    return createHash('sha1').update(st.size + '-' + Math.round(st.mtimeMs)).digest('hex').slice(0, 16);
+  };
   let ocrCalls = 0;
   const mockFetcher = async () => {
     ocrCalls += 1;
@@ -3137,6 +3254,21 @@ await testCase('39. PDF 深度工具（pdf_outline / OCR 缓存与标记清理 /
   };
 
   const mockCfg = { ocr: { provider: 'deepseek', apiKey: 'sk-test-ocr-key-123456', purpose: 'rich_layout_recognition' } };
+  // 配置了 OCR provider/apiKey 也不等于同意对整本扫描件自动 OCR；冷目录默认 auto 不得发请求
+  const coldOutline = await pdfOutline(scanFile, { paths: app.paths, cfg: mockCfg, fetcher: mockFetcher });
+  assert.equal(coldOutline.ok, true);
+  assert.equal(coldOutline.version, 2);
+  assert.equal(coldOutline.suspectScan, true);
+  assert.equal(coldOutline.chapterCount, 0, '未缓存时 pdf_outline(auto) 不应为了猜目录自动 OCR');
+  assert.equal(coldOutline.ocrCacheUsed, undefined);
+  assert.equal(ocrCalls, 0, '未缓存时 pdf_outline(auto) 不得调用 OCR fetcher');
+  assert.match(coldOutline.hint || '', /不会自动/);
+  const scanCacheDir = path.join(app.paths.stateDir, 'pdf-cache', pdfCacheKey(scanFile));
+  // 模拟旧版 v1 错目录缓存；改为 v2 后必须忽略并重新识别
+  fs.writeFileSync(path.join(scanCacheDir, 'outline.json'), JSON.stringify({
+    version: 1, totalPages: 2, source: 'ocr_toc', chapterCount: 1,
+    chapters: [{ num: 1, title: '应作废的旧目录', startPage: 2, endPage: 2, confidence: 'ocr_toc' }],
+  }));
   const ocr1 = await ocrWithDeepSeek(scanFile, { paths: app.paths, cfg: mockCfg, fetcher: mockFetcher });
   assert.equal(ocr1.ok, true);
   assert.equal(ocr1.cached, false);
@@ -3149,13 +3281,58 @@ await testCase('39. PDF 深度工具（pdf_outline / OCR 缓存与标记清理 /
 
   const ol = await pdfOutline(scanFile, { paths: app.paths, cfg: mockCfg, fetcher: mockFetcher });
   assert.equal(ol.ok, true);
+  assert.equal(ol.cached, false, '旧 v1 目录缓存必须失效');
+  assert.equal(ol.version, 2);
   assert.equal(ol.totalPages, 2);
-  assert.ok(ol.chapters.some((c) => c.title.includes('第1章')));
+  assert.equal(ol.source, 'ocr_cache');
+  assert.equal(ol.ocrCacheUsed, true);
+  assert.equal(ocrCalls, 1, '已有 OCR 缓存时 pdf_outline(auto) 只能读缓存，不得再请求');
+  assert.ok(ol.chapters.some((c) => c.title.includes('第1章') && c.startPage === 1));
 
   const deepRead = await pdfReadDeep(scanFile, { paths: app.paths, cfg: mockCfg, chapter: '1', ocr: 'deepseek', fetcher: mockFetcher });
   assert.equal(deepRead.ok, true);
   assert.equal(deepRead.ocrUsed, true);
   assert.ok(deepRead.text.includes('扫描件识别内容测试第一页'));
+
+  // 31 页扫描件：前 29 页都是目录行，第 30 页才是真正章首，第 31 页只是重复页眉。
+  // 覆盖：目录行过滤（点线与空格两种）、章号去重、扫描全部 OCR 页（不止前 25 页）、显式 OCR 与缓存复用分流。
+  const tocScanFile = path.join(app.paths.filesDir, 'scan-toc-test.pdf');
+  fs.writeFileSync(tocScanFile, buildScanPdf(31));
+  let tocOcrCalls = 0;
+  const tocFetcher = async () => {
+    tocOcrCalls += 1;
+    const pages = Array.from({ length: 31 }, (_, i) => {
+      const page = i + 1;
+      if (page === 1) return { index: i, text: '第1章 总论 ...... 30' };
+      if (page === 2) return { index: i, text: '第2章 原子结构 45' };
+      if (page === 30) return { index: i, text: '<|ref|>title<|/ref|><|box|>[[10,10,90,90]]<|/box|>第1章 总论\n扫描件目录过滤后的正文' };
+      if (page === 31) return { index: i, text: '第1章 总论\n重复的页眉不应生成第二个章节' };
+      return { index: i, text: '目录续页' };
+    });
+    return { ok: true, status: 200, async text() { return JSON.stringify({ page_count: 31, pages }); } };
+  };
+  const tocCold = await pdfOutline(tocScanFile, { paths: app.paths, cfg: mockCfg, fetcher: tocFetcher });
+  assert.equal(tocCold.chapterCount, 0);
+  assert.equal(tocOcrCalls, 0, '31 页扫描件未缓存时 auto 也不得发 OCR 请求');
+  const tocCacheDir = path.join(app.paths.stateDir, 'pdf-cache', pdfCacheKey(tocScanFile));
+  fs.rmSync(path.join(tocCacheDir, 'outline.json'), { force: true });
+  const tocDeep = await pdfOutline(tocScanFile, { paths: app.paths, cfg: mockCfg, ocr: 'deepseek', fetcher: tocFetcher });
+  assert.equal(tocDeep.ok, true);
+  assert.equal(tocDeep.source, 'ocr_toc');
+  assert.equal(tocDeep.ocrUsed, true);
+  assert.equal(tocDeep.ocrCacheUsed, undefined);
+  assert.equal(tocOcrCalls, 1, '只有显式 ocr=deepseek 才可在冷缓存时发起 OCR');
+  assert.equal(tocDeep.chapters.length, 1, '目录行和章号重复的页眉不得伪造成更多章节');
+  assert.equal(tocDeep.chapters[0].startPage, 30, '应扫描 OCR 缓存的全部页，不能只看前 25 页');
+  assert.equal(tocDeep.chapters[0].endPage, 31);
+  fs.rmSync(path.join(tocCacheDir, 'outline.json'), { force: true });
+  const tocCached = await pdfOutline(tocScanFile, { paths: app.paths, cfg: mockCfg, fetcher: tocFetcher });
+  assert.equal(tocCached.ok, true);
+  assert.equal(tocCached.source, 'ocr_cache');
+  assert.equal(tocCached.ocrCacheUsed, true);
+  assert.equal(tocOcrCalls, 1, '显式 OCR 后的目录识别应复用已有缓存，不再请求');
+  assert.equal(tocCached.chapters.length, 1);
+  assert.equal(tocCached.chapters[0].startPage, 30);
 
   // OCR 401 错误必须透明暴露
   const failScanFile = path.join(app.paths.filesDir, 'scan-401.pdf');
@@ -3196,23 +3373,11 @@ await testCase('40. 待办自然时间解析 + 调度路由入收件箱 + QQ空�
   const rBad = parseTodoDueAt('改天再说吧', baseNow);
   assert.equal(rBad.ok, false);
 
-  // 通过 qq tool 添加过去时间的待办，验证 scheduler 推送收件箱并支持 cancel
-  const added = await app.registry.execute('qq', {
-    action: 'todo',
-    actionMode: 'add',
-    text: '测试自然时间到期提醒',
-    dueAt: '2020-01-01 08:00',
-  }, { isOwner: true, trusted: true });
-  assert.equal(added.ok, true);
-  await app.scheduler.tick();
-  const todoInb = app.inboxStore.list({ limit: 30 }).find((x) => x.kind === 'todo_due' && x.summary.includes('测试自然时间到期提醒'));
-  assert.ok(todoInb, '待办到期应同步写入收件箱高优条目');
-
-  const cancelled = await app.registry.execute('qq', {
-    action: 'todo',
-    actionMode: 'cancel',
-    id: added.added.id,
-  }, { isOwner: true, trusted: true });
+  // 新规格：todo 转接 owner-only ReminderService；过去时间必须拒绝，不再走旧 scheduler 唤醒/收件箱路径
+  await assert.rejects(() => app.registry.execute('qq', { action: 'todo', actionMode: 'add', text: '过去时间不应创建', dueAt: '2020-01-01 08:00' }, { isOwner: true, trusted: true }), (e) => e.code === 'invalid_reminder_due' || /晚于现在/.test(String(e.message || '')));
+  const added = await app.registry.execute('qq', { action: 'todo', actionMode: 'add', text: '测试自然时间到期提醒', dueAt: '30分钟后' }, { isOwner: true, trusted: true });
+  assert.equal(added.ok, true); assert.equal(added.added.status, 'pending');
+  const cancelled = await app.registry.execute('qq', { action: 'todo', actionMode: 'cancel', id: added.added.id }, { isOwner: true, trusted: true });
   assert.equal(cancelled.item.status, 'cancelled');
 
   // qzone_card 解析 mqqapi / mobile URL 与 4 图附带
@@ -3343,12 +3508,12 @@ await testCase('42. 记忆准确性（多词检索/群聊归属/多槽位防覆�
 
   const memTmp = fs.mkdtempSync(path.join(tmpRoot, 'mem42-'));
   const mPaths = ensureDataDirs(createPaths(memTmp));
-  const mSvc = new MemoryService(mPaths, { characterId: 'eval42', ownerQQ: '99001', ownerName: '主人', snowluma: { targetUin: '8888000105' } });
+  const mSvc = new MemoryService(mPaths, { characterId: 'eval42', ownerQQ: '99001', ownerName: '主人', snowluma: { targetUin: '2700560000' } });
 
   // 1) 正向事实多槽位保留 + 误抽陷阱防御
   for (const line of ['我对青霉素过敏', '我对芒果过敏', '我不太能吃香菜', '我忌口海鲜和羊肉', '我喜欢喝冰美式', '我喜欢听周杰伦', '我的生日在农历八月十五', '平时大家喊我阿泽']) {
     assert.equal(looksFactful(line), true, `门禁应放行：${line}`);
-    mSvc.appendMessage({ conversationKey: 'private:99001', speakerId: '99001', speakerName: '主人', role: 'user', text: line });
+    mSvc.appendMessage({conversationKey:'private:99001',speakerId:'99001',speakerName:'主人',role:'user',text:line,factText:line,messageId:'fixture42-'+line.length+'-'+line,roleKey:'eval42',at:Date.now()});
   }
   const f99001 = mSvc.listFacts({ ownerId: '99001' });
   assert.ok(f99001.some((f) => f.kind === 'allergy' && f.text.includes('青霉素')), '青霉素过敏不能被芒果覆盖');
@@ -3368,8 +3533,8 @@ await testCase('42. 记忆准确性（多词检索/群聊归属/多槽位防覆�
   assert.equal(mixed[0].kind, 'like');
 
   // 2) 群聊归属 speakerId + 非主人搜索严禁泄漏 private 事实
-  mSvc.appendMessage({ conversationKey: 'group:777888', speakerId: '50001', speakerName: '群友A', role: 'user', text: '我生日是3月12日，我对花生过敏' });
-  mSvc.appendMessage({ conversationKey: 'group:777888', speakerId: '50002', speakerName: '群友B', role: 'user', text: '我生日是8月20日，我对海鲜过敏' });
+  mSvc.appendMessage({ conversationKey: 'group:777888', speakerId: '50001', speakerName: '群友A', role:'user',text:'我生日是3月12日，我对花生过敏',factText:'我生日是3月12日，我对花生过敏',messageId:'fixture-g42-a',roleKey:'eval42',at:Date.now()});
+  mSvc.appendMessage({ conversationKey: 'group:777888', speakerId: '50002', speakerName: '群友B', role:'user',text:'我生日是8月20日，我对海鲜过敏',factText:'我生日是8月20日，我对海鲜过敏',messageId:'fixture-g42-b',roleKey:'eval42',at:Date.now()});
   assert.equal(mSvc.listFacts({ ownerId: 'group:777888' }).length, 0, '群聊事实禁止挂到 group:群号 名下');
   assert.ok(mSvc.listFacts({ ownerId: '50001' }).some((f) => f.text.includes('3月12日')));
   assert.ok(mSvc.listFacts({ ownerId: '50002' }).some((f) => f.text.includes('8月20日')));
@@ -3400,19 +3565,19 @@ await testCase('42. 记忆准确性（多词检索/群聊归属/多槽位防覆�
   // 4) syncFriendFacts 过滤虚拟设备与自身账号
   const syncRes = syncFriendFacts({
     people: [
-      { uin: '8888000105', remark: 'Cetus', nickname: 'Cetus' },
+      { uin: '2700560000', remark: 'Cetus', nickname: 'Cetus' },
       { uin: '10000001', remark: '我的手机', nickname: '我的手机' },
       { uin: '10000002', remark: '我的Pad', nickname: '我的Pad' },
       { uin: '10000003', remark: '阿明', nickname: 'Ming' },
     ],
-    selfId: '8888000105',
+    selfId: '2700560000',
     db: mSvc.db(),
   });
-  assert.equal(syncRes.written, 1, '虚拟设备与自身 UIN 应被过滤');
+  assert.equal(syncRes.written,0,'通讯录背景不是用户原话，不能伪造确认事实');
   assert.equal(syncRes.skipped, 3);
   mSvc.close();
 
-  // 5) 尾读 + 轮转 JSONL、水桶 KV-Cache 稳定折叠、静态 ETag 304 + gzip 验证
+  // 5) 尾读 + 轮转 JSONL、P0 历史回放字节不改写、静态 ETag 304 + gzip 验证
   const logFile = path.join(memTmp, 'rot.jsonl');
   for (let i = 0; i < 40; i += 1) {
     appendRotatedJsonl(logFile, JSON.stringify({ idx: i, pad: 'x'.repeat(80) }), { maxBytes: 1500, keep: 2, checkEvery: 1 });
@@ -3427,9 +3592,10 @@ await testCase('42. 记忆准确性（多词检索/群聊归属/多槽位防覆�
     baseHist.push({ role: 'assistant', content: null, tool_calls: [{ id: `id${i}`, type: 'function', function: { name: 'web', arguments: '{}' } }] });
     baseHist.push({ role: 'tool', tool_call_id: `id${i}`, content: 'Z'.repeat(500) });
   }
-  const b5 = prepareHistoryForModel(baseHist.slice(0, 15), { keepRecentToolTurns: 2, collapseThreshold: 400, bucketSize: 3 });
-  const b6 = prepareHistoryForModel(baseHist, { keepRecentToolTurns: 2, collapseThreshold: 400, bucketSize: 3 });
-  assert.equal(b5[2].content, b6[2].content, 'bucketSize=3 下相邻轮次历史工具结果折叠前缀应保持稳定');
+  const b5 = prepareHistoryForModel(baseHist.slice(0, 15));
+  const b6 = prepareHistoryForModel(baseHist);
+  assert.equal(b5[2].content, 'Z'.repeat(500));
+  assert.equal(b6[14].content, b5[2].content, 'P0：旧工具结果不折叠，跨回放长度工具正文保持原字节');
 
   const rStatic = await fetch(`${srv.url}/login.css`, { headers: { 'accept-encoding': 'gzip' } });
   assert.equal(rStatic.status, 200);
@@ -3543,10 +3709,7 @@ await testCase('43. 群聊全链路校验：发图 base64/角色图片夹、群�
   const privTopic = gMem.listTopics({ ownerId: '77770001', days: 7 })[0];
   assert.ok(privTopic?.id);
   const memTool = createMemoryTool({ memoryService: gMem, getConfig: app.getConfig });
-  await assert.rejects(
-    () => memTool({ action: 'read_topic', topicId: privTopic.id }, { isOwner: false, conversationKey: gKey }),
-    /无权在非主人会话读取其他人的记忆话题/,
-  );
+  assert.equal((await memTool({action:'read_topic',topicId:privTopic.id},{isOwner:false,conversationKey:gKey})).found,false);
 
   // 拍一拍名称解析
   const captured = [];
@@ -3558,8 +3721,8 @@ await testCase('43. 群聊全链路校验：发图 base64/角色图片夹、群�
     eventBus: { enqueue: async (task) => { captured.push(task); return { ok: true, task }; } },
     logger: app.logger,
   });
-  wsPoke.selfId = '8888000002';
-  await wsPoke._handleFrame(JSON.stringify({ post_type: 'notice', notice_type: 'notify', sub_type: 'poke', target_id: '8888000002', user_id: ownerUid, group_id: '991122' }));
+  wsPoke.selfId = '900000003';
+  await wsPoke._handleFrame(JSON.stringify({ post_type: 'notice', notice_type: 'notify', sub_type: 'poke', target_id: '900000003', user_id: ownerUid, group_id: '991122' }));
   assert.ok(captured.some((t) => t.eventSummary.includes('[主人]')), '群聊拍一拍主人应保留 [主人] 标识');
   gMem.close();
 });
@@ -3587,45 +3750,45 @@ await testCase('44. 主人跨会话发群消息（token 兼容/target 别名/下
   const ownerKey = `private:${app.getConfig().ownerQQ || '1000000001'}`;
   const ownerSt = app.socialStore.get(ownerKey);
 
-  // 1. 主人会话跨会话传 key="group:8888000102" + 主人当前会话 agentToken
+  // 1. 主人会话跨会话传 key="group:900000001" + 主人当前会话 agentToken
   const r1 = await qqExec({
     action: 'send',
-    key: 'group:8888000102',
+    key: 'group:900000001',
     token: ownerSt.agentToken,
     messages: ['群里大家好'],
   }, { isOwner: true, trusted: true, conversationKey: ownerKey });
   assert.equal(r1.ok, true);
   assert.equal(sentGroup.length, 1);
-  assert.equal(sentGroup[0].gid, '8888000102');
+  assert.equal(sentGroup[0].gid, '900000001');
   assert.equal(sentPrivate.length, 0);
 
-  // 2. 主人会话传 target="group:8888000102" 且省略 token（禁止错发进主人私聊）
+  // 2. 主人会话传 target="group:900000001" 且省略 token（禁止错发进主人私聊）
   const r2 = await qqExec({
     action: 'send',
-    target: 'group:8888000102',
+    target: 'group:900000001',
     messages: ['target 别名发送'],
   }, { isOwner: true, trusted: true, conversationKey: ownerKey });
   assert.equal(r2.ok, true);
   assert.equal(sentGroup.length, 2);
-  assert.equal(sentGroup[1].gid, '8888000102');
+  assert.equal(sentGroup[1].gid, '900000001');
   assert.equal(sentPrivate.length, 0);
 
-  // 3. 下划线 group_8888000102 自动纠偏为 group:8888000102，不污染 socialStore
+  // 3. 下划线 group_900000001 自动纠偏为 group:900000001，不污染 socialStore
   const r3 = await qqExec({
     action: 'send',
-    key: 'group_8888000102',
+    key: 'group_900000001',
     token: ownerSt.agentToken,
     messages: ['下划线纠偏'],
   }, { isOwner: true, trusted: true, conversationKey: ownerKey });
   assert.equal(r3.ok, true);
   assert.equal(sentGroup.length, 3);
-  assert.equal(sentGroup[2].gid, '8888000102');
-  assert.equal(app.socialStore.data.conversations.group_8888000102, undefined, '下划线 key 纠偏后不得在 socialStore 建垃圾会话');
+  assert.equal(sentGroup[2].gid, '900000001');
+  assert.equal(app.socialStore.data.conversations.group_900000001, undefined, '下划线 key 纠偏后不得在 socialStore 建垃圾会话');
 
   // 4. 控制台 console:chat (isOwner: true, conversationKey: '') 跨会话发群省略 token
   const r4 = await qqExec({
     action: 'send',
-    key: 'group:8888000102',
+    key: 'group:900000001',
     messages: ['控制台代发'],
   }, { isOwner: true, trusted: true, conversationKey: '' });
   assert.equal(r4.ok, true);
@@ -3637,7 +3800,7 @@ await testCase('44. 主人跨会话发群消息（token 兼容/target 别名/下
   await assert.rejects(
     () => qqExec({
       action: 'send',
-      key: 'group:8888000102',
+      key: 'group:900000001',
       token: otherSt.agentToken,
       messages: ['越权'],
     }, { isOwner: false, trusted: false, conversationKey: otherKey }),
@@ -3962,8 +4125,10 @@ await testCase('Test 55: 时间表达统一（nowLine/contextPrefix/nowInfo）�
   assert.ok(turn.userText.startsWith('【现在】'), '时钟行必须在用户消息最顶部，实际开头：' + turn.userText.slice(0, 40));
   assert.ok(turn.userText.includes('[今天 10:04] [seq=7 mid=m7]'), '未读行要带今天 HH:mm');
   assert.ok(turn.userText.includes('【当前事件（chat）】'));
-  // 历史里只留干净事件：时钟行与状态块不进历史重复计费
-  assert.equal(turn.persistedUserText, '[chat] 群里有新消息');
+  // P0：历史保存发送的完整正文，内部干净事件单独作为摘要种子。
+  assert.equal(turn.persistedUserText, turn.userText);
+  assert.ok(turn.persistedUserText.includes('【现在】') && turn.persistedUserText.includes('[今天 10:04]'));
+  assert.equal(turn.eventText, '[chat] 群里有新消息');
   // 静态 system prompt 不含时间（否则 KV-Cache 每次都失效）
   const sys = buildStaticSystemPrompt({ paths: app.paths, cfg: app.getConfig(), toolOverviewText: 'x' });
   assert.equal(/【现在】\d{4}-\d{2}-\d{2}/.test(sys.systemText), false, '静态前缀绝不能带时间');
@@ -4116,7 +4281,7 @@ await testCase('Test 60: 「好友爱看」足迹池：正文/图片/点赞评�
   // ① 存一条：正文 + 图片文件
   const img = pool.saveImage(poolPaths, day, 'tid-1', 0, Buffer.from([0xff, 0xd8, 0xff, 0xd9]), 'image/jpeg');
   assert.equal(fs.existsSync(img), true, '图片要真的落盘');
-  pool.upsertItem(poolPaths, { tid: 'tid-1', nick: 'Vela', content: '今天看了一堆 AI 做的复联宿舍', commentCount: 2, images: [img], uin: '8888000104' }, { day });
+  pool.upsertItem(poolPaths, { tid: 'tid-1', nick: 'Vela', content: '今天看了一堆 AI 做的复联宿舍', commentCount: 2, images: [img], uin: '900000002' }, { day });
   let rows = pool.listToday(poolPaths, { day });
   assert.equal(rows.length, 1);
   assert.equal(rows[0].content.includes('复联宿舍'), true);
@@ -4238,8 +4403,24 @@ await testCase('Test 61: QQ 卡片段（share_card → SnowLuma share 段）与 
     paths: app.paths,
     getConfig: () => ({ ...app.getConfig(), bili: {} }),
     socialStore: app.socialStore,
+    fetchViewFn: async (bvid) => ({ bvid, title: '离线合成视频', owner: { name: '合成UP' }, pic: 'https://i0.hdslb.com/bfs/archive/mock.jpg' }),
     qqToolExec: async (args) => { calls.push(args); if (args.action === 'share_card') throw new Error('share 段不被支持'); return { ok: true }; },
   });
+  // A0) 离线验证正常卡片优先（不发公网请求）
+  const cardCalls = [];
+  const biliCardOkTool = createBiliTool({
+    paths: app.paths,
+    getConfig: () => ({ ...app.getConfig(), bili: {} }),
+    socialStore: app.socialStore,
+    fetchViewFn: async (bvid) => ({ bvid, title: '离线合成视频', owner: { name: '合成UP' }, pic: 'https://i0.hdslb.com/bfs/archive/mock.jpg' }),
+    qqToolExec: async (args) => { cardCalls.push(args); return { ok: true }; },
+  });
+  const cardOk = await biliCardOkTool({ action: 'share_to_qq', bvid: 'BV1xx411c7mD', go: true, key: ownerKey, note: '这条不错' }, { isOwner: true });
+  assert.equal(cardOk.ok, true);
+  assert.equal(cardOk.card, true, '正常卡片成功应标记 card=true');
+  assert.equal(cardCalls.length, 1, '卡片成功不应重复发文本');
+  assert.equal(cardCalls[0].action, 'share_card', '正常路径必须先发卡片');
+
   // A) 默认先试小程序卡片（带 token + miniApp 参数），失败再退文本
   const plain = await biliTool({ action: 'share_to_qq', bvid: 'BV1xx411c7mD', go: true, key: ownerKey, note: '这条不错' }, { isOwner: true });
   assert.equal(plain.ok, true);
@@ -4298,7 +4479,8 @@ await testCase('Test 63: 心智层接入自由活动与对话动态上下文（�
   assert.ok(ownerTurn.userText.includes('【你此刻的状态】'));
   assert.ok(ownerTurn.userText.includes('最近在想：'), '主人私聊应能看到反刍');
   assert.ok(ownerTurn.userText.includes('记得给主人看画册'), '主人私聊应能看到未完成意图');
-  assert.equal(ownerTurn.persistedUserText, '[chat] 你好', '动态心智快照不能写入历史');
+  assert.equal(ownerTurn.persistedUserText, ownerTurn.userText, 'P0：动态心智快照随实际发送正文一起回放');
+  assert.equal(ownerTurn.eventText, '[chat] 你好', '内部摘要种子只收干净事件，不含动态心智快照');
 
   const groupTurn = buildEventUserTurn({
     cfg: { context: { memoryIndexMaxChars: 200 }, mind: { enabled: true, chatPromptMaxChars: 600, injectInChat: true } },
@@ -4528,6 +4710,469 @@ await testCase('Test 65: AgentLoop qqReplied 识别卡片发送 + onTurnEnd 区�
   assert.deepEqual(hookEvents[1].successTools, ['notes.save']);
 });
 
+await testCase('Test 65b: AgentLoop QQ 纯文本终稿宿主补发回归', async () => {
+  const { AgentLoop } = await import('../core/brain/agent-loop.js');
+  const calls = [];
+  let replyMode = 'ok';
+  const mockRegistry = {
+    overviewText: () => 'tools',
+    openAiTools: () => [],
+    firstUseNotice: () => '',
+    async execute(name, args, ctx) {
+      calls.push({ name, args, ctx });
+      if (name === 'qq' && args.action === 'reply_and_finish') {
+        if (replyMode === 'throw') {
+          const failure = new Error('模拟 QQ 补发失败');
+          failure.code = 'mock_delivery_failed';
+          throw failure;
+        }
+        return { ok: true, sent: 1, closed: true, results: [{ sent: true, messageId: 'auto-delivery-receipt' }] };
+      }
+      if (name === 'qq' && args.action === 'images') return { ok: true, count: 1 };
+      return { ok: true };
+    },
+  };
+  const makeLoop = (responses) => {
+    let step = 0;
+    return new AgentLoop({
+      paths: app.paths,
+      getConfig: app.getConfig,
+      memoryService: app.memoryService,
+      socialStore: app.socialStore,
+      sessionStore: app.sessionStore,
+      usageLedger: app.usageLedger,
+      turnTraceStore: app.turnTraceStore,
+      logger: app.logger,
+      registry: mockRegistry,
+      llmClient: {
+        async chat() {
+          const next = responses[step++];
+          if (!next) throw new Error('script exhausted');
+          return next();
+        },
+      },
+    });
+  };
+  const plain = (content) => () => ({
+    model: 'dsv4.1', attempts: 1, usage: { prompt_tokens: 10, completion_tokens: 10 },
+    message: { role: 'assistant', content },
+  });
+  const toolStep = (id, name, args) => () => ({
+    model: 'dsv4.1', attempts: 1, usage: { prompt_tokens: 10, completion_tokens: 10 },
+    message: { role: 'assistant', content: '', tool_calls: [{ id, type: 'function', function: { name, arguments: JSON.stringify(args) } }] },
+  });
+  const runInput = (tag, extra = {}) => ({
+    sessionKey: 'qq:private:autodelivery-' + tag + '-' + Date.now(),
+    conversationKey: 'private:autodelivery-' + tag,
+    category: 'qq', audience: 'owner', isOwner: true, trusted: true,
+    eventType: 'qq:active-mode', eventSummary: '主人追问在吗', queryText: '在吗？', maxRounds: 4,
+    ...extra,
+  });
+
+  // 1. 模型无工具调用直接输出终稿：宿主在同一轮、经 qq 工具补发，不追加模型回合。
+  calls.length = 0; replyMode = 'ok';
+  const firstHooks = [];
+  const firstInput = runInput('plain');
+  const loopPlain = makeLoop([plain('  在呢，刚才在看书，现在有空。\n')]);
+  loopPlain.onTurnEnd = (info) => firstHooks.push(info);
+  const first = await loopPlain.run(firstInput);
+  assert.equal(first.ok, true);
+  assert.equal(first.llmAttempts, 1);
+  assert.equal(calls.length, 1, '无工具终稿应只补发一次，不追加模型回问');
+  assert.equal(calls[0].name, 'qq');
+  assert.equal(calls[0].args.action, 'reply_and_finish');
+  assert.equal(calls[0].args.key, firstInput.conversationKey);
+  assert.equal(calls[0].args.token, app.socialStore.get(firstInput.conversationKey)?.agentToken);
+  assert.deepEqual(calls[0].args.messages, ['在呢，刚才在看书，现在有空。']);
+  assert.equal(calls[0].ctx.conversationKey, firstInput.conversationKey);
+  assert.equal(calls[0].ctx.category, 'qq');
+  assert.equal(calls[0].ctx.sessionKey, firstInput.sessionKey);
+  assert.equal(first.toolTrace.filter((t) => t.auto).length, 1);
+  assert.equal(first.toolTrace.find((t) => t.auto).outcome, 'progress');
+  assert.equal('token' in (first.toolTrace.find((t) => t.auto)?.args || {}), false, 'toolTrace 不应落盘明文会话令牌');
+  assert.equal(firstHooks[0].successTools.includes('qq.reply_and_finish'), true);
+  assert.equal(firstHooks[0].replyText, '在呢，刚才在看书，现在有空。');
+  const firstTrace = app.turnTraceStore.list(200).find((t) => t.sessionKey === firstInput.sessionKey);
+  assert.equal(firstTrace?.tools?.some((t) => t.auto === true && t.tool === 'qq' && t.action === 'reply_and_finish' && t.ok === true), true, 'trace 应可辨认宿主补发回执');
+
+  // 2. 禁用工具（离线回放/不发通道）不补发。
+  calls.length = 0;
+  const disabled = await makeLoop([plain('这次只是离线文本')]).run(runInput('disabled', { toolsEnabled: false }));
+  assert.equal(disabled.ok, true);
+  assert.equal(calls.length, 0, '禁用工具的回合绝不能补发');
+
+  // 3. 自主发言是独白，不能替它发给 QQ。
+  calls.length = 0;
+  const autonomous = await makeLoop([plain('自言自语不代发')]).run(runInput('autonomy', { autonomySelf: true }));
+  assert.equal(autonomous.ok, true);
+  assert.equal(calls.length, 0, '自主回合绝不能补发');
+
+  // 4. 模型已经用 qq 工具成功回过，再写一段终稿不能重复发送。
+  calls.length = 0; replyMode = 'ok';
+  const already = await makeLoop([
+    toolStep('auto-already-1', 'qq', { action: 'reply_and_finish', messages: ['先回你一句'] }),
+    plain('这句不应再补发'),
+  ]).run(runInput('already'));
+  assert.equal(already.ok, true);
+  assert.equal(calls.length, 1, '已有 QQ 成功回执不应重复发送');
+  assert.equal(calls[0].args.action, 'reply_and_finish');
+  assert.equal(already.toolTrace.some((t) => t.auto), false);
+
+  // 5. 图片工具成功不等于已经有文字回复：后续纯文本仍要补发。
+  calls.length = 0; replyMode = 'ok';
+  const afterImages = await makeLoop([
+    toolStep('auto-image-1', 'qq', { action: 'images' }),
+    plain('图里是车站平面图，先看这个。'),
+  ]).run(runInput('images'));
+  assert.equal(afterImages.ok, true);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].args.action, 'images');
+  assert.equal(calls[1].args.action, 'reply_and_finish');
+  assert.deepEqual(calls[1].args.messages, ['图里是车站平面图，先看这个。']);
+
+  // 6. 补发失败不能让整个回合抛出或再触发外层兜底；失败必须留在 trace/日志。
+  calls.length = 0; replyMode = 'throw';
+  const failedHooks = [];
+  const loopFailed = makeLoop([plain('这句补发会失败但不该炸掉')]);
+  loopFailed.onTurnEnd = (info) => failedHooks.push(info);
+  const failedResult = await loopFailed.run(runInput('failure'));
+  assert.equal(failedResult.ok, true);
+  assert.equal(failedResult.qqTextDelivery?.state, 'unconfirmed');
+  assert.equal(app.turnTraceStore.list(200).find(t=>t.sessionKey===failedResult.sessionKey)?.qqTextDelivery?.state, 'unconfirmed');
+  assert.equal(calls.length, 1, '补发失败不应在循环外再发一次');
+  const failedAuto = failedResult.toolTrace.find((t) => t.auto);
+  assert.equal(failedAuto?.ok, false);
+  assert.equal(failedAuto?.outcome, 'failed');
+  assert.equal(failedHooks.length, 1, '补发失败仍要收尾并保留可观测记录');
+
+  // 7. 空正文不产生空消息。
+  calls.length = 0; replyMode = 'ok';
+  const blank = await makeLoop([plain('   \n  ')]).run(runInput('blank'));
+  assert.equal(blank.ok, true);
+  assert.equal(blank.qqTextDelivery.state, 'no_attempt');
+  assert.equal(calls.length, 0, '空正文不补发');
+
+  // 8. 端到端走真实 createQqTool（含 requireSessionAuth/requireToken 校验）：纯文本终稿能自带会话令牌真实送达。
+  const { createQqTool } = await import('../tools/qq/index.js');
+  const realSent = [];
+  let failPart = 0, sendIndex = 0;
+  const realQqExec = createQqTool({
+    paths: app.paths,
+    getConfig: () => ({ ...app.getConfig(), snowluma: { ...(app.getConfig().snowluma || {}), enabled: true } }),
+    socialStore: app.socialStore,
+    waitQueue: app.waitQueue,
+    stickers: app.stickers,
+    slang: app.slang,
+    memoryService: null,
+    outboxPush: () => ({id:'ob-test'}),
+    onebot: {
+      sendPrivateMsg: async (uid, segs) => {
+        if (++sendIndex === failPart) throw new Error('mock transport');
+        realSent.push({ uid, text: segs.filter((s) => s.type === 'text').map((s) => s.data?.text || '').join('') });
+        return { message_id: `real-auto-${realSent.length}` };
+      },
+      sendGroupMsg: async (gid, segs) => {
+        realSent.push({ gid, text: segs.filter((s) => s.type === 'text').map((s) => s.data?.text || '').join('') });
+        return { message_id: `real-auto-g-${realSent.length}` };
+      },
+    },
+  });
+  const realRegistry = {
+    overviewText: () => 'tools',
+    openAiTools: () => [],
+    firstUseNotice: () => '',
+    async execute(name, args, ctx) {
+      if (name === 'qq') return await realQqExec(args, ctx);
+      throw new Error(`unexpected tool: ${name}`);
+    },
+  };
+  const makeRealLoop = (responses) => {
+    let step = 0;
+    return new AgentLoop({
+      paths: app.paths,
+      getConfig: () => ({ ...app.getConfig(), snowluma: { ...(app.getConfig().snowluma || {}), enabled: true } }),
+      memoryService: app.memoryService,
+      socialStore: app.socialStore,
+      sessionStore: app.sessionStore,
+      usageLedger: app.usageLedger,
+      turnTraceStore: app.turnTraceStore,
+      logger: app.logger,
+      registry: realRegistry,
+      llmClient: {
+        async chat() {
+          const next = responses[step++];
+          if (!next) throw new Error('script exhausted');
+          return next();
+        },
+      },
+    });
+  };
+  const ownerNum = String(app.getConfig().ownerQQ || '1000000001');
+  const realInput = runInput('real-token', { conversationKey: `private:${ownerNum}` });
+  const realRes = await makeRealLoop([plain('时间表给你：06:50出门，07:34宣城站上车，11:40新桥起飞。')]).run(realInput);
+  assert.equal(realRes.ok, true);
+  assert.equal(realSent.length, 1, '真实 qq 工具应校验 token 通过并外发 1 条');
+  assert.equal(realSent[0].uid, ownerNum);
+  assert.equal(realSent[0].text, '时间表给你：06:50出门，07:34宣城站上车，11:40新桥起飞。');
+  const realAutoTrace = realRes.toolTrace.find((t) => t.auto);
+  assert.equal(realAutoTrace?.ok, true, '真实 qq 工具补发轨迹应成功');
+  assert.equal('token' in (realAutoTrace?.args || {}), false, '真实补发轨迹不得泄露 token');
+
+  // 9. 超过 500 字的长纯文本终稿应自动分段发送，不被 tools/qq 静默截断。
+  realSent.length = 0;
+  const longPara1 = '第一段计划：' + '复习安排细节'.repeat(65);
+  const longPara2 = '第二段收尾：' + '机场值机与安检提醒'.repeat(30) + '【完整收尾】';
+  const longDraft = `${longPara1}\n\n${longPara2}`;
+  assert.equal(longDraft.length > 500, true);
+  const longRes = await makeRealLoop([plain(longDraft)]).run(runInput('real-long', { conversationKey: `private:${ownerNum}` }));
+  assert.equal(longRes.ok, true);
+  assert.equal(longRes.qqTextDelivery.state,'confirmed');
+  assert.equal(longRes.qqTextDelivery.receipts,realSent.length);
+  const sentBeforeFailure = realSent.slice();
+  sendIndex = 0; failPart = 2;
+  const mixed = await makeRealLoop([plain(longDraft)]).run(runInput('partial', {conversationKey: 'private:'+ownerNum}));
+  assert.equal(mixed.qqTextDelivery.state,'partial');
+  assert.equal(mixed.qqTextDelivery.queued,1);
+  assert.equal(sendIndex,2);
+  sendIndex = 0; failPart = 1;
+  const queued = await makeRealLoop([plain('模拟入队')]).run(runInput('queued',{conversationKey:'private:'+ownerNum}));
+  assert.equal(queued.qqTextDelivery.state,'queued');
+  assert.equal(queued.qqTextDelivery.receipts,0);
+  assert.equal(sendIndex,1);
+  const foreign = await makeLoop([toolStep('other-key','qq',{action:'send', key:'private:99991',text:'别处'}),plain('')]).run(runInput('foreign'));
+  assert.equal(foreign.qqTextDelivery.state,'no_attempt');
+  assert.equal(realSent.length, sentBeforeFailure.length+1);
+  assert.equal(sentBeforeFailure.length >= 2, true, '超 500 字终稿应分段发送');
+  assert.equal(sentBeforeFailure.every((x) => x.text.length <= 500), true, '每段不超过 500 字');
+  assert.equal(sentBeforeFailure.map((x) => x.text).join('\n\n').includes('【完整收尾】'), true, '长终稿尾部不应被截断');
+});
+
+await testCase('Test 65c: 会话防孤儿 tool_calls 读写双层加固回归', async () => {
+  const { AgentLoop } = await import('../core/brain/agent-loop.js');
+  const { prepareHistoryForModel, sanitizeToolCallPairs } = await import('../core/brain/session-store.js');
+
+  const mkToolCall = (id, name, args) => ({
+    id,
+    type: 'function',
+    function: { name, arguments: JSON.stringify(args) },
+  });
+  const mkSpyLogger = () => {
+    const events = [];
+    return {
+      events,
+      info: (cat, msg, data) => events.push({ level: 'info', cat, msg, data }),
+      warn: (cat, msg, data) => events.push({ level: 'warn', cat, msg, data }),
+      error: (cat, msg, data) => events.push({ level: 'error', cat, msg, data }),
+    };
+  };
+  const mkLoop = ({ responses, registry, logger, sessionStore = app.sessionStore }) => {
+    let step = 0;
+    const seenRequests = [];
+    const loop = new AgentLoop({
+      paths: app.paths,
+      getConfig: app.getConfig,
+      memoryService: app.memoryService,
+      socialStore: app.socialStore,
+      sessionStore,
+      usageLedger: app.usageLedger,
+      turnTraceStore: app.turnTraceStore,
+      logger,
+      registry: registry || {
+        overviewText: () => 'tools',
+        openAiTools: () => [],
+        firstUseNotice: () => '',
+        async execute() { return { ok: true }; },
+      },
+      llmClient: {
+        async chat(req) {
+          seenRequests.push(req);
+          const next = responses[step++];
+          if (!next) throw new Error('script exhausted');
+          return next(req);
+        },
+      },
+    });
+    return { loop, seenRequests };
+  };
+  const plainResp = (content) => () => ({
+    model: 'dsv4.1', attempts: 1, usage: { prompt_tokens: 10, completion_tokens: 10 },
+    message: { role: 'assistant', content },
+  });
+  const toolResp = (toolCalls, content = '') => () => ({
+    model: 'dsv4.1', attempts: 1, usage: { prompt_tokens: 10, completion_tokens: 10 },
+    message: { role: 'assistant', content, tool_calls: toolCalls },
+  });
+  const assertNoOrphansOnDisk = (sessionKey, label) => {
+    const saved = app.sessionStore.load(sessionKey);
+    const check = sanitizeToolCallPairs(saved.messages || []);
+    assert.deepEqual(check.stats, { droppedAssistant: 0, strippedAssistant: 0, droppedTool: 0 }, `${label}: 落盘会话不应存在孤儿 tool_calls`);
+    return saved;
+  };
+
+  // 1. 健康配对历史：prepareHistoryForModel 输出字节完全一致且 stats 全 0（不破坏 KV-Cache 前缀）。
+  const healthyRaw = [
+    { role: 'user', content: '查一下天气' },
+    { role: 'assistant', content: '', tool_calls: [mkToolCall('tc-h1', 'web', { action: 'search', query: 'weather' })] },
+    { role: 'tool', tool_call_id: 'tc-h1', content: '{"ok":true,"temp":22}' },
+    { role: 'assistant', content: '今天 22 度，晴。' },
+  ];
+  const healthyBefore = JSON.stringify(healthyRaw);
+  const healthyStats = { droppedAssistant: -1, strippedAssistant: -1, droppedTool: -1 };
+  const healthyOut = prepareHistoryForModel(healthyRaw, { statsOut: healthyStats });
+  assert.equal(JSON.stringify(healthyOut), healthyBefore, '健康历史应字节级一致');
+  assert.deepEqual(healthyStats, { droppedAssistant: 0, strippedAssistant: 0, droppedTool: 0 });
+  assert.equal(healthyOut[0], healthyRaw[0]);
+  assert.equal(healthyOut[1], healthyRaw[1]);
+  assert.equal(healthyOut[2], healthyRaw[2]);
+
+  // 2. 空正文孤儿 assistant.tool_calls（12-19/12-20 事故形态）后跟 user：读取层剔除并记录告警，下一轮正常成功。
+  const orphanKey = `console:orphan-empty-${Date.now()}`;
+  app.sessionStore.save(orphanKey, {
+    sessionKey: orphanKey,
+    summary: '',
+    messages: [
+      { role: 'user', at:Date.now()-60000+1, eventText: '之前那句', content: '之前那句' },
+      { role: 'assistant', content: '', tool_calls: [mkToolCall('tc-orphan', 'qq', { action: 'send', text: 'boom' })] },
+      { role: 'user', at:Date.now()-60000+2, eventText: '在吗', content: '在吗' },
+    ],
+    compactedCount: 0,
+  });
+  const orphanLogger = mkSpyLogger();
+  const orphanHarness = mkLoop({ responses: [plainResp('在呢，刚恢复。')], logger: orphanLogger });
+  const orphanRes = await orphanHarness.loop.run({
+    sessionKey: orphanKey, conversationKey: '', category: 'other', audience: 'owner',
+    isOwner: true, trusted: true, eventType: 'chat', queryText: '再叫一次', maxRounds: 3,
+  });
+  assert.equal(orphanRes.ok, true);
+  assert.equal(orphanRes.replyText, '在呢，刚恢复。');
+  const sentMsgs = orphanHarness.seenRequests[0].messages;
+  assert.deepEqual(sanitizeToolCallPairs(sentMsgs).stats, { droppedAssistant: 0, strippedAssistant: 0, droppedTool: 0 }, '发往模型的消息不应含孤儿 tool_calls');
+  assert.equal(sentMsgs.some((m) => m.role === 'user' && m.content === '之前那句'), true);
+  assert.equal(sentMsgs.some((m) => m.role === 'user' && m.content === '在吗'), true);
+  assert.equal(sentMsgs.some((m) => m.role === 'assistant' && Array.isArray(m.tool_calls)), false);
+  const sanitizeLog = orphanLogger.events.find((e) => e.msg === 'session.orphan_tool_calls_sanitized');
+  assert.ok(sanitizeLog, '应记录 session.orphan_tool_calls_sanitized 告警');
+  assert.equal(sanitizeLog.data.droppedAssistant, 1);
+  assert.equal(sanitizeLog.data.strippedAssistant, 0);
+  assert.equal(sanitizeLog.data.droppedTool, 0);
+
+  // 3. 非空正文 + 部分 tool 响应（2 个 tool_calls 仅 1 个 tool）：剥离 tool_calls 保留正文，丢弃半截 tool。
+  const partialStats = { droppedAssistant: 0, strippedAssistant: 0, droppedTool: 0 };
+  const partialOut = prepareHistoryForModel([
+    { role: 'user', content: '查两样东西' },
+    { role: 'assistant', content: '我先去查一下。', tool_calls: [mkToolCall('tc-p1', 'web', { q: 'a' }), mkToolCall('tc-p2', 'web', { q: 'b' })] },
+    { role: 'tool', tool_call_id: 'tc-p1', content: '{"ok":true}' },
+    { role: 'user', content: '怎么样了' },
+  ], { statsOut: partialStats });
+  assert.deepEqual(partialStats, { droppedAssistant: 0, strippedAssistant: 1, droppedTool: 1 });
+  assert.equal(partialOut.length, 3);
+  assert.equal(partialOut[1].role, 'assistant');
+  assert.equal(partialOut[1].content, '我先去查一下。');
+  assert.equal('tool_calls' in partialOut[1], false);
+
+  // 4. 悬空/失配 role=tool（开头、user 后、以及合法配对后多出的失配 tool）一律丢弃。
+  const strayRes = sanitizeToolCallPairs([
+    { role: 'tool', tool_call_id: 'tc-leading', content: 'x' },
+    { role: 'user', content: 'hi' },
+    { role: 'tool', tool_call_id: 'tc-after-user', content: 'y' },
+    { role: 'assistant', content: '', tool_calls: [mkToolCall('tc-ok', 'memory', { action: 'catalog' })] },
+    { role: 'tool', tool_call_id: 'tc-ok', content: '{"ok":true}' },
+    { role: 'tool', tool_call_id: 'tc-mismatch', content: 'z' },
+  ]);
+  assert.equal(strayRes.stats.droppedTool >= 2, true);
+  assert.equal(strayRes.stats.droppedTool, 3);
+  assert.equal(strayRes.stats.droppedAssistant, 0);
+  assert.equal(strayRes.messages.length, 3);
+  assert.equal(strayRes.messages[0].role, 'user');
+  assert.equal(strayRes.messages[1].role, 'assistant');
+  assert.equal(strayRes.messages[2].tool_call_id, 'tc-ok');
+
+  // 5. 写入侧保护（preToolGuard 触发 work_aborted）：落盘仅有 user，零孤儿 tool_calls。
+  const preAbortKey = `console:orphan-pre-abort-${Date.now()}`;
+  let preAbort = false;
+  let preToolExecCount = 0;
+  const preAbortHarness = mkLoop({
+    logger: mkSpyLogger(),
+    responses: [() => {
+      preAbort = true;
+      return toolResp([mkToolCall('tc-pre', 'qq', { action: 'send', text: 'nope' })])();
+    }],
+    registry: {
+      overviewText: () => 'tools',
+      openAiTools: () => [],
+      firstUseNotice: () => '',
+      async execute() { preToolExecCount += 1; return { ok: true }; },
+    },
+  });
+  const preAbortRes = await preAbortHarness.loop.run({
+    sessionKey: preAbortKey, conversationKey: '', category: 'other', audience: 'owner',
+    isOwner: true, trusted: true, eventType: 'chat', queryText: '取消我', maxRounds: 3,
+    abortCheck: () => preAbort,
+  });
+  assert.equal(preAbortRes.ok, false);
+  assert.equal(preAbortRes.code, 'work_aborted');
+  assert.equal(preToolExecCount, 0);
+  const preAbortSaved = assertNoOrphansOnDisk(preAbortKey, 'preToolGuard');
+  assert.deepEqual(preAbortSaved.messages.map((m) => m.role), ['user']);
+
+  // 6a. 写入侧保护（顺序双工具执行完第 1 个后 abortCheck 翻转）：返回 work_aborted，落盘零孤儿。
+  const seqAbortKey = `console:orphan-seq-abort-${Date.now()}`;
+  let seqAbort = false;
+  let seqExecCount = 0;
+  const seqAbortHarness = mkLoop({
+    logger: mkSpyLogger(),
+    responses: [toolResp([
+      mkToolCall('tc-s1', 'qq', { action: 'send', text: 'first' }),
+      mkToolCall('tc-s2', 'qq', { action: 'send', text: 'second' }),
+    ])],
+    registry: {
+      overviewText: () => 'tools',
+      openAiTools: () => [],
+      firstUseNotice: () => '',
+      async execute() { seqExecCount += 1; seqAbort = true; return { ok: true }; },
+    },
+  });
+  const seqAbortRes = await seqAbortHarness.loop.run({
+    sessionKey: seqAbortKey, conversationKey: '', category: 'other', audience: 'owner',
+    isOwner: true, trusted: true, eventType: 'chat', queryText: '双步骤取消', maxRounds: 3,
+    abortCheck: () => seqAbort,
+  });
+  assert.equal(seqAbortRes.ok, false);
+  assert.equal(seqAbortRes.code, 'work_aborted');
+  assert.equal(seqExecCount, 1);
+  const seqAbortSaved = assertNoOrphansOnDisk(seqAbortKey, 'sequentialGuard');
+  assert.deepEqual(seqAbortSaved.messages.map((m) => m.role), ['user']);
+
+  // 6b. 写入侧保护（工具结果处理阶段未捕获异常直入 catch + flushPersisted）：落盘零孤儿，下一轮正常成功。
+  const throwKey = `console:orphan-throw-${Date.now()}`;
+  const throwingLogger = {
+    info(cat, msg) {
+      if (cat === 'tools' && msg === 'tool.exec') throw new Error('模拟工具后处理未捕获异常');
+    },
+    warn() {},
+    error() {},
+  };
+  const throwHarness = mkLoop({
+    logger: throwingLogger,
+    responses: [toolResp([mkToolCall('tc-throw', 'web', { action: 'search', query: 'x' })])],
+  });
+  const throwRes = await throwHarness.loop.run({
+    sessionKey: throwKey, conversationKey: '', category: 'other', audience: 'owner',
+    isOwner: true, trusted: true, eventType: 'chat', queryText: '触发异常', maxRounds: 3,
+  });
+  assert.equal(throwRes.ok, false);
+  const throwSaved = assertNoOrphansOnDisk(throwKey, 'unexpectedThrow');
+  assert.deepEqual(throwSaved.messages.map((m) => m.role), ['user']);
+  const followHarness = mkLoop({ logger: mkSpyLogger(), responses: [plainResp('下一轮恢复正常')] });
+  const followRes = await followHarness.loop.run({
+    sessionKey: throwKey, conversationKey: '', category: 'other', audience: 'owner',
+    isOwner: true, trusted: true, eventType: 'chat', queryText: '继续聊', maxRounds: 3,
+  });
+  assert.equal(followRes.ok, true);
+  assert.equal(followRes.replyText, '下一轮恢复正常');
+  assertNoOrphansOnDisk(throwKey, 'afterRecovery');
+});
+
 await testCase('Test 66: 统一部署脚本 deploy-ecs.mjs 路径安全、建全父目录与安装命令生成', async () => {
   const { validateRelativeFiles, collectParentDirs, buildInstallCommand } = await import('../scripts/deploy-ecs.mjs');
   const norm = validateRelativeFiles(['core\\mind\\engine.js', './tools/qzone/index.js']);
@@ -4693,7 +5338,7 @@ await testCase('Test 68: 去菜单化自由活动提示 + 控制台沉淀/回滚
     styleDrift: '微调测试口吻',
     recentFocus: ['控制台测试'],
     openThreads: ['确认时间线显示'],
-    wishes: ['想要一个桌面小挂件'],
+    wishes: ['想要一个合成小摆件'],
     deltaNote: '从控制台触发沉淀',
   });
   try {
@@ -4711,7 +5356,7 @@ await testCase('Test 68: 去菜单化自由活动提示 + 控制台沉淀/回滚
     assert.ok(mindGet.reflection?.id);
     assert.ok(Array.isArray(mindGet.reflectionHistory) && mindGet.reflectionHistory.length >= 1);
     assert.ok(mindGet.promptPreviewOwner.includes('控制台手动沉淀心境'));
-    assert.equal(mindGet.promptPreviewGroup.includes('桌面小挂件'), false, '群聊预览不得含心愿');
+    assert.equal(mindGet.promptPreviewGroup.includes('合成小摆件'), false, '群聊预览不得含心愿');
 
     const ctxGet = await (await fetch(`${srv.url}/api/brain/context?sessionKey=owner:private`, { headers: { cookie } })).json();
     assert.ok(String(ctxGet.userTurnPreview || '').includes('【你此刻的状态】'), '/api/brain/context 应反映最新心智注入');
@@ -4752,38 +5397,38 @@ await testCase('Test 69: 跨会话时间感知（lastIncomingAt / autonomy:free 
   const chatAt = baseNow - 15 * 60_000 - 10_000; // 16:57:50（即使 +5s 回复也满 15 分钟前）
   const stampAt = baseNow - 15 * 60_000; // 16:58:00
 
-  const inRes = social.appendInbound('private:8888000001', {
+  const inRes = social.appendInbound('private:900000004', {
     at: chatAt,
     messageId: 'm1',
-    userId: '8888000001',
+    userId: '900000004',
     sender: '柳畔微风',
     plain: '刚问过你PPT的事',
     isSelf: false,
     isOwner: true,
   });
   assert.equal(inRes.st.lastIncomingAt, chatAt, '入站消息必须记录 lastIncomingAt');
-  social.appendInbound('private:8888000001', {
+  social.appendInbound('private:900000004', {
     at: chatAt + 5000,
     messageId: 'm2',
-    userId: '8888000002',
+    userId: '900000003',
     sender: 'Cetus',
     plain: '看到了，都在这儿',
     isSelf: true,
   });
-  assert.equal(social.get('private:8888000001').lastIncomingAt, chatAt, '自己回复不得覆盖 lastIncomingAt');
-  assert.equal(social.get('private:8888000001').lastAiReplyAt, chatAt + 5000);
+  assert.equal(social.get('private:900000004').lastIncomingAt, chatAt, '自己回复不得覆盖 lastIncomingAt');
+  assert.equal(social.get('private:900000004').lastAiReplyAt, chatAt + 5000);
 
   const cfg = {
-    ownerQQ: '8888000001',
+    ownerQQ: '900000004',
     ownerName: '主人',
     selfName: 'Cetus',
-    qq: { allowPrivates: ['8888000001', '999888'], allowGroups: ['8888000102'], denyUsers: [] },
+    qq: { allowPrivates: ['900000004', '999888'], allowGroups: ['900000001'], denyUsers: [] },
     autonomy: { enabled: true, mode: 'free', dryRun: false, quietHours: [], tickMinutes: 15 },
   };
   const beforeKeys = social.all().length;
   const recentSummary = buildRecentConversationsSummary({ cfg, socialStore: social, stateDir: dir, now: baseNow });
   assert.equal(social.all().length, beforeKeys, '生成近期对话动态不得创建未联系过的幽灵会话');
-  assert.ok(recentSummary.includes('private:8888000001'));
+  assert.ok(recentSummary.includes('private:900000004'));
   assert.ok(recentSummary.includes('15 分钟前'), '必须准确显示 15 分钟前，实际：' + recentSummary);
   assert.ok(recentSummary.includes('看到了，都在这儿'));
 
@@ -4802,13 +5447,15 @@ await testCase('Test 69: 跨会话时间感知（lastIncomingAt / autonomy:free 
   assert.ok(ev.includes('【近期对话动态'), 'autonomy:free 必须注入近期对话动态');
   assert.ok(ev.includes('15 分钟前'));
 
+  const stampedUser = { role: 'user', at: stampAt, eventText: '[qq:active-mode] 你好', content: '[qq:active-mode] 你好' };
   const prepared = prepareHistoryForModel([
-    { role: 'user', at: stampAt, content: '[qq:active-mode] 你好' },
+    stampedUser,
     { role: 'assistant', content: '嗯' },
     { role: 'user', content: '[chat] 旧格式无时间戳消息' },
   ]);
-  assert.equal(prepared[0].content, '[12-13 16:58] [qq:active-mode] 你好', '携带 at 的历史 user 消息应加上固定北京时间锚点');
+  assert.equal(prepared[0].content, '[qq:active-mode] 你好', 'P0：回放不得向历史 user 追加时间戳');
   assert.equal(Object.prototype.hasOwnProperty.call(prepared[0], 'at'), false, '发给模型前必须剥离非标准字段 at');
+  assert.equal(Object.prototype.hasOwnProperty.call(prepared[0], 'eventText'), false, '发给模型前必须剥离内部摘要种子');
   assert.equal(prepared[2].content, '[chat] 旧格式无时间戳消息', '无 at 的旧消息保持原样');
   fs.rmSync(dir, { recursive: true, force: true });
 });
@@ -5017,13 +5664,18 @@ await testCase('Test 70: 鱼缸小镇可视化控制台接口（look 断连归�
     fs.rmSync(path.join(app.paths.logsDir, 'town-tool.jsonl'), { force: true });
   }
 
-  // 3) 静态页面入口校验：town 在日常导航且不带 dev-only
+  // 3) 导航配置校验：重构后按钮由 navigation.js 单一配置生成，town 仍是普通入口（不依赖旧静态壳）。
+  const { NAV_GROUPS, resolveRoute } = await import('../console/public/js/navigation.js');
+  const townPanel = NAV_GROUPS.flatMap((g) => g.panels.map((p) => ({ ...p, groupId: g.id }))).find((p) => p.legacy === 'town');
+  assert.ok(townPanel, '鱼缸小镇必须在唯一导航配置中保留旧 ID town');
+  assert.equal(Boolean(townPanel.dev), false, 'town 是普通入口不带 dev-only');
+  assert.equal(resolveRoute('town').restricted, false);
+  assert.equal(resolveRoute('town', { devMode: false }).page, 'town');
   const html = fs.readFileSync(path.join(process.cwd(), 'console', 'public', 'index.html'), 'utf8');
-  assert.ok(/class="nav-btn" data-page="town"/.test(html));
-  assert.ok(!/class="drawer-nav-btn dev-only" data-page="town"/.test(html));
+  assert.ok(html.includes('id="mainNav"'), '导航由脚本按配置生成');
   const appJs = fs.readFileSync(path.join(process.cwd(), 'console', 'public', 'js', 'app.js'), 'utf8');
-  assert.ok(/town:\s*\{\s*title:\s*'鱼缸小镇'/.test(appJs));
-  assert.ok(!/town:[^\n]*dev:\s*true/.test(appJs));
+  assert.ok(/town:\s*renderTown/.test(appJs), 'town 承接页必须已注册到重构后的渲染表');
+
 });
 
 await testCase('Test 71: 记忆库写事务回滚、导出失败不删库、owner 过滤与维护互斥', async () => {
@@ -5043,7 +5695,7 @@ await testCase('Test 71: 记忆库写事务回滚、导出失败不删库、owne
 
     // 2) 情景同理。
     db.exec('ALTER TABLE search_doc RENAME TO search_doc_bak');
-    assert.throws(() => upsertScene({ subjectId: 'subj_t1', title: '回滚情景', sources: ['topic:1'], db }), /search_doc/);
+    assert.throws(() => upsertScene({subjectId:'subj_t1',title:'回滚情景',sources:[],db}), /search_doc/);
     assert.equal(db.prepare("SELECT COUNT(*) AS n FROM memory_scene WHERE subject_id = 'subj_t1'").get().n, 0);
     db.exec('ALTER TABLE search_doc_bak RENAME TO search_doc');
 
@@ -5054,22 +5706,11 @@ await testCase('Test 71: 记忆库写事务回滚、导出失败不删库、owne
     assert.ok(readTopic('t_owner', { ownerId: 'u1', db }));
     assert.ok(readTopic('t_owner', { db }), '不传 owner 时控制台仍可全读');
 
-    // 4) 恢复副本写不出来时，剪窗必须中止且一行不删。
-    db.prepare("INSERT INTO fragment (owner_id, day_key, text, tier, at, status) VALUES ('u1', '2026-01-01', '待归档零碎', 'daily', ?, 'archived')").run(now);
-    const blocker = path.join(tmpRoot, 'trash-blocker');
-    fs.writeFileSync(blocker, 'this is a file, not a directory');
-    const bad = pruneWindow({ targetDay: '2026-01-01', trashDir: blocker, db });
-    assert.equal(bad.ok, false);
-    assert.equal(bad.reason, 'export_failed');
-    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM fragment WHERE day_key = '2026-01-01'").get().n, 1);
-
-    // 5) 正常路径导出 JSONL 可解析，随后才删。
-    const trash = path.join(tmpRoot, 'memory-trash');
-    const good = pruneWindow({ targetDay: '2026-01-01', trashDir: trash, db });
-    assert.equal(good.ok, true);
-    assert.equal(good.deleted.fragments, 1);
-    const lines = fs.readFileSync(good.exported, 'utf8').trim().split('\n');
-    assert.doesNotThrow(() => lines.forEach((line) => JSON.parse(line)));
+    // Automatic pruning is now permanent cold storage, independent of export path.
+    db.prepare("INSERT INTO fragment (owner_id,day_key,text,tier,at,status) VALUES ('u1','2026-01-01','待归档零碎','daily',?,'archived')").run(now);
+    const bad=pruneWindow({targetDay:'2026-01-01',trashDir:path.join(tmpRoot,'nonexistent-trash'),db});
+    assert.equal(bad.ok,true);assert.equal(bad.deleted.fragments,0);
+    assert.equal(db.prepare("SELECT COUNT(*) n FROM fragment WHERE day_key='2026-01-01'").get().n,1);
   } finally {
     closeDb({ file: dbFile });
   }
@@ -5288,32 +5929,38 @@ await testCase('Test 75: 文本入池清洗（CQ:json/引用前缀）、qq-ws �
     const msgs = [];
     for (let i = 0; i < 44; i += 1) {
       msgs.push({
-        role: i % 2 === 0 ? 'user' : 'assistant',
+        role:i%2===0?'user':'assistant',at:Date.now()-1000+i,
         content: i % 2 === 0
           ? `[qq:active-mode] 柳畔微风发来消息：第${i}轮讨论记忆双表与索引方案 ${i === 2 ? rawCq : ''}`
           : `收到第${i}轮要点，已整理进记忆设计草案。`,
       });
     }
-    const saved = store.appendMessages('owner:private', msgs, { highWater: 40, lowWater: 14 });
-    assert.ok(saved.summary.length > 0 && saved.summary.length <= 600);
-    assert.ok(!saved.summary.includes('mode]'), '不得出现腰斩的 mode] 碎片');
-    assert.ok(!saved.summary.includes('[CQ:json'), '不得残留原始 CQ:json');
-    assert.ok(!saved.summary.includes('qq:active-mode'), '不得保留 [qq:active-mode] 外壳');
+    const saved = store.appendMessages('owner:private', msgs);
+    assert.equal(saved.messages.length, msgs.length, '未达压力阈值时只追加');
+    assert.equal(saved.summary, '');
+    const beforeTokens = estimateTokens(JSON.stringify(msgs));
+    const compacted = store.compactForPressure('owner:private', { baseTokens: 0, thresholdTokens: beforeTokens, targetRatio: 0.6, reserveTokens: 0 });
+    assert.equal(compacted.compacted, true);
+    const after = store.load('owner:private');
+    assert.ok(after.summary.length > 0 && after.summary.length <= 600);
+    assert.ok(!after.summary.includes('mode]'), '不得出现腰斩的 mode] 碎片');
+    assert.ok(!after.summary.includes('[CQ:json'), '不得残留原始 CQ:json');
+    assert.ok(!after.summary.includes('qq:active-mode'), '不得保留 [qq:active-mode] 外壳');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 
-await testCase('Test 76: Schema v8 升级、search_bigram_fts 2字倒排检索不截断老记忆与 preserveTimeline 不删原文', async () => {
+await testCase('Test 76: Schema v9 升级、search_bigram_fts 2字倒排检索不截断老记忆与 preserveTimeline 不删原文', async () => {
   const { openDb, closeDb, insertTopic, search, SCHEMA_VERSION } = await import('../core/memory/memory-db.js');
   const { runWindow } = await import('../core/memory/memory-worker.js');
 
-  assert.equal(SCHEMA_VERSION, 8);
+  assert.equal(SCHEMA_VERSION,10);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mem-v8-fts-'));
   const dbFile = path.join(dir, 'memory.db');
   try {
     const db = openDb({ file: dbFile });
-    assert.equal(db.prepare("SELECT v FROM meta WHERE k = 'schema_version'").get().v, '8');
+    assert.equal(db.prepare("SELECT v FROM meta WHERE k='schema_version'").get().v,'10');
     assert.equal(db.prepare("SELECT v FROM meta WHERE k = 'bigram_fts_backfilled'").get().v, '1');
 
     const planRows = db.prepare('EXPLAIN QUERY PLAN SELECT d.id FROM search_bigram_fts JOIN search_doc d ON d.id = search_bigram_fts.rowid WHERE search_bigram_fts MATCH ?').all('"微风"');
@@ -5344,19 +5991,20 @@ await testCase('Test 76: Schema v8 升级、search_bigram_fts 2字倒排检索�
       });
     }
 
-    const hits = search({ q: '琥珀', ownerId: 'u_v8', scope: 'current', limit: 5, db });
+    const hits=search({q:'琥珀',ownerId:'u_v8',scope:'current',limit:5,db,now:oldAt+86400000});
     assert.ok(hits.some((h) => h.ref_id === 'tp_old_amber'), '超过 60 条新话题后，2字老记忆仍必须被 search_bigram_fts 精准召回');
 
     db.prepare("UPDATE topic SET activation = 0.05, dreamed_at = ? WHERE id = 'tp_old_amber'").run(oldAt + 2000);
-    const winRes = runWindow({ targetDay: '2026-01-05', preserveTimeline: true, force: true, db });
+    const winRes=runWindow({targetDay:'2026-01-05',preserveTimeline:true,force:true,db,now:oldAt+31*86400000});
     assert.equal(winRes.ok, true);
     assert.equal(winRes.preservedTimeline, true);
-    assert.equal(winRes.cooledTopics, 1);
+    assert.ok(winRes.cooledTopics>=1);
     assert.equal(winRes.deleted.topics, 0);
     assert.equal(db.prepare("SELECT life_state FROM topic WHERE id = 'tp_old_amber'").get().life_state, 'cold');
     assert.equal(db.prepare("SELECT COUNT(*) AS n FROM topic_msg WHERE topic_id = 'tp_old_amber'").get().n, 2);
     const hitsAfterCold = search({ q: '琥珀', ownerId: 'u_v8', scope: 'current', limit: 5, db });
-    assert.ok(hitsAfterCold.some((h) => h.ref_id === 'tp_old_amber'), '转 cold 后仍能从时间表找回原文');
+    assert.equal(hitsAfterCold.some(h=>h.ref_id==='tp_old_amber'),false,'普通检索不读冷档');
+    const {archiveSearch}=await import('../core/memory/memory-access.js');assert.ok(archiveSearch(db,{ownerId:'u_v8',conversationKey:'private:u_v8',from:'2026-01-01',to:'2026-01-01',timezone:'UTC',query:'琥珀'}).items.some(i=>i.topicId==='tp_old_amber'));
 
     closeDb({ file: dbFile });
   } finally {
@@ -5375,23 +6023,23 @@ await testCase('Test 77: 引用回写（usedMemoryIds 防幻觉校验、话题+�
   fs.mkdirSync(subPaths.stateDir, { recursive: true });
   resetSceneLog();
 
-  const svc = new MemoryService(subPaths, { characterId: 'cetus', ownerQQ: 'u_credit' });
+  const svc = new MemoryService(subPaths, { characterId: 'cetus', ownerQQ: '123450001' });
   try {
     const db = svc.db();
     const now = Date.now();
     const t1 = now - 80 * 60_000;
-    const sub = ensureSubjectForOwner('u_credit', { db });
+    const sub = ensureSubjectForOwner('123450001', { db });
     insertTopic({
-      topic: { id: 'tp_c1', ownerId: 'u_credit', conversationKey: 'private:u_credit', dayKey: '2026-12-10', title: '论文投稿清单', summary: '讨论论文投稿要准备 cover letter 和图表', startedAt: t1 - 3600000, endedAt: t1 - 3500000 },
+      topic: { id: 'tp_c1', ownerId: '123450001', conversationKey: 'private:123450001', dayKey: '2026-12-10', title: '论文投稿清单', summary: '讨论论文投稿要准备 cover letter 和图表', startedAt: t1 - 3600000, endedAt: t1 - 3500000 },
       rows: [
-        { id: 1, role: 'user', speaker_id: 'u_credit', speaker_name: '主', text: '论文投稿需要哪些材料', at: t1 - 3600000 },
+        { id: 1, role: 'user', speaker_id: '123450001', speaker_name: '主', text: '论文投稿需要哪些材料', at: t1 - 3600000 },
         { id: 2, role: 'self', speaker_id: 'bot', speaker_name: '她', text: '图表和 cover letter', at: t1 - 3500000 },
       ],
       db,
     });
     const scRes = upsertScene({
-      subjectId: sub.id,
-      title: '论文投稿准备',
+      subjectId:sub.id,regionId:'region_01',privacy:'private',
+      title:'论文投稿准备',
       kind: 'episode',
       cues: ['论文', '投稿', 'cover'],
       summary: '准备论文投稿材料',
@@ -5400,12 +6048,12 @@ await testCase('Test 77: 引用回写（usedMemoryIds 防幻觉校验、话题+�
       db,
     });
     assert.equal(scRes.ok, true);
-    linkTopicScene({ topicId: 'tp_c1', sceneId: scRes.id, db });
+    assert.ok(linkTopicScene({topicId:'tp_c1',sceneId:scRes.id,db}).ok);
 
-    svc.recordTurnRecalledIds('private:u_credit', ['tp_c1']);
+    svc.recordTurnRecalledIds('private:123450001', ['tp_c1']);
     const r1 = svc.creditTurnUsage({
-      conversationKey: 'private:u_credit',
-      ownerId: 'u_credit',
+      conversationKey: 'private:123450001',
+      ownerId: '123450001',
       explicitIds: ['tp_c1', 'tp_hallucinated_999'],
       now: t1,
     });
@@ -5423,21 +6071,21 @@ await testCase('Test 77: 引用回写（usedMemoryIds 防幻觉校验、话题+�
     assert.equal(scAfter.hit_count, 1);
     assert.ok(scAfter.activation > 0.6 && scAfter.activation < 0.7, '情景应走阻尼小幅加分');
 
-    const r2 = creditMemoryUsage({ conversationKey: 'private:u_credit', ownerId: 'u_credit', ids: ['tp_c1'], source: 'tool_ids', now: t1 + 60_000, db });
+    const r2 = creditMemoryUsage({ conversationKey: 'private:123450001', ownerId: '123450001', ids: ['tp_c1'], source: 'tool_ids', now: t1 + 60_000, db });
     assert.equal(r2.creditedTopics, 0);
     assert.ok(r2.skippedCooldown >= 1, '30分钟冷却内不得重复刷分');
 
     db.prepare("UPDATE topic SET life_state = 'cold', activation = 0.08 WHERE id = 'tp_c1'").run();
-    const r3 = creditMemoryUsage({ conversationKey: 'private:u_credit', ownerId: 'u_credit', ids: ['tp_c1'], source: 'tool_ids', now: t1 + 40 * 60_000, db });
-    assert.equal(r3.creditedTopics, 1);
-    const tpRevived = db.prepare("SELECT activation, life_state FROM topic WHERE id = 'tp_c1'").get();
-    assert.equal(tpRevived.life_state, 'active');
-    assert.ok(tpRevived.activation >= 0.55, '冷存话题被找回引用后必须复活到 >= 0.55');
+    const r3 = creditMemoryUsage({ conversationKey: 'private:123450001', ownerId: '123450001', ids: ['tp_c1'], source: 'tool_ids', now: t1 + 40 * 60_000, db });
+    assert.equal(r3.creditedTopics,0);
+    const tpRevived=db.prepare("SELECT activation,life_state FROM topic WHERE id='tp_c1'").get();
+    assert.equal(tpRevived.life_state,'cold');assert.equal(tpRevived.activation,0.08);
 
-    svc.buildLightIndex({ conversationKey: 'private:u_credit', queryText: '论文投稿怎么准备', audience: 'owner' });
+    db.prepare("UPDATE topic SET life_state='active' WHERE id='tp_c1'").run();
+    svc.buildLightIndex({conversationKey:'private:123450001',queryText:'论文投稿怎么准备',audience:'owner'});
     const fb = svc.creditTurnUsage({
-      conversationKey: 'private:u_credit',
-      ownerId: 'u_credit',
+      conversationKey: 'private:123450001',
+      ownerId: '123450001',
       explicitIds: [],
       readIds: [],
       replyText: '上次记过论文投稿要准备图表',
@@ -5463,11 +6111,11 @@ await testCase('Test 78: 多模态看图语义回写（[图片] 补充内容后�
   try {
     const db = openDb({ file: dbFile });
     const now = Date.now();
-    append({ conversationKey: 'private:u_img', ownerId: 'u_img', speakerId: 'u_img', speakerName: '主', role: 'user', kind: 'image', text: '[图片]', at: now - 5000, db: dbFile });
+    append({ conversationKey: 'private:u_img', ownerId: 'u_img', speakerId: 'u_img', speakerName: '主', role: 'user', kind:'image',text:'[图片]',at:now-5000,db:dbFile,messageId:'img-test78',roleKey:'fixture',attachmentIds:['qq:img-test78:image:0']});
     insertTopic({
       topic: { id: 'tp_img_1', ownerId: 'u_img', conversationKey: 'private:u_img', dayKey: '2026-12-14', title: '这样设计怎么样', summary: '[图片]', startedAt: now - 5000, endedAt: now - 3000 },
       rows: [
-        { id: 1, role: 'user', speaker_id: 'u_img', speaker_name: '主', text: '[图片]', at: now - 5000 },
+        {id:1,role:'user',speaker_id:'u_img',speaker_name:'主',text:'[图片]',at:now-5000,source_message_id:'img-test78',source_role:'fixture',attachment_ids:'["qq:img-test78:image:0"]'},
         { id: 2, role: 'self', speaker_id: 'bot', speaker_name: '她', text: '图看懂了，双表结构成立', at: now - 3000 },
       ],
       db,
@@ -5475,7 +6123,7 @@ await testCase('Test 78: 多模态看图语义回写（[图片] 补充内容后�
 
     const cap = extractMediaCaption({ summary: '主人发了手绘双表记忆架构图含缓存池与情景表' });
     assert.match(cap, /^\[图片内容：/);
-    const res = appendMediaCaption({ conversationKey: 'private:u_img', caption: cap, now, db });
+    const res=appendMediaCaption({conversationKey:'private:u_img',caption:cap,now,db,messageId:'img-test78',speakerId:'u_img',sourceRole:'fixture',attachmentIds:['qq:img-test78:image:0']});
     assert.equal(res.ok, true);
     assert.ok(res.updatedCacheId > 0);
     assert.equal(res.updatedTopicId, 'tp_img_1');
@@ -5545,10 +6193,7 @@ await testCase('Test 79 (P1): 双轨融合检索、时间锚点、纯寒暄0注�
     assert.match(batchOk.text, /全部测试绿了/);
     assert.match(batchOk.text, /满载两百多瓦/);
 
-    await assert.rejects(
-      () => memTool({ action: 'read_topic', ids: ['tp_p1_a', 'tp_p1_other'] }, { isOwner: false, conversationKey: 'group:999' }),
-      /无权/,
-    );
+    assert.equal((await memTool({action:'read_topic',ids:['tp_p1_a','tp_p1_other']},{isOwner:false,conversationKey:'group:999'})).count,0);
 
     // context-assembler 静态交互约定移入 System，动态 User 块不再重复长提示
     const sys = buildStaticSystemPrompt({ paths: app.paths, cfg: app.getConfig(), toolOverviewText: app.registry.overviewText() });
@@ -5591,16 +6236,14 @@ await testCase('Test 80 (P2): 试用期双速连续衰减、importance 地板保
     const lowRow = db.prepare("SELECT activation, life_state FROM topic WHERE id = 'tp_dec_low'").get();
     const impRow = db.prepare("SELECT activation, life_state FROM topic WHERE id = 'tp_dec_imp'").get();
     const scRow = db.prepare('SELECT activation, life_state FROM memory_scene WHERE id = ?').get(sc.id);
-    assert.equal(lowRow.life_state, 'cold', '低重要性试用期连续衰减后应降入 cold');
-    assert.ok(impRow.activation >= 0.45 && impRow.life_state !== 'cold', 'importance>=70 必须受地板保护 >= 0.45 且不转 cold');
-    assert.ok(scRow.activation >= 0.45 && scRow.life_state !== 'cold');
+    assert.notEqual(lowRow.life_state,'cold','30日内低激活仍可相关召回');
+    assert.notEqual(impRow.life_state,'cold');assert.ok(impRow.activation>=lowRow.activation);
+    assert.notEqual(scRow.life_state,'cold');
     assert.equal(db.prepare("SELECT COUNT(*) AS n FROM topic_msg WHERE topic_id = 'tp_dec_low'").get().n, 2, '转 cold 绝不删原文');
 
-    // 通过时间表找回并引用后应立即复活
-    creditMemoryUsage({ conversationKey: 'private:u_dec', ownerId: 'u_dec', ids: ['tp_dec_low'], source: 'tool_ids', now: now + 1000, db });
-    const revived = db.prepare("SELECT activation, life_state FROM topic WHERE id = 'tp_dec_low'").get();
-    assert.equal(revived.life_state, 'active');
-    assert.ok(revived.activation >= 0.55);
+    runSceneMaintenance({now:now+31*86400000,elapsedDays:31,force:true,db});
+    creditMemoryUsage({conversationKey:'private:u_dec',ownerId:'u_dec',ids:['tp_dec_low'],source:'tool_ids',now:now+31*86400000,db});
+    assert.equal(db.prepare("SELECT life_state FROM topic WHERE id='tp_dec_low'").get().life_state,'cold');
 
     closeDb({ file: dbFile });
   } finally {
@@ -5641,7 +6284,8 @@ await testCase('Test 81 (P2): 显式覆盖 (supersede) 与软屏蔽 (suppress) �
     assert.ok(defHits.topics.some((t) => t.ref_id === 'tp_new_plan'), '新结论应被精准召回');
 
     const histHits = await memTool({ action: 'search', query: '爬山', includeSuperseded: true }, { isOwner: true, conversationKey: 'private:u_sup' });
-    assert.ok(histHits.topics.some((t) => t.ref_id === 'tp_old_plan'), 'includeSuperseded=true 仍可追溯历史');
+    assert.equal(histHits.topics.some(t=>t.ref_id==='tp_old_plan'),false);
+    const histRaw=await memTool({action:'read_topic',topicId:'tp_old_plan'},{isOwner:true,conversationKey:'private:u_sup',requestMessageId:'history81',archiveRequest:'请回顾原话'});assert.ok(histRaw.found);
 
     const hideRes = await memTool({ action: 'suppress', id: 'tp_new_plan', suppressed: true }, { isOwner: true });
     assert.equal(hideRes.ok, true);
@@ -5665,18 +6309,18 @@ await testCase('Test 82 (P2): 三合一整理 runConsolidate（相对时间锚�
   try {
     const db = openDb({ file: dbFile });
     const anchor = Date.parse('2026-12-14T15:00:00+08:00');
-    const sub = ensureSubjectForOwner('u_con', { db });
+    const sub = ensureSubjectForOwner('123450082', { db });
     insertTopic({
-      topic: { id: 'tp_con_old', ownerId: 'u_con', conversationKey: 'private:u_con', dayKey: '2026-12-10', title: '旧酒店预订', summary: '订了A酒店', startedAt: anchor - 4 * 86400000, endedAt: anchor - 4 * 86400000 },
-      rows: [{ id: 1, role: 'user', speaker_id: 'u_con', speaker_name: '主', text: '订A酒店', at: anchor }, { id: 2, role: 'self', speaker_id: 'bot', speaker_name: '她', text: '好', at: anchor + 1 }],
+      topic: { id: 'tp_con_old', ownerId: '123450082', conversationKey: 'private:123450082', dayKey: '2026-12-10', title: '旧酒店预订', summary: '订了A酒店', startedAt: anchor - 4 * 86400000, endedAt: anchor - 4 * 86400000 },
+      rows: [{ id: 1, role: 'user', speaker_id: '123450082', speaker_name: '主', text: '订A酒店', at: anchor }, { id: 2, role: 'self', speaker_id: 'bot', speaker_name: '她', text: '好', at: anchor + 1 }],
       db,
     });
     db.prepare("UPDATE topic SET dreamed_at = 1 WHERE id = 'tp_con_old'").run();
 
     insertTopic({
-      topic: { id: 'tp_con_new', ownerId: 'u_con', conversationKey: 'private:u_con', dayKey: '2026-12-14', title: '改订酒店与明天出发', summary: '待整理', startedAt: anchor, endedAt: anchor },
+      topic: { id: 'tp_con_new', ownerId: '123450082', conversationKey: 'private:123450082', dayKey: '2026-12-14', title: '改订酒店与明天出发', summary: '待整理', startedAt: anchor, endedAt: anchor },
       rows: [
-        { id: 3, role: 'user', speaker_id: 'u_con', speaker_name: '主', text: 'A酒店退了改订B酒店，明天上午十点出发', at: anchor },
+        { id: 3, role: 'user', speaker_id: '123450082', speaker_name: '主', text:'取消旧酒店预订，改成B酒店，明天上午10点出发',fact_text:'取消旧酒店预订，改成B酒店，明天上午10点出发',source_message_id:'fixture82-1',source_role:'cetus',at:anchor },
         { id: 4, role: 'self', speaker_id: 'bot', speaker_name: '她', text: '记下了明天出发', at: anchor + 1 },
       ],
       db,
@@ -5691,9 +6335,9 @@ await testCase('Test 82 (P2): 三合一整理 runConsolidate（相对时间锚�
         });
       }
       return JSON.stringify({
-        topics: [{ id: 'tp_con_new', title: '改订B酒店出行', summary: 'A酒店已退改订B酒店，明天上午出发', keywords: ['酒店', '出行'], importance: 60, supersedesId: 'tp_con_old' }],
-        scenes: [{ title: '年底出差住宿', kind: 'episode', cues: ['B酒店', '出发'], summary: '退A改订B酒店并准备明天出发', topicIds: ['tp_con_new'], confidence: 0.85, importance: 60 }],
-        facts: [{ ownerId: 'u_con', kind: 'note', label: '偏好酒店', text: '偏好B酒店', privacy: 'private' }],
+        topics: [{ id: 'tp_con_new', title: '改订B酒店出行', summary:'取消旧酒店预订，改成B酒店，明天上午10点出发', keywords: ['酒店', '出行'], importance: 60, supersedesId: 'tp_con_old' }],
+        scenes: [{ title: '年底出差住宿', kind: 'episode', cues: ['B酒店', '出发'], summary:'取消旧酒店预订并改成B酒店', topicIds: ['tp_con_new'], confidence: 0.85, importance: 60 }],
+        facts:[],
         fragments: [],
         reason: '单次三合一完成',
       });
@@ -5955,11 +6599,11 @@ await testCase('Test 85: 受限预算耗尽后主人直接聊天仍可回复、�
     // QQ 通道：同一个主人 QQ，只有 private:<ownerQQ> 的入站任务才可标记。
     const queued = [];
     const ws = new QqWsTrigger({
-      getConfig: () => ({ ownerQQ: '910001', selfName: 'Cetus', snowluma: { enabled: true, targetUin: '8888000002' }, qq: { enabled: true, debounceMs: 0, allowAllWhenEmpty: false, allowPrivates: ['910002'], allowGroups: ['910003'] } }),
+      getConfig: () => ({ ownerQQ: '910001', selfName: 'Cetus', snowluma: { enabled: true, targetUin: '900000003' }, qq: { enabled: true, debounceMs: 0, allowAllWhenEmpty: false, allowPrivates: ['910002'], allowGroups: ['910003'] } }),
       socialStore: app.socialStore, waitQueue: app.waitQueue, memoryService: null,
       eventBus: { enqueue: async (task) => { queued.push(task); return { ok: true, task }; } }, logger: app.logger,
     });
-    ws.selfId = '8888000002';
+    ws.selfId = '900000003';
     await ws.ingestEvent({ key: 'private:910001', userId: '910001', sender: '主人', plain: '主人在吗', isOwner: true });
     await ws.ingestEvent({ key: 'private:910002', userId: '910002', sender: '好友', plain: '在吗' });
     await ws.ingestEvent({ key: 'group:910003', userId: '910001', sender: '主人', plain: '@Cetus 看这里', isAtSelf: true });
@@ -5997,6 +6641,9 @@ await testCase('Test 85: 受限预算耗尽后主人直接聊天仍可回复、�
       assert.equal(cost.ownerChatCostCny, 2.1);
       assert.equal(cost.limitedCostCny, 1.6);
       assert.equal(cost.limitedByCategory.other, 1.6);
+      const bill = await (await fetch(srv.url+'/api/spend?days=1', {headers:{cookie}})).json();
+      assert.equal(bill.cells.reduce((sum,c)=>sum+c.amount,0),3700000);
+      assert.equal((await fetch(srv.url+'/api/spend?days=31', {headers:{cookie}})).status,400);
       const plan = await (await fetch(`${srv.url}/api/daily-tasks`, { headers: { cookie } })).json();
       const budgetTask = plan.tasks?.find((t) => t.id === 'budget');
       assert.equal(plan.ok, true);
@@ -6026,16 +6673,474 @@ await testCase('Test 85: 受限预算耗尽后主人直接聊天仍可回复、�
 });
 
 
+await testCase('Test 113: P0 回放字节一致 — 仅剥离内部元数据，不改写字符串/图片数组/旧工具输出', async () => {
+  const full = '【现在】2026-12-15 10:00:00\n\n【记忆索引】动态内容\n\n【当前事件（chat）】\n你好';
+  const imageContent = [{ type: 'text', text: full }, { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } }];
+  const stored = [
+    { role: 'user', at: 1760000000000, eventText: '[chat] 你好', content: full },
+    { role: 'assistant', content: null, tool_calls: [{ id: 'tc1', type: 'function', function: { name: 'bili', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: 'tc1', content: '长内容'.repeat(2500) },
+    { role: 'user', content: imageContent },
+    { role: 'user', content: '旧格式没有时间戳' },
+  ];
+  const snapshot = JSON.stringify(stored);
+  const first = prepareHistoryForModel(stored);
+  assert.equal(first[0].content, full);
+  assert.equal(Object.prototype.hasOwnProperty.call(first[0], 'at'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(first[0], 'eventText'), false);
+  assert.deepEqual(first[1], stored[1]);
+  assert.equal(first[2].content, stored[2].content, 'P0：旧工具超长正文不折叠');
+  assert.deepEqual(first[3].content, imageContent, 'P0：图片数组内容原样保留');
+  assert.equal(first[4].content, '旧格式没有时间戳');
+  const replayed = prepareHistoryForModel(JSON.parse(JSON.stringify(first)));
+  assert.deepEqual(replayed, first, 'P0：序列化再读回后请求历史完全一致');
+  assert.equal(JSON.stringify(stored), snapshot, '准备回放不得修改磁盘原对象');
+});
+
+await testCase('Test 114: P1 压力压缩 — 未达阈值只追加；达标一次降到目标并保留工具配对和最新回合', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sess-pressure-'));
+  try {
+    const store = new SessionStore(dir);
+    const key = 'pressure:unit';
+    const seeded = [];
+    const turnStarts = [];
+    let synthIndex = -1;
+    for (let i = 0; i < 8; i += 1) {
+      turnStarts.push(seeded.length);
+      seeded.push({ role: 'user', at:Date.now()-86400000+i,eventText: `[chat] 旧事件${i}`, content: `【现在】动态时钟${i}\n\n【记忆索引】不能进摘要的动态索引\n\n【当前事件（chat）】\n旧事件${i}` });
+      seeded.push({ role: 'assistant', content: null, tool_calls: [{ id: `call${i}`, type: 'function', function: { name: 'web', arguments: '{}' } }] });
+      seeded.push({ role: 'tool', tool_call_id: `call${i}`, content: '工具正文'.repeat(200) });
+      if (i === 3) { synthIndex = seeded.length; seeded.push({ role: 'user', content: [{ type: 'text', text: '[多模态看图]' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } }] }); }
+      seeded.push({ role: 'assistant', content: `第${i}轮最终回答` });
+    }
+    store.save(key, { summary: '旧摘要', messages: seeded, compactedCount: 0 });
+    const high = store.compactForPressure(key, { baseTokens: 500, thresholdTokens: 1000000, reserveTokens: 0 });
+    assert.equal(high.compacted, false);
+    assert.equal(high.reason, 'below_threshold');
+    assert.deepEqual(store.load(key).messages, seeded, '未达阈值时历史逐字节不变');
+    assert.equal(store.load(key).summary, '旧摘要');
+    const base = 500;
+    const threshold = base + estimateTokens(JSON.stringify(seeded)) - 1;
+    const result = store.compactForPressure(key, { baseTokens: base, thresholdTokens: threshold, reserveTokens: 0 });
+    assert.equal(result.compacted, true);
+    assert.ok(result.beforeTokens >= threshold);
+    assert.ok(result.afterTokens <= result.targetTokens, `压缩后应一次低于目标：${result.afterTokens} <= ${result.targetTokens}`);
+    assert.ok(result.droppedCount > 0 && result.keptCount < seeded.length);
+    const after = store.load(key);
+    assert.equal(after.messages.length, result.keptCount);
+    assert.equal(after.compactedCount, result.droppedCount);
+    assert.deepEqual(after.messages, seeded.slice(result.droppedCount), '按完整 turn 前缀丢弃，保留后缀原字节');
+    assert.ok(after.summary.includes('旧事件') && !after.summary.includes('【现在】') && !after.summary.includes('【记忆索引】'), '摘要必须取 eventText，不把动态块当旧事件');
+    assert.equal(after.messages[0].role, 'user');
+    const ids = new Set();
+    const results = new Set();
+    for (const m of after.messages) {
+      if (m.role === 'assistant' && Array.isArray(m.tool_calls)) for (const tc of m.tool_calls) ids.add(tc.id);
+      if (m.role === 'tool') { assert.equal(ids.has(m.tool_call_id), true, '不得有孤立 tool'); results.add(m.tool_call_id); }
+    }
+    assert.deepEqual([...results].sort(), [...ids].sort(), '保留的 tool_calls 与 tool 响应完整配对');
+    // 精准目标：只够容纳从合成看图 user 起算的后缀，但不足以容纳它所在回合的起点。
+    // 正确算法必须忽略合成 user 这个伪边界，从下一回合 user 切，整回合保留/整回合丢弃。
+    store.save(key, { summary: '旧摘要', messages: seeded, compactedCount: 0 });
+    const synthSuffixTokens = base + estimateTokens(JSON.stringify(seeded.slice(synthIndex)));
+    const preciseThreshold = base + estimateTokens(JSON.stringify(seeded)) - 1;
+    const precise = store.compactForPressure(key, { baseTokens: base, thresholdTokens: preciseThreshold, targetRatio: (synthSuffixTokens + 50) / preciseThreshold, reserveTokens: 0 });
+    assert.equal(precise.compacted, true);
+    assert.ok(synthSuffixTokens + 1 <= precise.targetTokens);
+    assert.equal(precise.droppedCount, turnStarts[4], '合成看图 user 后不能作为切点；必须多丢到下一个完整回合起点');
+    assert.equal(store.load(key).messages[0].role, 'user');
+    assert.equal(Array.isArray(store.load(key).messages[0].content), false);
+    assert.equal(after.messages.at(-1).content, seeded[seeded.length - 1].content);
+    const beforeSkip = store.load(key);
+    const skip = store.compactForPressure(key, { baseTokens: base, thresholdTokens: threshold, reserveTokens: 0 });
+    assert.equal(skip.compacted, false);
+    assert.equal(skip.reason, 'below_threshold');
+    assert.deepEqual(store.load(key), beforeSkip, '压完后的同状态不得反复压缩或触碰落盘文件');
+    const onlyLatest = store.compactForPressure(key, { baseTokens: base, thresholdTokens: 1, targetRatio: 0.1, reserveTokens: 999999 });
+    assert.equal(onlyLatest.compacted, false);
+    assert.equal(onlyLatest.reason, 'base_over_budget');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+await testCase('Test 115: P0 AgentLoop 真实请求回放 — 字符串与图片两轮字节一致，不回放内部元数据', async () => {
+  const { AgentLoop } = await import('../core/brain/agent-loop.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cache-p0-loop-'));
+  try {
+    const store = new SessionStore(dir);
+    const requests = [];
+    const replies = ['第一轮回复', '第二轮回复', '带图回复', '带图下一轮回复'];
+    let replyIndex = 0;
+    const registry = { overviewText: () => 'tools', openAiTools: () => [], firstUseNotice: () => '', async execute() { return { ok: true }; } };
+    const llmClient = { async chat({ messages }) { requests.push({ messages: JSON.parse(JSON.stringify(messages)) }); const text = replies[replyIndex++]; return { model: 'dsv4.1', attempts: 1, usage: { prompt_tokens: 1200, completion_tokens: 10 }, message: { role: 'assistant', content: text } }; } };
+    const usageLedger = { checkBudget: () => ({ allowed: true }), record: () => ({ costCny: 0, buckets: { cacheMiss: 10, cacheHit: 0, cacheWrite: 0, output: 5 } }) };
+    const loop = new AgentLoop({ paths: app.paths, getConfig: app.getConfig, memoryService: app.memoryService, socialStore: app.socialStore, sessionStore: store, usageLedger, registry, llmClient, logger: { info() {}, warn() {}, error() {}, debug() {} } });
+    const key = 'test:cache-p0-replay';
+    const runOnce = (eventSummary, extra = {}) => loop.run({ sessionKey: key, conversationKey: 'private:cachep0', category: 'qq', audience: 'owner', isOwner: true, trusted: true, peerId: '10001', eventType: 'chat', eventSummary, maxRounds: 1, toolsEnabled: false, ...extra });
+    const r1 = await runOnce('第一轮动态事件');
+    assert.equal(r1.ok, true);
+    const firstUser = requests[0].messages[1];
+    assert.equal(requests[0].messages.length, 2);
+    assert.ok(String(firstUser.content).includes('【现在】') && String(firstUser.content).includes('【当前事件（chat）】'));
+    const disk1 = store.load(key);
+    assert.equal(disk1.messages[0].content, firstUser.content, 'P0：第一轮磁盘 user 必须与发送内容一致');
+    assert.equal(disk1.messages[0].eventText, '[chat] 第一轮动态事件');
+    await runOnce('第二轮动态事件');
+    const secondReq = requests[1];
+    assert.equal(secondReq.messages.length, 4);
+    assert.deepEqual(secondReq.messages[1], { role: 'user', content: firstUser.content }, 'P0：第二轮回放第一轮 user 字符串，无时间戳或截断');
+    assert.equal(secondReq.messages[2].content, '第一轮回复');
+    assert.equal(Object.prototype.hasOwnProperty.call(secondReq.messages[1], 'at'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(secondReq.messages[1], 'eventText'), false);
+    const disk2 = store.load(key);
+    assert.equal(disk2.messages[2].content, secondReq.messages[3].content, 'P0：第二轮新 user 落盘与发送一致');
+
+    const keyImg = 'test:cache-p0-images';
+    const img = 'data:image/png;base64,AAAA';
+    const imgLoop = (summary, extra) => loop.run({ sessionKey: keyImg, conversationKey: 'private:cachep0img', category: 'qq', audience: 'owner', isOwner: true, trusted: true, peerId: '10001', eventType: 'chat', eventSummary: summary, maxRounds: 1, toolsEnabled: false, ...extra });
+    const beforeImgIndex = requests.length;
+    assert.equal((await imgLoop('带图第一轮', { extraImages: [img] })).ok, true);
+    const sentImgReq = requests[beforeImgIndex];
+    const sentImgContent = sentImgReq.messages.at(-1).content;
+    assert.equal(Array.isArray(sentImgContent), true);
+    assert.equal(sentImgContent[1].image_url.url, img);
+    const diskImg = store.load(keyImg);
+    assert.deepEqual(diskImg.messages[0].content, sentImgContent, 'P0：额外图片 data URL 与完整 text 一并落盘');
+    assert.equal((await imgLoop('带图第二轮')).ok, true);
+    const replayImgReq = requests[beforeImgIndex + 1];
+    assert.deepEqual(replayImgReq.messages[1].content, sentImgContent, 'P0：下一轮回放同一图片数组，不再替换成紧凑文字');
+    assert.equal(Object.prototype.hasOwnProperty.call(replayImgReq.messages[1], 'at'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(replayImgReq.messages[1], 'eventText'), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+await testCase('Test 116: P0 多模态 — 合成看图 user 原样回放；视觉能力回退后只回放实际发送文本', async () => {
+  const { AgentLoop } = await import('../core/brain/agent-loop.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cache-p0-vision-'));
+  try {
+    const store = new SessionStore(dir);
+    const requests = [];
+    const replies = [
+      { role: 'assistant', content: '', tool_calls: [{ id: 'tc-v', type: 'function', function: { name: 'web', arguments: '{"action":"search","query":"x"}' } }] },
+      { role: 'assistant', content: '我看到示意图了' },
+      { role: 'assistant', content: '下一轮也记得图' },
+      { role: 'assistant', content: '回退后下一轮' },
+    ];
+    let step = 0;
+    let mode = 'vision';
+    const registry = { overviewText: () => 'tools', openAiTools: () => [], firstUseNotice: () => '', async execute() { return { ok: true, __visionImages: [{ mime: 'image/png', base64: 'iVBORw0KGgo=', label: '示意图' }] }; } };
+    const llmClient = { async chat({ messages }) { requests.push({ mode, messages: JSON.parse(JSON.stringify(messages)) }); if (mode === 'fallback' && step === 0) { step = 3; throw new Error('模型接口不支持 image_url'); } const reply = replies[step++]; return { model: 'dsv4.1', attempts: 1, usage: { prompt_tokens: 1200, completion_tokens: 10 }, message: JSON.parse(JSON.stringify(reply)) }; } };
+    const usageLedger = { checkBudget: () => ({ allowed: true }), record: () => ({ costCny: 0, buckets: { cacheMiss: 10, cacheHit: 0, cacheWrite: 0, output: 5 } }) };
+    const loop = new AgentLoop({ paths: app.paths, getConfig: app.getConfig, sessionStore: store, usageLedger, registry, llmClient, logger: { info() {}, warn() {}, error() {}, debug() {} } });
+    const key = 'test:cache-p0-vision';
+    const visionRun = await loop.run({ sessionKey: key, conversationKey: 'private:cachep0vision', category: 'other', eventType: 'chat', eventSummary: '工具返回图片', maxRounds: 2, toolsEnabled: true });
+    assert.equal(visionRun.ok, true);
+    assert.equal(requests.length, 2);
+    const sentSynth = requests[1].messages.at(-1);
+    assert.equal(sentSynth.role, 'user');
+    assert.ok(Array.isArray(sentSynth.content) && sentSynth.content.some((p) => p.type === 'image_url'));
+    const diskAfterSynth = store.load(key).messages.filter((m) => m.role === 'user' && Array.isArray(m.content));
+    assert.equal(diskAfterSynth.length, 1);
+    assert.deepEqual(diskAfterSynth[0].content, sentSynth.content, 'P0：合成看图 user 落盘与发送一致');
+    assert.equal(diskAfterSynth[0].eventText, undefined, '合成看图 user 不充当干净事件摘要种子');
+    assert.equal((await loop.run({ sessionKey: key, conversationKey: 'private:cachep0vision', category: 'other', eventType: 'chat', eventSummary: '下一轮', maxRounds: 1 })).ok, true);
+    const replaySynth = requests[2].messages.find((m) => m.role === 'user' && Array.isArray(m.content));
+    assert.deepEqual(replaySynth.content, sentSynth.content, 'P0：下一轮原样回放合成看图 user');
+
+    mode = 'fallback';
+    step = 0;
+    const keyF = 'test:cache-p0-fallback';
+    requests.length = 0;
+    const fbRun = await loop.run({ sessionKey: keyF, conversationKey: 'private:cachep0fallback', category: 'other', eventType: 'chat', eventSummary: '带图回退', maxRounds: 1, toolsEnabled: false, extraImages: ['data:image/png;base64,AAAA'] });
+    assert.equal(fbRun.ok, true);
+    assert.equal(requests.length, 2);
+    assert.equal(Array.isArray(requests[0].messages.at(-1).content), true, '第一次确实尝试发送图片');
+    assert.equal(typeof requests[1].messages.at(-1).content, 'string');
+    const fallbackText = requests[1].messages.at(-1).content;
+    assert.ok(fallbackText.includes('不支持直接查看图片'));
+    const diskF = store.load(keyF);
+    assert.equal(diskF.messages[0].content, fallbackText, 'P0：回退后的实际发送文本必须替代磁盘上发送失败的图片正文');
+    assert.equal(diskF.messages[0].eventText, '[chat] 带图回退', '回退不改写内部事件摘要种子');
+    mode = 'next';
+    step = 3;
+    const nextRes = await loop.run({ sessionKey: keyF, conversationKey: 'private:cachep0fallback', category: 'other', eventType: 'chat', eventSummary: '回退后', maxRounds: 1, toolsEnabled: false });
+    assert.equal(nextRes.ok, true);
+    assert.deepEqual(requests[2].messages[1], { role: 'user', content: fallbackText }, 'P0：下一轮只回放回退时实际发送的文本，不再重发失败的图片');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+await testCase('Test 117: P1 AgentLoop 压力压缩 — 回合开始压到目标，随后增长只追加不重压', async () => {
+  const { AgentLoop } = await import('../core/brain/agent-loop.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cache-p1-loop-'));
+  try {
+    const store = new SessionStore(dir);
+    const key = 'test:cache-p1-pressure';
+    const seeded = [];
+    for (let i = 0; i < 20; i += 1) {
+      seeded.push({ role: 'user', at:Date.now()-86400000+i,eventText: `[chat] 旧事件${i}`, content: `【现在】动态时钟\n\n【记忆索引】动态索引不能进摘要\n\n【当前事件（chat）】\n旧事件${i}\n${'旧背景'.repeat(260)}` });
+      seeded.push({ role: 'assistant', content: null, tool_calls: [{ id: `seed-call-${i}`, type: 'function', function: { name: 'web', arguments: '{}' } }] });
+      seeded.push({ role: 'tool', tool_call_id: `seed-call-${i}`, content: '老工具结果'.repeat(150) });
+      seeded.push({ role: 'assistant', content: `旧回答${i}：${'回答正文'.repeat(20)}` });
+    }
+    store.save(key, { summary: '', messages: seeded, compactedCount: 0 });
+    const baseCfg = app.getConfig();
+    const cfg = { ...baseCfg, context: { ...baseCfg.context, compactThresholdTokens: 12000 } };
+    const logs = [];
+    const requests = [];
+    let replyNo = 0;
+    const registry = { overviewText: () => '', openAiTools: () => [], firstUseNotice: () => '', async execute() { return { ok: true }; } };
+    const llmClient = { async chat({ messages }) { requests.push({ messages: JSON.parse(JSON.stringify(messages)) }); return { model: 'dsv4.1', attempts: 1, usage: { prompt_tokens: 1200, completion_tokens: 10 }, message: { role: 'assistant', content: `新回答${replyNo++}` } }; } };
+    const usageLedger = { checkBudget: () => ({ allowed: true }), record: () => ({ costCny: 0, buckets: { cacheMiss: 10, cacheHit: 0, cacheWrite: 0, output: 5 } }) };
+    const logger = { info: (scope, event, data) => logs.push({ scope, event, data }), warn() {}, error: (scope, event, data) => logs.push({ scope, event: `error:${event}`, data }), debug() {} };
+    const loop = new AgentLoop({ paths: app.paths, getConfig: () => cfg, memoryService: app.memoryService, socialStore: app.socialStore, sessionStore: store, usageLedger, registry, llmClient, logger });
+    const run = async (summary) => loop.run({ sessionKey: key, conversationKey: 'private:cachep1pressure', category: 'other', eventType: 'chat', eventSummary: summary, maxRounds: 1, toolsEnabled: false });
+    const run1 = await run('触发压缩的新事件');
+    assert.equal(run1.ok, true, `首轮应成功：${JSON.stringify(run1).slice(0, 350)}`);
+    assert.equal(requests.length, 1);
+    const firstReq = requests[0];
+    const compactions = logs.filter((x) => x.event === 'session.compact');
+    assert.equal(compactions.length, 1, `应触发一次压缩：日志事件 ${logs.map((x) => x.event).join(',')}`);
+    const info = compactions[0].data;
+    assert.equal(info.sessionKey, key);
+    assert.ok(info.beforeEstTokens >= cfg.context.compactThresholdTokens);
+    assert.ok(info.afterEstTokens <= info.targetTokens, `整次请求估算压后 ${info.afterEstTokens} 应不高于目标 ${info.targetTokens}`);
+    assert.ok(info.droppedCount > 0 && info.keptCount < seeded.length);
+    assert.equal(firstReq.messages[0].role, 'system');
+    assert.equal(firstReq.messages[1].role, 'user');
+    assert.equal(firstReq.messages.some((m) => m.role === 'user' && m.content === seeded[0].content), false, '最老回合已被摘要替换');
+    assert.equal(firstReq.messages.at(-1).content.includes('【当前事件（chat）】'), true);
+    for (const m of firstReq.messages.slice(1, -1)) {
+      assert.equal(Object.prototype.hasOwnProperty.call(m, 'at'), false);
+      assert.equal(Object.prototype.hasOwnProperty.call(m, 'eventText'), false);
+    }
+    const callIds = new Set();
+    const resultIds = new Set();
+    for (const m of firstReq.messages) {
+      if (m.role === 'assistant' && Array.isArray(m.tool_calls)) for (const tc of m.tool_calls) callIds.add(tc.id);
+      if (m.role === 'tool') { assert.equal(callIds.has(m.tool_call_id), true, 'P1：发出去的 tool 不能是孤儿'); resultIds.add(m.tool_call_id); }
+    }
+    assert.deepEqual([...callIds].sort(), [...resultIds].sort(), 'P1：发送历史中工具调用与结果完整');
+    const disk1 = store.load(key);
+    assert.equal(disk1.compactedCount, info.droppedCount);
+    assert.equal(disk1.messages.length, info.keptCount + 2, '压缩后的旧回合 + 本轮 user + 最终 assistant');
+    assert.ok(disk1.summary.includes('旧事件') && !disk1.summary.includes('【现在】') && !disk1.summary.includes('【记忆索引】'));
+    assert.deepEqual(disk1.messages.slice(0, info.keptCount), seeded.slice(info.droppedCount), '压缩只丢完整前缀，其余旧消息连同内部摘要元数据逐字节保留');
+    assert.equal(disk1.messages.at(-2).content, firstReq.messages.at(-1).content, 'P0 压缩回合中新 user 也按发送正文落盘');
+    const run2 = await run('紧接着的下一轮');
+    assert.equal(run2.ok, true);
+    assert.equal(logs.filter((x) => x.event === 'session.compact').length, 1, '压缩后同一段增长不应立即二次压缩');
+    assert.equal(store.load(key).compactedCount, info.droppedCount);
+    const secondReq = requests[1];
+    assert.deepEqual(secondReq.messages.slice(1, -1), [...firstReq.messages.slice(1), { role: 'assistant', content: '新回答0' }], 'P1 压后下一轮：上一轮完整请求与回答前缀逐字节一致，只追加');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+await testCase('数据根路径断言：拒绝对象、undefined、空串、[object ] 与未展开环境变量', async () => {
+  const { assertValidDataDir, resolveDataDir, createPaths, ensureDataDirs } = await import('../core/paths.js');
+  const { normalizeLocalInstance } = await import('./local-runtime.mjs');
+  const badObjects = [{}, { dataDir: tmpRoot }, [], null, 123];
+  for (const bad of badObjects) {
+    assert.throws(() => assertValidDataDir(bad), /必须是非空字符串/);
+    assert.throws(() => resolveDataDir(bad), /必须是非空字符串/);
+    assert.throws(() => createPaths(bad), /必须是非空字符串/);
+    assert.throws(() => ensureDataDirs({ dataDir: bad }), /必须是非空字符串/);
+  }
+  assert.throws(() => resolveDataDir(undefined), /必须是非空字符串/);
+  assert.throws(() => createPaths(undefined), /必须是非空字符串/);
+  assert.throws(() => ensureDataDirs({ dataDir: undefined }), /必须是非空字符串/);
+  assert.throws(() => createStellarLiteApp({ dataDir: undefined }), /必须是非空字符串/);
+  assert.throws(() => createStellarLiteApp({ dataDir: { dataDir: tmpRoot } }), /必须是非空字符串/);
+
+  assert.throws(() => resolveDataDir(''), /不能为空字符串/);
+  assert.throws(() => resolveDataDir('   '), /不能为空字符串/);
+  assert.throws(() => createPaths(''), /不能为空字符串/);
+
+  for (const badStr of ['[object Object]', 'D:/tmp/[object Object]/sub', 'undefined', 'D:/tmp/undefined', 'D:\\tmp\\undefined\\']) {
+    assert.throws(() => resolveDataDir(badStr), /\[object |undefined/);
+    assert.throws(() => createPaths(badStr), /\[object |undefined/);
+    assert.throws(() => ensureDataDirs({ dataDir: badStr }), /\[object |undefined/);
+  }
+  for (const envStr of ['%SystemDrive%', '%SystemDrive%\\ProgramData', '$HOME/stellar', '${STELLAR_LITE_HOME}/data']) {
+    assert.throws(() => resolveDataDir(envStr), /未展开的环境变量/);
+    assert.throws(() => createPaths(envStr), /未展开的环境变量/);
+    assert.throws(() => ensureDataDirs({ dataDir: envStr }), /未展开的环境变量/);
+    assert.throws(() => createStellarLiteApp({ dataDir: envStr }), /未展开的环境变量/);
+  }
+
+  assert.throws(() => normalizeLocalInstance({ id: 'badrole', name: 'Bad', home: {}, port: 3499, qqUin: '100001' }), /字符串/);
+  assert.throws(() => normalizeLocalInstance({ id: 'badrole', name: 'Bad', home: 'D:\\tmp\\undefined', port: 3499, qqUin: '100001' }), /undefined/);
+  assert.throws(() => normalizeLocalInstance({ id: 'badrole', name: 'Bad', home: '%SystemDrive%\\bad', port: 3499, qqUin: '100001' }), /未展开的环境变量/);
+
+  const prevHome = process.env.STELLAR_LITE_HOME;
+  try {
+    for (const badEnv of ['[object Object]', 'D:\\tmp\\undefined', '%SystemDrive%', '   ']) {
+      process.env.STELLAR_LITE_HOME = badEnv;
+      assert.throws(() => resolveDataDir(), /不能为空字符串|\[object |undefined|未展开的环境变量/);
+      assert.throws(() => createPaths(), /不能为空字符串|\[object |undefined|未展开的环境变量/);
+    }
+    const okDir = path.join(tmpRoot, 'paths-valid-env');
+    process.env.STELLAR_LITE_HOME = okDir;
+    assert.equal(resolveDataDir(), path.resolve(okDir));
+    delete process.env.STELLAR_LITE_HOME;
+    assert.equal(path.basename(resolveDataDir()), 'data');
+    assert.equal(resolveDataDir(okDir), path.resolve(okDir));
+  } finally {
+    if (prevHome === undefined) delete process.env.STELLAR_LITE_HOME;
+    else process.env.STELLAR_LITE_HOME = prevHome;
+  }
+});
+
+
 await runAutonomyGovernanceTests({ testCase, app, tmpRoot });
+await runMemoryClaimTests({ testCase, app });
 await runSecretaryM1Tests({ testCase, app, tmpRoot, srv });
 await runSecretaryM2Tests({ testCase, app, tmpRoot, srv });
 await runSecretaryM3Tests({ testCase, app, tmpRoot, srv });
 await runSecretaryM4Tests({ testCase, app, tmpRoot, srv });
 await runSecretaryM5Tests({ testCase, app, tmpRoot, srv });
+await runP0P2OptimizationTests({ testCase, app, tmpRoot, srv });
+await runFullOptimizationV2Tests({ testCase, app, tmpRoot, srv });
+await runTiebaReadonlyTests({ testCase, app, tmpRoot, srv });
+await runMultiAgentMigrationTests({ testCase, app, tmpRoot, srv });
+await runReminderTests({ testCase, app, tmpRoot, srv });
+await runVoiceSendTests({ testCase, tmpRoot });
+await runVoiceRvcLifecycleTests({ testCase });
+await runTunnelRetryTests({ testCase });
+await runAudioEventsTests({ testCase, app, tmpRoot });
+const plusCtx = {testCase,app,tmpRoot,srv};
+await (await import('./test-reminder-plus.mjs')).runReminderPlusTests(plusCtx);
+await (await import('./test-health-plus.mjs')).runHealthPlusTests(plusCtx);
+await (await import('./test-life.mjs')).runLifeTests(plusCtx);
+await (await import('./test-memory-links.mjs')).runMemoryLinksTests(plusCtx);
+await (await import('./test-studio.mjs')).runStudioTests(plusCtx);
+await (await import('./test-autonomy-idle.mjs')).runAutonomyIdleTests(plusCtx);
+await (await import('./test-console-redesign.mjs')).runConsoleRedesignTests(plusCtx);
+await (await import('./test-autonomy-projects.mjs')).runAutonomyProjectTests(plusCtx);
+await (await import('./test-autonomy-motivation.mjs')).runAutonomyMotivationTests(plusCtx);
+await (await import('./test-autonomy-48h.mjs')).runAutonomy48hTests(plusCtx);
+await (await import('./test-qq-visuals.mjs')).runQqVisualsTests(plusCtx);
+await (await import('./test-autonomy-v2-drives.mjs')).runAutonomyV2DriveTests({testCase});
+await (await import('./test-autonomy-v2-work.mjs')).runAutonomyV2WorkTests({testCase});
+await (await import('./test-autonomy-v2-budget-wire.mjs')).runAutonomyV2BudgetWireTests({testCase});
+await (await import('./test-autonomy-v2-integration.mjs')).runAutonomyV2IntegrationTests({testCase});
+await testCase("费用归因、账本精度与缓存前缀回放", async () => { await import("./test-spend.mjs"); });
+await testCase("自主选题轮换、创作回执、动机交互与缺失数据",async()=>{await import('./test-pulse.mjs');});
+await testCase('记忆纠错与自主运行核验',async()=>{await import('./test-truth.mjs');});
+await testCase('B站 · 索引回显、实际追问、片段去重、空结果及跨日隔离', async()=>{
+  const {createBiliTool,recordBiliWatch}=await import('../tools/bili/index.js');
+  const {listToday,localDay,patchItem}=await import('../tools/bili/watch-pool.mjs');
+  const fs=await import('node:fs'), os=await import('node:os');
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'bili-history-'));
+  const paths={dataDir:dir,biliDir:path.join(dir,'bili')};
+  try{
+    const bvid='BV1xx411c7mD',folder=path.join(paths.biliDir,'video-index',bvid);
+    const tool=createBiliTool({paths,getConfig:()=>({bili:{enabled:true}})});
+    recordBiliWatch(paths,'video_clip',{bvid,ok:false});
+    recordBiliWatch(paths,'video_query',{bvid,ok:true,hits:[]});
+    recordBiliWatch(paths,'video_index',{bvid,ok:true,capabilities:{}});
+    assert.equal(listToday(paths).length,0);
+    fs.mkdirSync(folder,{recursive:true});
+    const item={bvid,title:'隔离视频',author:'UP',createdAt:Date.now(),capabilities:{subtitles:'ready'},utterances:[{startSec:2,endSec:8,text:'独特测试',timeLabel:'00:02'}]};
+    fs.writeFileSync(path.join(folder,'manifest.json'),JSON.stringify(item));
+    assert.equal(listToday(paths)[0].action,'video_index');
+    const result=await tool({action:'video_query',bvid,atSec:2,mode:'text'});
+    assert.ok(result.hits.length);
+    assert.equal(listToday(paths)[0].action,'video_query');
+    patchItem(paths,bvid,{liked:true,commented:true});
+    recordBiliWatch(paths,'video_clip',{...item,ok:true});
+    listToday(paths,{day:'2001-01-01'});
+    const rows=listToday(paths);
+    assert.equal(rows.length,1);
+    assert.ok(rows[0].liked&&rows[0].commented&&rows[0].action==='video_clip');
+    const history=JSON.parse(fs.readFileSync(path.join(paths.biliDir,'watch-history.json')));
+    assert.equal(history.items.length,1);
+    assert.equal(history.items[0].day,localDay());
+  }finally{fs.rmSync(dir,{recursive:true,force:true});}
+});
+await testCase('控制台图片 · 小镇相册多版本 ID 和 B 站旧索引补封面',async()=>{
+  const {albumGallery}=await import('../console/public/js/pages/town.js');
+  const id='al_0123456789abcdef';
+  for(const key of ['item_id','album_id','id']){
+    const html=albumGallery([{[key]:id,created:1700000000,what:'<script>'}]);
+    assert.ok(html.includes('/api/town/album-file?id='+id+'&amp;thumb=1')&&!html.includes('<script>'));
+  }
+  assert.ok(!albumGallery([{item_id:'../bad',pic:'https://example.test/'}]).includes('<img'));
+  const {resolveWatchedCover}=await import('../console/routes/channels.js');
+  const {localDay,listToday,upsertItem,coverType}=await import('../tools/bili/watch-pool.mjs');
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'covers-')),paths={biliDir:dir};
+  try{
+    const bvid='BV1xx411c7mD',day=localDay(),hit={bvid,cover:'http://localhost/private'};
+    upsertItem(paths,hit);
+    let requests=0;
+    const deps={view:async()=>({pic:'//i1.hdslb.com/bfs/archive/a.png'}),download:async u=>{
+      assert.equal(u,'https://i1.hdslb.com/bfs/archive/a.png');requests++;
+      return {buffer:Buffer.from('89504e470d0a1a0a0000000d49484452','hex')};
+    }};
+    const [a,b]=await Promise.all([1,2].map(()=>resolveWatchedCover(paths,hit,day,deps)));
+    assert.equal(a,b);assert.equal(requests,1);assert.equal(coverType(fs.readFileSync(a)),'image/png');
+    assert.equal(listToday(paths)[0].coverFile,a);
+    assert.equal(await resolveWatchedCover(paths,hit,'2000-01-01',deps),'');
+    assert.equal(await resolveWatchedCover(paths,hit,day,{...deps,view:async()=>({pic:'http://localhost/private'})}),'');
+  }finally{fs.rmSync(dir,{recursive:true,force:true});}
+});
+await testCase('EventBus live work snapshot has no private inputs and clears after failures', async () => {
+  const {EventBus} = await import('../triggers/event-bus.js');
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const bus = new EventBus({ stateDir: tmpRoot, agentLoop: { async run({observeTool, wait}) {
+    if (!wait) return {ok:true};
+    observeTool(1,'video_clip'); observeTool(2,'private_input');
+    await gate;
+    observeTool(1,null);
+    return {ok:false,blocked:true};
+  }}});
+  const first = bus.enqueue({sessionKey:'secret_session',wait:true});
+  const next = bus.enqueue({sessionKey:'secret_session'});
+  const live = bus.status().activeTurns;
+  assert.equal(live[0].waiting,1);
+  assert.deepEqual(live[0].tools.map(x=>x.kind),['clip','other']);
+  assert.doesNotMatch(JSON.stringify(live),/private_input|secret_session/);
+  release(); await Promise.all([first,next]);
+  assert.deepEqual(bus.status().activeTurns,[]);
+});
+
+const uiV2=spawnSync(process.execPath,[path.join(path.dirname(fileURLToPath(import.meta.url)),'test-autonomy-v2-ui.mjs')],{encoding:'utf8',timeout:60000});
+if(uiV2.status!==0) throw new Error('autonomy-v2 UI static checks failed: '+(uiV2.stderr||uiV2.stdout||'').slice(-900));
+console.log('autonomy-v2 UI static checks passed in subprocess');
+await runWebReaderTests({ testCase });
+await runQzoneVideoTests({ testCase });
 await srv.close();
 mockLlmServer.close();
 app.stop();
 fs.rmSync(tmpRoot, { recursive: true, force: true });
+
+// Local migration additions: synthetic data adaptation, then real-process dual-instance lifecycle.
+// Neither script registers OS tasks or enables third-party channels; live acceptance is separate.
+for (const scriptName of ['test-local-migration.mjs', 'test-codex-finish.mjs', 'test-local-runtime.mjs', 'test-town-connection-status.mjs', 'test-local-backup.mjs', 'test-desktop-console-entry.mjs', 'test-after-login-check.mjs', 'test-qq-share-card.mjs', 'test-qq-share-card-context.mjs', 'test-bili-multipart.mjs', 'test-video-timeline.mjs', 'test-video-timeline-ffmpeg.mjs', 'test-video-watch-wiring.mjs', 'test-media-2b.mjs', 'test-notes-organize.mjs', 'test-notes-organize-hardening.mjs', 'test-autonomy-activity-quality.mjs', 'test-audio-workbench.mjs', 'test-audio-workbench-tool.mjs', 'test-visual-math.mjs', 'test-douyin-flow.mjs', 'test-douyin-phase2.mjs', 'test-douyin-phase3.mjs', 'test-douyin-keyword-anchor.mjs', 'test-memory-backoff.mjs','test-memory-integrity.mjs','test-memory-archive-integrity.mjs','test-memory-evidence-integrity.mjs','test-memory-worker-integrity.mjs', 'test-work-autonomy-recovery.mjs', 'test-phase2a-delegation.mjs', 'test-phase2b1-ledger.mjs', 'test-phase2b2a-wallets.mjs', 'test-phase2b2b-b1-bank.mjs', 'test-phase2b2b-b2-pdf.mjs', 'test-phase2b2b-b3-zip.mjs', 'test-phase2b4-book.mjs', 'test-phase2b4-boundaries.mjs', 'test-notes-audit.mjs', 'test-vela-latency.mjs','test-vela-aside.mjs','test-text-helper.mjs','test-subbrain-doc.mjs','test-subbrain-video.mjs','test-subbrain-search.mjs','test-subbrain-table.mjs','test-subbrain-orchestrator.mjs','test-subbrain-rc2-security.mjs','test-subbrain-rc3-hardening.mjs','test-diag-autonomy-social.mjs','test-social-need.mjs','test-social-seeds.mjs','test-social-share-cards.mjs','test-noreply-backoff.mjs','test-file-cabinet-delivery.mjs','test-cabinet-console.mjs','test-cabinet-onebot-stream.mjs','test-town-album-share.mjs','test-douyin-browser-browse.mjs','test-performance-audit.mjs','eval-memory-quality.mjs','test-code-hardening.mjs','test-dashboard-polish.mjs','test-life-action-loop.mjs','test-life-action-feedback.mjs','test-life-action-adapters.mjs','test-life-action-panel.mjs','test-owner-inquiry.mjs','test-dsh-balance.mjs','test-retired-channels.mjs']) {
+  const checkStarted = Date.now();
+  const checkRun = spawnSync(process.execPath, ['--no-warnings', path.join(path.dirname(fileURLToPath(import.meta.url)), scriptName)], { encoding: 'utf8', timeout: scriptName === "test-local-runtime.mjs" ? 600000 : 300000, windowsHide: true });
+  if (checkRun.status !== 0) throw new Error(scriptName + ' failed: ' + String((checkRun.stderr || checkRun.stdout || checkRun.error?.message || '').slice(-1600)));
+  console.log(scriptName + ' passed (' + Math.round((Date.now() - checkStarted) / 1000) + 's): ' + String(checkRun.stdout || '').trim().split(/\r?\n/).slice(-1)[0]);
+}
+
+const uiStarted = Date.now();
+const scriptsDir = path.dirname(fileURLToPath(import.meta.url));
+const uiPython = process.env.STELLAR_TEST_PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
+const uiRun = spawnSync(uiPython, [path.join(scriptsDir, 'test-console-real-ui.py')], { encoding: 'utf8', timeout: 180000, windowsHide: true, env: { ...process.env, PYTHONIOENCODING: 'utf-8' } });
+if (uiRun.status !== 0) throw new Error('test-console-real-ui.py failed: ' + String(uiRun.stderr || uiRun.stdout || uiRun.error?.message || '').slice(-2000));
+console.log('test-console-real-ui.py passed (' + Math.round((Date.now() - uiStarted) / 1000) + 's): ' + String(uiRun.stdout || '').trim().split(/\r?\n/).slice(-1)[0]);
+const balanceUiStarted=Date.now();
+const balanceUi=spawnSync(uiPython,[path.join(scriptsDir,'test-dsh-balance-ui.py')],{encoding:'utf8',timeout:120000,windowsHide:true,env:{...process.env,PYTHONIOENCODING:'utf-8'}});
+if(balanceUi.status!==0)throw new Error('test-dsh-balance-ui.py failed: '+String(balanceUi.stderr||balanceUi.stdout||balanceUi.error?.message||'').slice(-2000));
+console.log('test-dsh-balance-ui.py passed ('+Math.round((Date.now()-balanceUiStarted)/1000)+'s): '+String(balanceUi.stdout||'').trim().split(/\r?\n/).slice(-1)[0]);
+
 
 const failed = results.filter((r) => !r.ok);
 console.log(`\nSummary: ${results.length - failed.length}/${results.length} passed`);

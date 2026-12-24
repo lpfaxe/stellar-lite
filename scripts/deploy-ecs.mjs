@@ -152,6 +152,7 @@ export function parseCliArgs(argv = []) {
     target: '',
     appDir: DEFAULT_APP_DIR,
     dataDir: DEFAULT_DATA_DIR,
+    unit: 'stellar-lite',
   };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -165,6 +166,13 @@ export function parseCliArgs(argv = []) {
     else if (arg === '--target') opts.target = String(argv[++i] || '').trim();
     else if (arg === '--app-dir') opts.appDir = String(argv[++i] || DEFAULT_APP_DIR).trim();
     else if (arg === '--data-dir') opts.dataDir = String(argv[++i] || DEFAULT_DATA_DIR).trim();
+    else if (arg === '--unit') {
+      const unit = String(argv[++i] || '').trim();
+      if (!/^[a-zA-Z0-9_.@-]+$/.test(unit)) {
+        throw new Error(`非法 systemd unit 名称：${unit}`);
+      }
+      opts.unit = unit;
+    }
   }
   return opts;
 }
@@ -249,6 +257,7 @@ async function main() {
     sshTarget: sshTarget || '(未配置，需传 --target 或设 STELLAR_ECS_TARGET)',
     appDir: opts.appDir,
     dataDir: opts.dataDir,
+    unit: opts.unit,
     tag: opts.tag,
     codeFiles,
     dataFiles,
@@ -319,9 +328,10 @@ async function main() {
     }
 
     if (opts.restart) {
+      const unitQ = q(opts.unit);
       const restartRes = await runCmd(
         conn,
-        'systemctl restart stellar-lite && sleep 5 && systemctl is-active stellar-lite && systemctl show -p NRestarts -p ActiveEnterTimestamp stellar-lite',
+        `systemctl restart ${unitQ} && sleep 5 && systemctl is-active ${unitQ} && systemctl show -p NRestarts -p ActiveEnterTimestamp ${unitQ}`,
         '重启服务并核验',
         90_000,
       );

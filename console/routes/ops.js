@@ -2,12 +2,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { sendJson, readJsonBody } from '../http-util.js';
 import { redactConfig } from '../../core/config.js';
+import { removeDirTreeSync } from '../../core/maintenance.js';
 import { importFromOldStellar } from '../../scripts/import-from-stellar.mjs';
 import { getAutostartStatus, installAutostart, uninstallAutostart } from '../../scripts/service-ctl.mjs';
 
 const SAFE_BACKUP_NAME_RE = /^snapshot-[0-9T-]{10,30}$/;
 
-function createSnapshotArchive({ paths, memoryService, cfg, stampOffsetMs = 0 }) {
+function createSnapshotArchive({ paths, memoryService, workLedger = null, initiativeStore = null, cfg, stampOffsetMs = 0 }) {
   const stamp = new Date(Date.now() + stampOffsetMs).toISOString().replace(/[:.]/g, '-').slice(0, 19);
   let name = `snapshot-${stamp}`;
   let suffix = 1;
@@ -22,11 +23,24 @@ function createSnapshotArchive({ paths, memoryService, cfg, stampOffsetMs = 0 })
   if (fs.existsSync(dbFile)) {
     memoryService.db().exec(`VACUUM INTO '${path.join(dst, 'memory.db').replace(/'/g, "''")}'`);
   }
+  if (workLedger?.db && fs.existsSync(workLedger.filePath)) {
+    workLedger.db.exec(`VACUUM INTO '${path.join(dst, 'work-ledger.db').replace(/'/g, "''")}'`);
+  }
+  if (initiativeStore?.db && fs.existsSync(initiativeStore.filePath)) {
+    initiativeStore.db.exec(`VACUUM INTO '${path.join(dst, 'initiative.db').replace(/'/g, "''")}'`);
+  }
   return { name, dst, characterId: cfg.characterId };
 }
 
 export async function handleOpsRoutes({ req, res, url, app, auth }) {
   const { paths, logger, memoryService } = app;
+  if (url.pathname === '/api/ops/deepseek-balance' && req.method === 'GET') {
+    res.setHeader('Cache-Control','private, no-store');
+    if (!auth?.isAuthed?.(req)) return sendJson(res,401,{ok:false,code:'unauthorized'});
+    const balance = await app.deepseekBalance?.status?.();
+    return sendJson(res,200,balance || {status:'unknown',amountText:null,low:null,reason:'unavailable'});
+  }
+
 
   if (url.pathname === '/api/ops/service' && req.method === 'GET') {
     const cfg = app.getConfig();
@@ -114,7 +128,13 @@ export async function handleOpsRoutes({ req, res, url, app, auth }) {
 
   if (url.pathname === '/api/backups/create' && req.method === 'POST') {
     if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
-    const created = createSnapshotArchive({ paths, memoryService, cfg: app.getConfig() });
+    const created = createSnapshotArchive({
+      paths,
+      memoryService,
+      workLedger: app.workLedger,
+      initiativeStore: app.initiativeStore,
+      cfg: app.getConfig(),
+    });
     logger.audit('backup.create', { name: created.name, characterId: created.characterId });
     return sendJson(res, 200, { ok: true, name: created.name });
   }
@@ -130,7 +150,14 @@ export async function handleOpsRoutes({ req, res, url, app, auth }) {
     const srcDir = path.join(paths.dbBackupsDir, name);
     if (!fs.existsSync(srcDir)) return sendJson(res, 404, { ok: false, message: '快照不存在' });
 
-    const pre = createSnapshotArchive({ paths, memoryService, cfg: app.getConfig(), stampOffsetMs: -1000 });
+    const pre = createSnapshotArchive({
+      paths,
+      memoryService,
+      workLedger: app.workLedger,
+      initiativeStore: app.initiativeStore,
+      cfg: app.getConfig(),
+      stampOffsetMs: -1000,
+    });
     const restored = [];
 
     const cfgSrc = path.join(srcDir, 'config.json');
@@ -172,9 +199,25 @@ export async function handleOpsRoutes({ req, res, url, app, auth }) {
     }
     const target = path.join(paths.dbBackupsDir, name);
     if (!fs.existsSync(target)) return sendJson(res, 404, { ok: false, message: '快照不存在' });
-    fs.rmSync(target, { recursive: true, force: true });
+    removeDirTreeSync(target);
     logger.audit('backup.delete', { name });
     return sendJson(res, 200, { ok: true, deleted: name });
+  }
+
+  if (url.pathname === '/api/ops/housekeeping' && req.method === 'POST') {
+    if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
+    if (typeof app.runHousekeeping !== 'function') {
+      return sendJson(res, 501, { ok: false, message: '系统维护模块不可用' });
+    }
+    const body = await readJsonBody(req);
+    const report = await app.runHousekeeping({ dryRun: Boolean(body?.dryRun) });
+    logger.audit('ops.housekeeping', {
+      dryRun: report.dryRun,
+      totalReclaimedBytes: report.totalReclaimedBytes,
+      prunedSessions: report.sessions?.pruned || 0,
+      prunedEditBackups: report.editBackups?.pruned || 0,
+    });
+    return sendJson(res, 200, report);
   }
 
   if (url.pathname === '/api/import-stellar' && req.method === 'POST') {

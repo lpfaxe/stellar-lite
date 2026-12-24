@@ -489,7 +489,8 @@ export async function runSecretaryM4Tests({ testCase, app, tmpRoot, srv }) {
     assert.ok(pageText.includes('/api/initiative/overview'));
     const home = await call('GET', '/');
     assert.equal(home.status, 200);
-    const homeText = await home.text();
-    assert.ok(homeText.includes('data-page="initiative"'));
+    const homeText = await home.text(); assert.ok(homeText.includes('id="mainNav"'), '壳保留配置生成的导航挂载点');
+    const { NAV_GROUPS: INIT_NAV } = await import('../console/public/js/navigation.js');
+    assert.ok(INIT_NAV.some((g) => g.panels.some((p) => p.legacy === 'initiative' && p.page === 'initiative' && !p.dev)), '自主来源入口仍在普通导航中');
   });
 }

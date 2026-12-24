@@ -77,8 +77,10 @@ function pipeLines(stream, tag) {
 
 function start() {
   if (stopping) return;
-  log('[keepalive] 启动隧道');
-  child = spawn(process.execPath, [tunnelScript], {
+  const forwards = process.env.STELLAR_TUNNEL_FORWARDS || '3002,3003,3000,3001';
+  const consoles = process.env.STELLAR_TUNNEL_CONSOLES || '3401:3400,3411:3410';
+  log('[keepalive] 启动隧道 forwards=' + forwards + ' consoles=' + consoles);
+  child = spawn(process.execPath, [tunnelScript, '--forwards', forwards, '--consoles', consoles], {
     cwd: path.dirname(here),
     stdio: ['ignore', 'pipe', 'pipe'],
     windowsHide: true,
@@ -93,32 +95,56 @@ function start() {
   child.on('error', (e) => log('[keepalive] 启动失败：' + e.message));
 }
 
-function triggerCloudBackup() {
+const BACKUP_TARGETS = [
+  { label: 'Cetus', remoteData: '/var/lib/stellar-lite', syncDir: 'cloud-sync', stateName: 'cloud-backup-state.json' },
+  { label: 'Vela', remoteData: '/var/lib/stellar-lite-vela', syncDir: 'cloud-sync-vela', stateName: 'cloud-backup-state-vela.json' },
+];
+
+function runSingleBackup(target) {
+  return new Promise((resolve) => {
+    const args = [
+      backupScript,
+      '--remote-data', target.remoteData,
+      '--sync-dir', target.syncDir,
+      '--state-name', target.stateName,
+    ];
+    const p = spawn(process.execPath, args, {
+      cwd: path.dirname(here),
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    backupChild = p;
+    pipeLines(p.stderr, `[${target.label}] `);
+    p.on('exit', (code, signal) => {
+      if (backupChild === p) backupChild = null;
+      if (code !== 0 && !stopping) {
+        log(`[backup:${target.label}] 云端回传异常退出 code=${code} signal=${signal}（不影响隧道，将在下周期重试）`);
+      }
+      resolve(code === 0);
+    });
+    p.on('error', (e) => {
+      if (backupChild === p) backupChild = null;
+      log(`[backup:${target.label}] 启动回传脚本失败：${e.message}`);
+      resolve(false);
+    });
+  });
+}
+
+async function triggerCloudBackup() {
   if (stopping || BACKUP_INTERVAL_MS <= 0 || !fs.existsSync(backupScript)) return;
   if (backupRunning) {
     log('[backup] 上一轮云端回传尚未结束，跳过本轮触发');
     return;
   }
   backupRunning = true;
-  backupChild = spawn(process.execPath, [backupScript], {
-    cwd: path.dirname(here),
-    stdio: ['ignore', 'pipe', 'pipe'],
-    windowsHide: true,
-  });
-  // stderr 记精简进度/错误；stdout 的完整 JSON 仅在失败或排障时按需查看，避免日志刷屏
-  pipeLines(backupChild.stderr, '');
-  backupChild.on('exit', (code, signal) => {
-    backupRunning = false;
-    backupChild = null;
-    if (code !== 0 && !stopping) {
-      log('[backup] 云端回传异常退出 code=' + code + ' signal=' + signal + '（不影响隧道，将在下周期重试）');
+  try {
+    for (const target of BACKUP_TARGETS) {
+      if (stopping) break;
+      await runSingleBackup(target);
     }
-  });
-  backupChild.on('error', (e) => {
+  } finally {
     backupRunning = false;
-    backupChild = null;
-    log('[backup] 启动回传脚本失败：' + e.message);
-  });
+  }
 }
 
 function stop() {

@@ -6,7 +6,7 @@ import test from 'node:test';
 import {
   openDb,
   closeDb,
-  upsertFact,
+  saveManualFact,
   searchFacts,
   insertTopic,
   updateTopicTitle,
@@ -23,6 +23,8 @@ import { extractFacts } from '../core/memory/memory-facts.js';
 import { runDream } from '../core/memory/memory-worker.js';
 import { MemoryService } from '../core/memory/service.js';
 import { createMemoryTool } from '../tools/memory/index.js';
+import {panelFixture,directFixture} from './memory-evidence-fixtures.mjs';
+function confirmedFact(entry){const r=saveManualFact({...entry,...panelFixture({ownerId:entry.ownerId,roleKey:'deepseek',text:entry.text})});assert.ok(r.ok,JSON.stringify(r));return r;}
 
 function makeTempEnv() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lite-mem-opt-'));
@@ -35,9 +37,9 @@ test('synonym expansion + literal outranks synonym + searchFacts rerank', () => 
   try {
     const db = openDb({ file: env.dbFile });
     const owner = '1000000101';
-    upsertFact({ ownerId: owner, kind: 'allergy', label: '过敏:甲壳类', text: '对甲壳类海鲜过敏', privacy: 'private', weight: 5, db });
-    upsertFact({ ownerId: owner, kind: 'dislike', label: '不喜欢:熬夜', text: '不喜欢熬夜太晚', privacy: 'normal', weight: 3, db });
-    upsertFact({ ownerId: owner, kind: 'like', label: '喜欢:大闸蟹', text: '喜欢拍照看大闸蟹秋景', privacy: 'normal', weight: 2, db });
+    confirmedFact({ ownerId: owner, kind: 'allergy', label: '过敏:甲壳类', text: '对甲壳类海鲜过敏', privacy: 'private', weight: 5, db });
+    confirmedFact({ ownerId: owner, kind: 'dislike', label: '不喜欢:熬夜', text: '不喜欢熬夜太晚', privacy: 'normal', weight: 3, db });
+    confirmedFact({ ownerId: owner, kind: 'like', label: '喜欢:大闸蟹', text: '喜欢拍照看大闸蟹秋景', privacy: 'normal', weight: 2, db });
 
     const exp = expandSearchTokens(tokenizeSearchQuery('晚饭吃大闸蟹行吗'));
     assert.ok(exp.coreTokens.includes('大闸蟹'));
@@ -50,9 +52,10 @@ test('synonym expansion + literal outranks synonym + searchFacts rerank', () => 
     assert.ok(factHits.some((f) => f.label === '过敏:甲壳类'));
 
     // 纯问海鲜/甲壳类也能召回，且精确分高于弱匹配
-    const seaHits = search({ q: '大闸蟹', ownerId: owner, scope: 'owner', audience: 'owner', limit: 5, db });
-    assert.ok(seaHits.some((h) => h.body.includes('甲壳类海鲜过敏')));
-    assert.ok(seaHits[0].score > 0);
+    const seaHits=searchFacts({q:'大闸蟹',ownerId:owner,scope:'current',limit:5,db});
+    assert.ok(seaHits.some(h=>h.text.includes('甲壳类海鲜过敏')),'当前已核验过敏事实仍须同义召回');
+    const rawHits=search({q:'大闸蟹',ownerId:owner,scope:'owner',audience:'owner',limit:5,db});
+    assert.ok(rawHits.every(h=>h.ref_type!=='fact'),'原话通道不将结构化事实正文再当历史原话泄漏');
   } finally {
     env.cleanup();
   }
@@ -66,10 +69,11 @@ test('runDream writes search keywords into search_doc for alias recall', async (
     const sub = ensureSubjectForOwner(owner, { db });
     assert.ok(sub?.id);
     const t0 = Date.now() - 3600_000;
+    const origin=directFixture(db,{ownerId:owner,roleKey:'deepseek',text:'路过鼓楼买了一袋糖炒板栗',at:t0});
     const tp = insertTopic({
       topic: { ownerId: owner, conversationKey: `private:${owner}`, title: '老街买栗子', summary: '顺路买了糖炒栗子', importance: 60, tier: 'daily' },
       rows: [
-        { id: 101, role: 'user', speaker_id: owner, speaker_name: '朋友', text: '路过鼓楼买了一袋糖炒板栗', at: t0 },
+        { id: 101, role: 'user', speaker_id: owner, speaker_name: '朋友', text: '路过鼓楼买了一袋糖炒板栗', fact_text:origin.sourceExcerpt,source_role:origin.roleKey,source_message_id:origin.messageId,source_cache_id:origin.cacheMsgId,attachment_ids:'[]',at:t0 },
         { id: 102, role: 'self', speaker_id: '0', speaker_name: '她', text: '热乎乎的真香呀', at: t0 + 1000 },
       ],
       db,
@@ -80,20 +84,19 @@ test('runDream writes search keywords into search_doc for alias recall', async (
       db,
       force: true,
       ask: async ({ user }) => {
-        if (user.includes('情景')) return JSON.stringify({ scenes: [], edges: [], reason: 'ok' });
         return JSON.stringify({
-          topics: [{ id: tp.id, title: '鼓楼买糖炒板栗', summary: '路过鼓楼买了糖炒板栗', keywords: ['坚果零食', '秋冬甜点'] }],
-          pages: [{ topic: tp.id, title: '饮食小偏好', body: '喜欢热乎板栗', links: [], keywords: ['秋季美食'] }],
-          fragments: [],
+          topics: [{ id: tp.id,status:'rewrite',title:'鼓楼买糖炒板栗',summary:'路过鼓楼买了糖炒板栗',keywords:['坚果零食','秋冬甜点'],importance:60 }],
+          scenes: [],facts:[],fragments:[],
           reason: 'ok',
         });
       },
     });
-    assert.equal(res.ok, true);
+    assert.equal(res.ok,true,JSON.stringify(res));
     const aliasHits = search({ q: '坚果零食', ownerId: owner, scope: 'owner', audience: 'owner', db });
     assert.ok(aliasHits.some((r) => r.ref_type === 'topic' && r.ref_id === tp.id));
+    assert.equal(res.pages,0,'新兼容梦境入口不凭一段话虚构人物偏好页');
     const pageHits = search({ q: '秋季美食', ownerId: owner, scope: 'owner', audience: 'owner', db });
-    assert.ok(pageHits.some((r) => r.ref_type === 'page'));
+    assert.ok(pageHits.every(r=>r.ref_type!=='page'),'没有源事实不能产生未经核验的偏好页');
     const snip = extractHitSnippet('鼓楼买糖炒板栗 热乎 【检索词】坚果零食', ['鼓楼'], 20);
     assert.equal(snip.includes('【检索词】'), false);
   } finally {
@@ -142,9 +145,9 @@ test('MemoryService incremental folding, 2-turn pronoun expansion, greeting sile
     svc = new MemoryService(paths, cfg);
     const db = svc.db();
     const owner = '1000000201';
-    upsertFact({ ownerId: owner, kind: 'allergy', label: '过敏:甲壳类', text: '对甲壳类海鲜过敏', privacy: 'private', weight: 5, db });
-    upsertFact({ ownerId: owner, kind: 'like', label: '喜欢:抹茶', text: '喜欢宇治抹茶', privacy: 'normal', weight: 3, db });
-    upsertFact({ ownerId: owner, kind: 'contact', label: '密码', text: '保险箱密码8888', privacy: 'secret', weight: 5, db });
+    confirmedFact({ ownerId: owner, kind: 'allergy', label: '过敏:甲壳类', text: '对甲壳类海鲜过敏', privacy: 'private', weight: 5, db });
+    confirmedFact({ ownerId: owner, kind: 'like', label: '喜欢:抹茶', text: '喜欢宇治抹茶', privacy: 'normal', weight: 3, db });
+    confirmedFact({ ownerId: owner, kind: 'contact', label: '密码', text: '保险箱密码8888', privacy: 'secret', weight: 5, db });
     const t0 = Date.now() - 120_000;
     const tp = insertTopic({
       topic: { ownerId: owner, conversationKey: `private:${owner}`, title: '苏州吃大闸蟹', summary: '探讨阳澄湖大闸蟹店', importance: 75, tier: 'daily' },
@@ -177,6 +180,7 @@ test('MemoryService incremental folding, 2-turn pronoun expansion, greeting sile
       maxChars: 800,
       sessionKey: 'sess-opt-1',
       recentUserTexts: ['我在看阳澄湖大闸蟹'],
+      historyMessages:[{role:'user',eventText:'阳澄湖大闸蟹怎么样',content:'【现在】2026-12-24\n\n【记忆索引（详情用 memory 工具按需查）】\n'+idx1+'\n\n【当前事件（chat）】\n阳澄湖大闸蟹怎么样'}],
     });
     assert.ok(idx2.includes('同本会话前文，未变更'));
     assert.ok(idx2.includes('相关记忆索引'), '近2轮实体补全应让代词追问召回大闸蟹话题');
@@ -193,10 +197,10 @@ test('MemoryService incremental folding, 2-turn pronoun expansion, greeting sile
     assert.equal(idxGreet.includes('相关记忆索引'), false);
 
     // Content change invalidates fold immediately
-    upsertFact({ ownerId: owner, kind: 'like', label: '喜欢:乌龙茶', text: '最近爱喝乌龙茶', privacy: 'normal', weight: 3, db });
+    confirmedFact({ ownerId: owner, kind: 'like', label: '喜欢:乌龙茶', text: '最近爱喝乌龙茶', privacy: 'normal', weight: 3, db });
     const idx3 = svc.buildLightIndex({
       conversationKey: `private:${owner}`,
-      queryText: '晚安好梦',
+      queryText: '乌龙茶怎么样',
       audience: 'owner',
       maxChars: 800,
       sessionKey: 'sess-opt-1',

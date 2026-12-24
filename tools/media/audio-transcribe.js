@@ -1,7 +1,9 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { transcribeAudioChunks } from '../../core/media/chunked-transcribe.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -281,6 +283,50 @@ export async function transcribeAudio({
     });
     savedFile = saved.file;
     resolvedName = saved.fileName;
+  }
+
+  // 2.5) 可选本机分块转写（CPU-first）：只有显式配置 audio.chunked / localCmd 才进入。
+  // 本地服务只接受回环地址；本路径不调用远端付费 ASR，也不自动安装任何模型或依赖。
+  const chunkedCfg = audioCfg.chunked;
+  const chunkedConfigured = Boolean(chunkedCfg && typeof chunkedCfg === 'object' && chunkedCfg.enabled !== false
+    && (chunkedCfg.serviceUrl || chunkedCfg.localCmd || audioCfg.localCmd || chunkedCfg.enabled === true));
+  if (chunkedConfigured) {
+    let chunkSource = savedFile;
+    let chunkTempDir = '';
+    if (!chunkSource || !fs.existsSync(chunkSource)) {
+      chunkTempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stellar-audio-chunked-'));
+      chunkSource = path.join(chunkTempDir, 'source' + (ext || '.wav'));
+      fs.writeFileSync(chunkSource, workingBuf, { mode: 0o600 });
+    }
+    try {
+      const localResult = await transcribeAudioChunks({
+        filePath: chunkSource, cfg, language: lang,
+        serviceUrl: chunkedCfg.serviceUrl, localCmd: chunkedCfg.localCmd || audioCfg.localCmd,
+        timeoutMs: chunkedCfg.timeoutMs, chunkSec: chunkedCfg.chunkSec, overlapSec: chunkedCfg.overlapSec,
+        fetchImpl,
+      });
+      if (localResult.ok) {
+        return { ...localResult, chunked: true, savedFile, format: ext.replace(/^\./, ''), bytes: workingBuf.length };
+      }
+      let error = '本机分块音频转写失败';
+      let hint = '检查 audio.chunked 的本机服务或命令；缺失依赖时本机转写保持不可用，不会自动切换到付费接口。';
+      if (localResult.code === 'audio.local_cmd_missing') {
+        error = '配置的本机音频转写命令不存在';
+        hint = '检查 audio.localCmd 路径；也可以改用回环地址的 audio.chunked.serviceUrl。本模块不会自动安装或下载模型。';
+      } else if (localResult.code === 'audio.local_unavailable') {
+        error = '尚未配置可用的本机分块音频转写后端';
+        hint = '配置 audio.localCmd、audio.chunked.localCmd 或回环地址的 audio.chunked.serviceUrl；不会调用远程付费 ASR。';
+      } else if (String(localResult.code || '').includes('loopback')) {
+        error = '本机分块转写服务必须使用回环地址（127.0.0.1 / localhost / ::1）';
+        hint = 'audio.chunked.serviceUrl 仅接受 loopback 的 HTTP(S) 地址。';
+      } else if (localResult.code === 'audio.duration_unavailable') {
+        error = '无法读取音频时长，不能分块转写';
+        hint = '需要本机 ffprobe 可用，且音频可读；不会自动下载依赖。';
+      }
+      return { ...localResult, chunked: true, savedFile, format: ext.replace(/^\./, ''), bytes: workingBuf.length, error, hint, available: localResult.available !== false ? true : false };
+    } finally {
+      if (chunkTempDir) { try { fs.rmSync(chunkTempDir, { recursive: true, force: true }); } catch {} }
+    }
   }
 
   // 3) 兼容 OpenAI / SiliconFlow / Groq 的 HTTP ASR 接口（如 SenseVoiceSmall / Whisper）

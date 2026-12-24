@@ -5,15 +5,44 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const LITE_ROOT = path.resolve(__dirname, '..');
 
-export function resolveDataDir(overrideDir = '') {
-  const raw = String(overrideDir || process.env.STELLAR_LITE_HOME || '').trim();
-  if (raw) return path.resolve(raw);
+const UNEXPANDED_ENV_RE = /%[A-Za-z_][A-Za-z0-9_]*%|\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*/;
+
+export function assertValidDataDir(value, label = 'dataDir') {
+  if (typeof value !== 'string') {
+    const desc = value === undefined ? 'undefined' : value === null ? 'null' : `${typeof value} (${String(value).slice(0, 64)})`;
+    throw new TypeError(`[paths] ${label} 必须是非空字符串，实际收到 ${desc}`);
+  }
+  const trimmed = value.trim();
+  if (!trimmed) {
+    throw new Error(`[paths] ${label} 不能为空字符串`);
+  }
+  if (trimmed.includes('[object ')) {
+    throw new Error(`[paths] ${label} 非法（包含 "[object "，疑似传入了对象）：${trimmed.slice(0, 120)}`);
+  }
+  const noTrailSep = trimmed.replace(/[\\/]+$/, '');
+  if (noTrailSep === 'undefined' || trimmed.endsWith('undefined') || noTrailSep.endsWith('undefined')) {
+    throw new Error(`[paths] ${label} 非法（以 "undefined" 结尾）：${trimmed.slice(0, 120)}`);
+  }
+  if (UNEXPANDED_ENV_RE.test(trimmed)) {
+    throw new Error(`[paths] ${label} 非法（包含未展开的环境变量）：${trimmed.slice(0, 120)}`);
+  }
+  return trimmed;
+}
+
+export function resolveDataDir(overrideDir) {
+  if (arguments.length > 0) {
+    return path.resolve(assertValidDataDir(overrideDir, 'overrideDir'));
+  }
+  const envRaw = process.env.STELLAR_LITE_HOME;
+  if (envRaw !== undefined && envRaw !== '') {
+    return path.resolve(assertValidDataDir(envRaw, 'STELLAR_LITE_HOME'));
+  }
   return path.join(LITE_ROOT, 'data');
 }
 
-export function createPaths(dataDirOverride = '') {
+export function createPaths(dataDirOverride) {
   const root = LITE_ROOT;
-  const dataDir = resolveDataDir(dataDirOverride);
+  const dataDir = arguments.length > 0 ? resolveDataDir(dataDirOverride) : resolveDataDir();
   const paths = {
     root,
     dataDir,
@@ -38,6 +67,10 @@ export function createPaths(dataDirOverride = '') {
 }
 
 export function ensureDataDirs(paths = createPaths()) {
+  if (!paths || typeof paths !== 'object') {
+    throw new TypeError(`[paths] ensureDataDirs 需要 paths 对象，实际收到 ${paths === null ? 'null' : typeof paths}`);
+  }
+  assertValidDataDir(paths.dataDir, 'paths.dataDir');
   const dirs = [
     paths.dataDir,
     paths.charactersDir,

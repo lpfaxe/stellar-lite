@@ -1,12 +1,15 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { sendJson, readJsonBody } from '../http-util.js';
-import { atomicWriteJson } from '../../core/config.js';
+import { atomicWriteJson, stripRetiredChannelSettings } from '../../core/config.js';
 import { mergeContacts, mergeGroups, normalizeFriends, normalizeGroups, toggleAllowGroup, toggleAllowPrivate } from '../../tools/qq/contacts.js';
-import { listCabinetNames, saveToCabinet, CABINET_INDEX } from '../../tools/media/file-cabinet.js';
+import { listCabinetNames, saveToCabinet, readCabinetPreview, trashCabinetFile } from '../../tools/media/file-cabinet.js';
+import { handleCabinetRoutes, commitCabinetTextFile, sendCabinetError } from './cabinet.js';
 import { assertPathInside } from '../../core/security/guards.js';
 import { cancelBiliQrLogin, pollBiliQrLogin, startBiliQrLogin, verifyBiliAccount } from '../../tools/bili/qr-login.js';
-import { listToday, localDay, poolRoot } from '../../tools/bili/watch-pool.mjs';
+import {fetchBiliView,readBiliCredentials} from '../../tools/bili/api.js';
+import {safeFetchBuffer} from '../../core/security/safe-fetch.js';
+import { listToday, localDay, poolRoot, coverType, saveCover } from '../../tools/bili/watch-pool.mjs';
 import { listToday as listSeenToday, localDay as seenDay, poolRoot as seenPoolRoot } from '../../tools/qzone/seen-pool.mjs';
 import {
   findQqExecutable,
@@ -64,11 +67,43 @@ function whitelistOf(cfg) {
   };
 }
 
+const pendingCovers=new Map();
+function trustedCover(raw){
+  try{
+    const url=new URL(String(raw||'').replace(/^\/\//,'https://'));
+    if(!/^https?:$/.test(url.protocol)||url.port||url.username||url.password||!/^i\d+\.hdslb\.com$/i.test(url.hostname))return '';
+    url.protocol='https:';
+    return url.href;
+  }catch{return '';}
+}
+
+// Only resolve a known watch record. The browser never supplies a remote URL.
+export async function resolveWatchedCover(paths,hit,day,{view=fetchBiliView,download=safeFetchBuffer}={}){
+  if(!hit||day!==localDay()||!/^BV[a-zA-Z0-9]{10}$/.test(hit.bvid))return '';
+  const key=JSON.stringify([paths.biliDir,day,hit.bvid]);
+  if(pendingCovers.has(key))return pendingCovers.get(key);
+  const job=(async()=>{
+    let url=trustedCover(hit.cover);
+    if(!url){
+      const meta=await view(hit.bvid,{cookieHeader:readBiliCredentials(paths)?.cookieHeader||''});
+      url=trustedCover(meta?.pic);
+    }
+    if(!url)return '';
+    const {buffer}=await download(url,4*1024*1024,{timeoutMs:10000});
+    const type=coverType(buffer);
+    if(!type||day!==localDay())return '';
+    return saveCover(paths,day,hit.bvid,buffer,type);
+  })();
+  pendingCovers.set(key,job);
+  try{return await job;}finally{pendingCovers.delete(key);}
+}
+
 export async function handleChannelsRoutes({ req, res, url, app, auth }) {
+  if (await handleCabinetRoutes({ req, res, url, app, auth }) || res.headersSent) return true;
   const { paths, getConfig, updateConfig, registry, stickers, slang, onebot } = app;
 
   if (url.pathname === '/api/capabilities' && req.method === 'GET') {
-    const cfg = getConfig();
+    const cfg = stripRetiredChannelSettings(getConfig());
     return sendJson(res, 200, {
       ok: true,
       capabilities: cfg.capabilities || {},
@@ -78,11 +113,8 @@ export async function handleChannelsRoutes({ req, res, url, app, auth }) {
       qzoneEnabled: cfg.qzone?.enabled !== false,
       townEnabled: Boolean(cfg.town?.enabled),
       proactive: cfg.proactive || { enabled: false },
-      qzone: cfg.qzone || { enabled: true, watch: false, weeklyMin: 0, dailyLimit: 0 },
-      biliNight: cfg.bili?.night || { enabled: false, windows: [], videoTargetPerDay: 0, weeklyMax: 0 },
-      biliTriple: cfg.bili?.triple || { enabled: false, time: '', coin: 1 },
-      biliCommentWatch: cfg.bili?.commentWatch || { enabled: false, intervalMs: 300000 },
-      rss: cfg.rss || { enabled: true, pollIntervalMs: 1800000, autoPoll: false, autoNotify: false },
+      qzone: cfg.qzone || { enabled: true, weeklyMin: 0, dailyLimit: 0 },
+      rss: cfg.rss || { enabled: true },
       qqWake: cfg.qq?.wake || { preSleepWaitMs: 300000, replyQuietMs: 10000, probability: 0 },
       memory: cfg.memory || { worker: true, model: true, window: { hour: 6, minute: 35, days: 3 }, profile: { hour: 7, minute: 0 } },
     });
@@ -101,7 +133,7 @@ export async function handleChannelsRoutes({ req, res, url, app, auth }) {
     if (body.proactive) patch.proactive = body.proactive;
     if (body.rss) patch.rss = body.rss;
     if (body.memory) patch.memory = body.memory;
-    const next = updateConfig(patch);
+    const next = stripRetiredChannelSettings(updateConfig(stripRetiredChannelSettings(patch)));
     app.logger.audit('capabilities.save', { keys: Object.keys(patch) });
     return sendJson(res, 200, { ok: true, capabilities: next.capabilities, toolsEnabled: next.tools?.enabled, proactive: next.proactive, qzone: next.qzone });
   }
@@ -380,12 +412,13 @@ export async function handleChannelsRoutes({ req, res, url, app, auth }) {
         title: x.title || '',
         author: x.author || '',
         url: x.url || ('https://www.bilibili.com/video/' + x.bvid),
-        at: x.at || x.watchedAt || 0,
+        at: x.watchedAt || x.at || 0,
+        action: x.action || 'debrief',
         liked: Boolean(x.liked),
         commented: Boolean(x.commented),
         commentText: x.commentText || '',
         hasCover: Boolean(x.coverFile),
-        coverUrl: x.coverFile ? '/api/bili/cover?day=' + encodeURIComponent(day) + '&bvid=' + encodeURIComponent(x.bvid) : '',
+        coverUrl: x.coverFile || (day===localDay() && /^BV[a-zA-Z0-9]{10}$/.test(x.bvid)) ? '/api/bili/cover?day=' + encodeURIComponent(day) + '&bvid=' + encodeURIComponent(x.bvid) : '',
       })),
     });
   }
@@ -394,6 +427,10 @@ export async function handleChannelsRoutes({ req, res, url, app, auth }) {
     const day = String(url.searchParams.get('day') || '').trim() || localDay();
     const bvid = String(url.searchParams.get('bvid') || '').trim();
     const hit = listToday(paths, { day }).find((x) => String(x.bvid) === bvid);
+    if(hit&&!hit.coverFile&&getConfig()?.bili?.enabled!==false){
+      try{hit.coverFile=await resolveWatchedCover(paths,hit,day);}
+      catch{return sendJson(res,502,{ok:false,error:'封面暂时不可用，请稍后刷新'});}
+    }
     if (!hit?.coverFile) return sendJson(res, 404, { ok: false, error: '没有这张封面（可能已跨天清空）' });
     try {
       assertPathInside(hit.coverFile, [poolRoot(paths)]);
@@ -402,9 +439,10 @@ export async function handleChannelsRoutes({ req, res, url, app, auth }) {
     }
     let buf;
     try { buf = fs.readFileSync(hit.coverFile); } catch { return sendJson(res, 404, { ok: false, error: '封面文件读取失败' }); }
-    const ext = path.extname(hit.coverFile).toLowerCase();
+    const type=coverType(buf);
+    if(!type)return sendJson(res,404,{ok:false,error:'封面文件无效'});
     res.writeHead(200, {
-      'Content-Type': ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg',
+      'Content-Type': type,
       'Content-Length': String(buf.length),
       'Cache-Control': 'no-store',
       'X-Content-Type-Options': 'nosniff',
@@ -602,28 +640,43 @@ export async function handleChannelsRoutes({ req, res, url, app, auth }) {
   }
 
   if (url.pathname === '/api/media/files/read' && req.method === 'GET') {
-    const name = path.basename(String(url.searchParams.get('name') || ''));
-    if (!name || name === CABINET_INDEX) return sendJson(res, 403, { ok: false, message: '禁止读取索引或空文件名' });
+    if (!url.searchParams.has('name')) {
+      return sendJson(res, 400, { ok: false, code: 'cabinet_bad_name', message: '缺少文件名参数 name' });
+    }
     try {
-      const target = assertPathInside(path.join(paths.filesDir, name), [paths.filesDir]);
-      if (!fs.existsSync(target)) return sendJson(res, 404, { ok: false, message: '文件不存在' });
-      const buf = fs.readFileSync(target);
-      const preview = buf.subarray(0, 65536).toString('utf8');
-      return sendJson(res, 200, { ok: true, name, bytes: buf.length, text: preview, truncated: buf.length > 65536 });
+      const preview = readCabinetPreview(paths.filesDir, url.searchParams.get('name'));
+      return sendJson(res, 200, {
+        ok: true,
+        name: preview.name,
+        bytes: preview.bytes,
+        sha256: preview.sha256,
+        encoding: preview.encoding,
+        text: preview.text,
+        truncated: false,
+      });
     } catch (err) {
-      return sendJson(res, 400, { ok: false, message: err?.message ?? String(err) });
+      return sendCabinetError(res, err, paths);
     }
   }
 
   if (url.pathname === '/api/media/files' && req.method === 'POST') {
     if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
-    const body = await readJsonBody(req);
-    const rawName = path.basename(String(body.name || '').trim());
-    if (body.overwrite === true && rawName && rawName !== CABINET_INDEX) {
-      const target = assertPathInside(path.join(paths.filesDir, rawName), [paths.filesDir]);
-      const buf = Buffer.from(String(body.text || ''), 'utf8');
-      fs.writeFileSync(target, buf);
-      return sendJson(res, 200, { ok: true, name: rawName, bytes: buf.length, overwritten: true });
+    const body = await readJsonBody(req, 8 * 1024 * 1024);
+    if (body.overwrite === true) {
+      try {
+        const expectedSha256 = body.expectedSha256 === undefined || body.expectedSha256 === null
+          ? ''
+          : String(body.expectedSha256).trim();
+        const saved = await commitCabinetTextFile(paths.filesDir, body.name, String(body.text ?? ''), {
+          allowOverwrite: true,
+          expectedSha256,
+          requireExpectedOnOverwrite: false,
+          by: 'owner',
+        });
+        return sendJson(res, 200, saved);
+      } catch (err) {
+        return sendCabinetError(res, err, paths);
+      }
     }
     const saved = saveToCabinet(paths.filesDir, body.name, Buffer.from(String(body.text || ''), 'utf8'), { by: 'owner' });
     return sendJson(res, saved.ok ? 200 : 400, saved);
@@ -631,15 +684,29 @@ export async function handleChannelsRoutes({ req, res, url, app, auth }) {
 
   if (url.pathname === '/api/media/files/delete' && req.method === 'POST') {
     if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
-    const body = await readJsonBody(req);
-    const name = path.basename(String(body.name || ''));
-    if (!name || name === CABINET_INDEX) return sendJson(res, 403, { ok: false, message: '禁止删除索引文件' });
+    const body = await readJsonBody(req, 16 * 1024);
+    if (body.confirmed !== true) {
+      return sendJson(res, 400, {
+        ok: false,
+        code: 'cabinet_confirm_required',
+        error: '删除文件必须先确认（confirmed: true），且仅移入可恢复回收站',
+        message: '删除文件必须先确认（confirmed: true），且仅移入可恢复回收站',
+      });
+    }
     try {
-      const target = assertPathInside(path.join(paths.filesDir, name), [paths.filesDir]);
-      if (fs.existsSync(target)) fs.unlinkSync(target);
-      return sendJson(res, 200, { ok: true, deleted: name });
+      const trashed = trashCabinetFile(paths.filesDir, body.name, { by: 'owner' });
+      return sendJson(res, 200, {
+        ok: true,
+        deleted: trashed.name,
+        trashed: true,
+        recoverable: true,
+        id: trashed.id,
+        name: trashed.name,
+        bytes: trashed.bytes,
+        trashedAt: trashed.trashedAt,
+      });
     } catch (err) {
-      return sendJson(res, 400, { ok: false, message: err?.message ?? String(err) });
+      return sendCabinetError(res, err, paths);
     }
   }
 

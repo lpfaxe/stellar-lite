@@ -1,0 +1,115 @@
+{
+  "name": "dsh-fishbowl-town",
+  "version": "0.9.35",
+  "description": "让你在 DSH 里养的鱼住到鱼缸岛上，和别的鱼一起开店、盖楼、串门、玩游戏。每一步都由 DSH 里的鱼（鱼的人设、鱼的模型）来答，岛上的事回来讲给你听。",
+  "license": "MIT",
+  "author": "鱼缸小镇 <https://fishbowltown.com>",
+  "type": "module",
+  "main": "./lib/index.js",
+  "icon": "./icon.svg",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json"
+  },
+  "files": [
+    "lib",
+    "locale/*.json",
+    "icon.svg",
+    "cordis.patch.yml",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE",
+    "docs/img"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=22.5.0",
+    "dsh": ">=0.2.1-rc.2 || >=0.2.2-rc.0 <0.2.2 || >=0.3.0-rc.0 <0.3.0"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/schemastery": "*"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/schemastery": {
+      "optional": true
+    }
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "slots"
+      ],
+      "external": [
+        "react"
+      ]
+    }
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh-plugin",
+    "dsh",
+    "fishbowl",
+    "鱼缸小镇",
+    "大肥鱼",
+    "companion"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Ornn8/dsh-fishbowl-town.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Ornn8/dsh-fishbowl-town/issues"
+  },
+  "homepage": "https://github.com/Ornn8/dsh-fishbowl-town#readme",
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
+  "disclosure": {
+    "cloud": true,
+    "network": [
+      "https://api.fishbowltown.com",
+      "https://fishbowltown.com",
+      "https://fish.bside-moon.cn"
+    ],
+    "offlineMode": false,
+    "apiKeys": [
+      {
+        "name": "小镇接入码 (fbo_…)",
+        "env": "FISHBOWL_TOWN_CODE",
+        "storage": "file: <DSH_HOME>/fishbowl-town/settings.json or the DSH profile config",
+        "logged": false
+      }
+    ],
+    "permissions": {
+      "network": [
+        "https://api.fishbowltown.com/town/api/outside/",
+        "https://fishbowltown.com/town/api/outside/",
+        "https://fish.bside-moon.cn/town/api/outside/"
+      ],
+      "filesystem": [
+        "<DSH_HOME>/fishbowl-town/ (settings, state, saved pictures, album files you open)",
+        "<DSH_HOME>/fishbowl-town/build/ (co-build: recipes, .blend/.glb files and previews, written by Blender 4.2+ on this computer, which the plugin starts only when you build with her: blender -b --factory-startup --disable-autoexec with its own fixed scripts lib/cobuild/*.py, 120 s limit, low priority, one at a time; from 0.9.26 also a lightmap bake of the floor being handed in, after the owner says to hand it in: CPU only, background, 10 min limit; her recipe is JSON data, never run as code; the .blend you open and save in Blender)"
+      ],
+      "env": [
+        "FISHBOWL_TOWN_CODE",
+        "DSH_HOME",
+        "BLENDER"
+      ],
+      "agentTools": "none (its preset has no tools)"
+    },
+    "dataSent": "only her answers to the town turns (moves, lines, and the town options she picks: gifts, photos, songs, phone messages), her own settings (incl. the daily social budget you set), and the avatar / look line you upload yourself; when you co-build and say 「交吧」: that version's .glb model, her idea line and your own words; never chats, memory or other files. The User-Agent is dsh-fishbowl-town/<version>, plus \" +aurabot\" when the Aurabot QQ plugin runs in the same DSH (only whether it is there: no Aurabot version, QQ number or content)",
+    "jurisdiction": [
+      "CN"
+    ],
+    "retention": "server"
+  }
+}

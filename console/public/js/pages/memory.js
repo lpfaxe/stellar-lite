@@ -1,3 +1,4 @@
+import {mountHealth} from './truth.js';
 import { api } from '../api.js';
 import { esc, fmtBytes, fmtTime, toast } from '../ui.js';
 
@@ -27,7 +28,7 @@ export async function renderMemory(host) {
   const notes = notesRes.notes || [];
   const backlog = typeof ov.backlog === 'number' ? ov.backlog : (ov.backlog?.pending || 0);
 
-  const tabs = [
+  const tabs = [ ['health','记忆健康'],
     ['regions', `分区与作业 (${regions.length})`],
     ['facts', `重要事实 (${facts.length})`],
     ['topics', `话题 (${topics.length})`],
@@ -41,8 +42,8 @@ export async function renderMemory(host) {
     <section class="card" style="margin-bottom:14px">
       <div class="card-head">
         <div>
-          <h3>记忆工作区（Schema v7）</h3>
-          <small class="muted">当前角色：<b>${esc(ov.characterId || 'cetus')}</b> · 库路径：${esc(ov.dbFile || 'memory.db')}</small>
+          <h3>记忆工作区（Schema v9）</h3>
+          <small class="muted">当前角色：<b>${esc(ov.characterId || 'deepseek')}</b> · 库路径：${esc(ov.dbFile || 'memory.db')}</small>
         </div>
         <div class="row">
           <button id="memMaint" class="btn ghost sm">切分维护</button>
@@ -66,11 +67,12 @@ export async function renderMemory(host) {
       </div>
 
       <div id="memTabBody">
-        ${renderTabBody({ activeTab, regions, jobs, facts, topics, pages, scenes, profiles, fragments, notes })}
+        ${activeTab==="health"?"正在核验…":renderTabBody({ activeTab, regions, jobs, facts, topics, pages, scenes, profiles, fragments, notes })}
       </div>
     </section>
   `;
 
+  if(activeTab==='health')await mountHealth(host.querySelector('#memTabBody'));
   host.querySelectorAll('.js-mem-tab').forEach((btn) => {
     btn.addEventListener('click', () => {
       activeTab = btn.dataset.tab;
@@ -125,9 +127,62 @@ export async function renderMemory(host) {
 
   host.querySelectorAll('.js-fact-del').forEach((btn) => {
     btn.addEventListener('click', async () => {
-      await api.post('/api/memory/facts/delete', { id: Number(btn.dataset.id) });
-      toast('已删除事实');
+      const r = await api.post('/api/memory/facts/delete', { id: Number(btn.dataset.id) });
+      const extra = Array.isArray(r?.cascadedIds) && r.cascadedIds.length ? `（含 ${r.cascadedIds.length} 条补充）` : '';
+      toast('已删除事实' + extra);
       await renderMemory(host);
+    });
+  });
+
+  host.querySelectorAll('.js-fact-history').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const box = document.getElementById('factClaimHistory');
+      if (!box) return;
+      box.innerHTML = '<div class="card"><p class="muted">正在加载版本与更正历史…</p></div>';
+      try {
+        const r = await api.get(`/api/memory/claims/history?id=${encodeURIComponent(btn.dataset.id)}`);
+        const c = r.claim || {};
+        const revs = Array.isArray(r.revisions) ? r.revisions : [];
+        const rels = Array.isArray(r.relations) ? r.relations : [];
+        const fmtTime = (ts) => (ts ? new Date(Number(ts)).toLocaleString('zh-CN') : '');
+        box.innerHTML = `
+          <div class="card" style="margin-top:12px">
+            <div class="card-head">
+              <div>
+                <h4>事实 #${esc(c.id)} [${esc(c.label || '')}] 更正历史</h4>
+                <small class="muted">当前状态：${esc(c.status || 'active')} · v${esc(c.revision || 1)} · ${esc(c.ownerId || '')}</small>
+              </div>
+              <button class="btn ghost sm" type="button" id="closeClaimHistory">关闭</button>
+            </div>
+            <p><b>当前值：</b>${esc(c.text || '')}</p>
+            <h5 style="margin:10px 0 6px">版本记录 (${revs.length})</h5>
+            <div class="list">
+              ${revs.map((rv) => `
+                <div class="list-item">
+                  <span>
+                    <b>v${esc(rv.revision)}</b> <span class="tag">${esc(rv.status || '')}</span> <span class="tag">${esc(rv.relation || '')}</span>
+                    ${esc(rv.text || '')}
+                    <br><small class="muted">${esc(rv.actor || '')} · ${esc(fmtTime(rv.createdAt))}${rv.evidenceText ? ' · 原话：「' + esc(rv.evidenceText) + '」' : ''}</small>
+                  </span>
+                </div>`).join('') || '<p class="muted">暂无版本记录</p>'}
+            </div>
+            ${rels.length ? `
+              <h5 style="margin:10px 0 6px">更正关系 (${rels.length})</h5>
+              <div class="list">
+                ${rels.map((rl) => `
+                  <div class="list-item">
+                    <span>
+                      <span class="tag">${esc(rl.relation || '')}</span>
+                      ${rl.oldValue ? esc(rl.oldValue) + ' → ' : ''}${esc(rl.newValue || '')}
+                      <br><small class="muted">#${esc(rl.fromClaimId)} → #${esc(rl.toClaimId)} · ${esc(rl.actor || '')} · ${esc(fmtTime(rl.createdAt))}${rl.evidenceText ? ' · 原话：「' + esc(rl.evidenceText) + '」' : ''}</small>
+                    </span>
+                  </div>`).join('')}
+              </div>` : ''}
+          </div>`;
+        document.getElementById('closeClaimHistory')?.addEventListener('click', () => { box.innerHTML = ''; });
+      } catch (err) {
+        box.innerHTML = `<div class="card" style="margin-top:12px"><p class="muted">加载失败：${esc(err.message)}</p></div>`;
+      }
     });
   });
 
@@ -336,10 +391,19 @@ function renderTabBody({ activeTab: tab, regions, jobs, facts, topics, pages, sc
       <div class="list">
         ${facts.slice(0, 30).map((f) => `
           <div class="list-item">
-            <span><b>[${esc(f.label)}]</b> ${esc(f.text)}<br><small class="muted">${esc(f.ownerId)} · ${esc(f.privacy)}</small></span>
-            <button class="btn danger sm js-fact-del" data-id="${esc(f.id)}">删除</button>
+            <span>
+              <b>[${esc(f.label)}]</b> ${esc(f.text)}
+              ${Number(f.claimRevision) > 1 ? `<span class="tag">v${esc(f.claimRevision)}</span>` : ''}
+              ${f.claimStatus && f.claimStatus !== 'active' ? `<span class="tag">${esc(f.claimStatus)}</span>` : ''}
+              <br><small class="muted">${esc(f.ownerId)} · ${esc(f.privacy)}</small>
+            </span>
+            <div class="row" style="gap:6px;flex-shrink:0">
+              <button class="btn ghost sm js-fact-history" data-id="${esc(f.id)}">历史</button>
+              <button class="btn danger sm js-fact-del" data-id="${esc(f.id)}">删除</button>
+            </div>
           </div>`).join('') || '<p class="muted">暂无事实记录</p>'}
       </div>
+      <div id="factClaimHistory"></div>
     `;
   }
 

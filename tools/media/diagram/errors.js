@@ -7,3 +7,11 @@ export class DiagramError extends Error {
     this.hint = hint;
   }
 }
+
+/** QQ 可视化的错误类型：沿用 code/hint 约定，便于工具回传安全降级。 */
+export class VisualError extends DiagramError {
+  constructor(code, message, hint = '') {
+    super(code, message, hint);
+    this.name = 'VisualError';
+  }
+}

@@ -113,16 +113,18 @@ export function mergeVerifiedEvidence(existing, additions) {
 }
 
 export class WorkRunner {
-  constructor({ ledger, artifacts = null, governor = null, usageLedger = null, getAgentLoop = null, executor = null, getConfig = () => ({}), now = () => Date.now(), logger = null } = {}) {
+  constructor({ ledger, artifacts = null, governor = null, usageLedger = null, budget = null, getAgentLoop = null, executor = null, getConfig = () => ({}), now = () => Date.now(), logger = null } = {}) {
     if (!ledger) throw new WorkError('WorkRunner 需要 ledger', 'work_config_error');
     this.ledger = ledger; this.artifacts = artifacts; this.governor = governor; this.usageLedger = usageLedger;
     this.getAgentLoop = getAgentLoop; this.getConfig = getConfig; this.now = now; this.logger = logger;
+    this.budget = budget; this.generation = 0; this._tickGeneration = 0;
     this._executor = typeof executor === 'function' ? executor : null;
     this._active = false;
     this._current = null;
     this.lastTickSummary = null;
   }
   get busy() { return this._active; }
+  _roleId() { const cfg = this.getConfig() || {}; return String(cfg.characterId || cfg.role || 'default'); }
 
   reportFromTool(ctx, args) {
     const runId = String(ctx?.workRunId || '');
@@ -263,12 +265,13 @@ export class WorkRunner {
       isOwner: false, trusted: false, peerId: '', ownerChat: false, eventType: 'work:run', eventSummary: prompt,
       queryText: '工作台账到期项：' + item.title, autonomySelf: true, executionSource: 'autonomy', toolsEnabled: true,
       maxRounds: item.maxRoundsPerRun, workItemId: item.id, workRunId: run.runId,
+      budgetRunId: this.budget ? run.runId : '', budgetRoleId: this._roleId(), runtimeGeneration: this._tickGeneration,
       deadlineAt: (run.startedAt || this.now()) + item.timeBudgetMs, maxCostCny: item.maxCostPerRunCny,
     });
     if (result?.ok === false && result?.deadlineExceeded === true) return { ...result, code: 'work_deadline_exceeded' };
     if (result?.ok === false && result?.budgetExceededInLoop) return { ...result, code: 'budget_wait', budgetExhausted: true };
     if (result?.ok === false && result?.costExceeded === true) return { ...result, code: 'budget_wait', budgetExhausted: true };
-    return result;
+    return result && typeof result === 'object' ? { ...result, _budgetRecordedByLoop: true } : result;
   }
 
   async _tick(trigger, now) {
@@ -300,32 +303,72 @@ export class WorkRunner {
       const finalized = this.ledger.finalizeRun(claimed.run.runId, { outcome: 'stopped', status: 'cancelled', finishedAt: this.now(), itemStatus: 'open', nextCheckAt: now + 60000, consecutiveFailures: claimed.item.consecutiveFailures, errorCode: 'stopped', errorMessage: '急停，未唤醒模型' });
       return { ok: true, ran: false, stopped: true, itemId: claimed.item.id, runId: claimed.run.runId, itemStatus: finalized.item.status };
     }
+    const generation = this._tickGeneration; const roleId = this._roleId(); let reserved = false;
+    if (this.budget) {
+      const rb = await this.budget.reserve({ roleId, kind: 'work', runId: claimed.run.runId, now, meta: { projectId: claimed.item.id, trigger, roleId } });
+      const deny = rb?.reason || 'budget_wait';
+      if (!rb?.ok || generation !== this.generation) {
+        if (rb?.ok) { try { await this.budget.settle({ roleId, runId: claimed.run.runId, status: 'released', requests: 0, costCny: 0, now: this.now() }); } catch {} }
+        const nextCheckAt = Math.max(now + 60000, Number(rb?.until) || 0);
+        let finalized = null;
+        try { finalized = this.ledger.finalizeRun(claimed.run.runId, { outcome: rb?.ok ? 'stale_generation' : 'budget_denied', status: 'cancelled', finishedAt: this.now(), itemStatus: 'open', nextCheckAt, consecutiveFailures: claimed.item.consecutiveFailures, errorCode: rb?.ok ? 'stale_generation' : deny, errorMessage: String(rb?.detail || deny).slice(0, 300) }); } catch {}
+        return { ok: !rb?.ok, ran: false, reason: rb?.ok ? 'stale_generation' : deny, detail: rb?.detail || '', itemId: claimed.item.id, runId: claimed.run.runId, itemStatus: finalized?.item?.status || claimed.item.status, nextCheckAt, budgetDenied: Boolean(rb && !rb.ok) };
+      }
+      reserved = true;
+    }
     const run = this.ledger.beginExecution(claimed.run.runId, now);
     let result;
     try {
       const executor = this._executor || ((i, r) => this._executeDefault(i, r));
       result = await executor(claimed.item, run, this);
     } catch (err) { result = { ok: false, code: err.code || 'worker_exception', error: safeWorkErrorText(err), retryable: !NON_RETRYABLE.test(String(err.code || '')) }; }
-    let final;
-    try { final = await this._settle(claimed.item, run, result, this.now()); }
-    catch (err) {
-      this.logger?.warn?.('work', 'settle.failed', { runId: run.runId, error: safeWorkErrorText(err) });
-      try { final = this.ledger.finalizeRun(run.runId, { ...this._metrics(result, run), outcome: 'settle_failed', status: 'finished', finishedAt: this.now(), itemStatus: 'waiting_owner', consecutiveFailures: claimed.item.consecutiveFailures, errorCode: 'settle_failed', errorMessage: safeWorkErrorText(err), lastError: 'settle_failed', summary: '运行后结算失败，需要主人核对。' }); } catch { final = null; }
+    const observed = this._metrics(result, run);
+    if (reserved && !result?._budgetRecordedByLoop && observed.modelRounds > 0) { try { await this.budget.recordRequest({ roleId, runId: run.runId, requests: observed.modelRounds, costCny: observed.costCny, model: String(this.getConfig()?.model?.model || ''), now: this.now() }); } catch {} }
+    if (generation !== this.generation) result = { ok: false, code: 'stale_generation', error: '运行期间主循环已切换，旧代结果不得推进工作项', retryable: true, modelRounds: observed.modelRounds, costCny: observed.costCny, toolCalls: observed.toolCalls };
+    let final = null; let budgetStatus = 'unknown'; let budgetError = '';
+    try {
+      try { final = await this._settle(claimed.item, run, result, this.now()); }
+      catch (err) {
+        this.logger?.warn?.('work', 'settle.failed', { runId: run.runId, error: safeWorkErrorText(err) });
+        try { final = this.ledger.finalizeRun(run.runId, { ...observed, outcome: 'settle_failed', status: 'finished', finishedAt: this.now(), itemStatus: 'waiting_owner', consecutiveFailures: claimed.item.consecutiveFailures, errorCode: 'settle_failed', errorMessage: safeWorkErrorText(err), lastError: 'settle_failed', summary: '运行后结算失败，需要主人核对。' }); } catch { final = null; }
+      }
+      budgetStatus = final ? 'settled' : 'unknown'; budgetError = final?.run?.errorCode || (final ? '' : 'settle_failed');
+      if (!final) return { ok: false, ran: true, itemId: claimed.item.id, runId: run.runId, outcome: 'settle_failed' };
+      return { ok: true, ran: true, itemId: claimed.item.id, runId: run.runId, outcome: final.run.outcome, itemStatus: final.item.status, costCny: final.run.costCny, errorCode: final.run.errorCode };
+    } finally {
+      if (reserved) {
+        const upstreamOk = (final && !['stopped', 'budget_wait', 'stale_generation', 'runtime_blocked'].includes(final.run?.outcome))
+          ? (result?.ok === true)
+          : null;
+        try {
+          await this.budget.settle({
+            roleId,
+            runId: run.runId,
+            status: budgetStatus,
+            requests: Math.max(observed.modelRounds, Number(final?.run?.modelRounds) || 0),
+            costCny: Math.max(observed.costCny, Number(final?.run?.costCny) || 0),
+            now: this.now(),
+            errorCode: result?.code || budgetError,
+            upstreamOk,
+          });
+        } catch {}
+      }
     }
-    if (!final) return { ok: false, ran: true, itemId: claimed.item.id, runId: run.runId, outcome: 'settle_failed' };
-    return { ok: true, ran: true, itemId: claimed.item.id, runId: run.runId, outcome: final.run.outcome, itemStatus: final.item.status, costCny: final.run.costCny, errorCode: final.run.errorCode };
   }
 
   tick(options = {}) {
     if (this._active) return Promise.resolve({ ok: true, busy: true, ran: false, reason: 'already_running' });
     this._active = true;
+    this._tickGeneration = this.generation;
     const now = Number.isFinite(Number(options.now)) ? Number(options.now) : this.now();
     const trigger = oneLine(options.trigger || 'due', 40) || 'due';
     const promise = (async () => {
       try {
         const cfg = this.getConfig();
         if (cfg.work?.enabled !== true) return { ok: true, disabled: true, ran: false };
+        const generation = this._tickGeneration;
         const summary = await this._tick(trigger, now);
+        if (generation !== this.generation) return { ok: false, ran: false, reason: 'stale_generation' };
         this.lastTickSummary = summary;
         return summary;
       } catch (err) {
@@ -342,12 +385,15 @@ export class WorkRunner {
   // M3 只启动一个由配置显式开启的到期检查定时器；不主动联系任何人。
   start() {
     if (this.timer) return;
+    this.generation += 1;
+    const generation = this.generation;
     const ms = Math.max(1000, Number(this.getConfig().work?.tickIntervalMs) || 15000);
-    this.timer = setInterval(() => { this.tick({ trigger: 'timer' }).catch(() => {}); }, ms);
+    this.timer = setInterval(() => { if (generation !== this.generation) return; this.tick({ trigger: 'timer' }).catch(() => {}); }, ms);
     this.timer.unref?.();
   }
 
   stop() {
+    this.generation += 1;
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
   }

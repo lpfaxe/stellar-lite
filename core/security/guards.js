@@ -3,7 +3,7 @@ import path from 'node:path';
 
 export const FILE_READ_DENY_RE = /^(?:\.credentials.*|credentials\.json|owner-credentials\.json|panel-token.*|panel-sessions\.json|panel-login-codes\.json|panel-auth-guard\.json|cloudflare-tunnel-token\.txt|console-token|config\.json|bili\.config\.json|bili-credentials\.json|snowluma-webui\.pass|secrets\.json|maint-handoff\.json|password|known_hosts(?:\.json)?|settings\.json|sessions\.json|social-v2\.json|.*\.db(?:-wal|-shm|-journal)?|.*\.sqlite.*|.*\.pem|.*\.key|.*\.ppk|id_rsa.*|id_ed25519.*|\.env.*|.*\.env|(?:.*__)?(?:config\.json|panel-token[^/\\]*|console-token|bili-credentials\.json|snowluma-webui\.pass|credentials\.json|owner-credentials\.json|secrets\.json|remote-allow\.json)(?:\.[^/\\]+)?)$/i;
 
-export const SECRET_TEXT_RE = /(sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|SESSDATA=[A-Za-z0-9%,._-]{10,}|bili_jct=[A-Za-z0-9]{10,})/i;
+export const SECRET_TEXT_RE = /(sk-[A-Za-z0-9_-]{16,}|Bearer\s+[A-Za-z0-9._-]{16,}|fbo_[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{30,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|SESSDATA=[A-Za-z0-9%,._-]{10,}|bili_jct=[A-Za-z0-9]{10,})/i;
 
 export function findIdentityLeaks(text, { ids = [] } = {}) {
   const raw = String(text ?? '');

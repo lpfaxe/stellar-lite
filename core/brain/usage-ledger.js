@@ -66,7 +66,7 @@ export class UsageLedger {
     return [...new Set([prevMonth, curMonth, this.file])];
   }
 
-  record({ sessionKey = 'unknown', category = 'other', peerId = '', model = 'dsv4.1', usage = {}, at = Date.now(), ownerChat = false } = {}) {
+  record({ spendKind = '', sessionKey = 'unknown', category = 'other', peerId = '', model = 'dsv4.1', usage = {}, at = Date.now(), ownerChat = false } = {}) {
     const buckets = openaiUsageToBuckets(usage);
     const { rates, cost } = priceUsage(buckets, { model, at });
     const entry = {
@@ -75,6 +75,7 @@ export class UsageLedger {
       hour: new Date(at).getHours(),
       sessionKey,
       category,
+      ...(spendKind ? { spendKind } : {}),
       peerId: String(peerId || ''),
       ownerChat: ownerChat === true,
       model,
@@ -97,15 +98,15 @@ export class UsageLedger {
       const s = this._summaryCache.summary;
       const c = Number(entry.costCny) || 0;
       const cat = s.byCategory[entry.category] !== undefined ? entry.category : 'other';
-      s.totalCostCny = Number((s.totalCostCny + c).toFixed(4));
+      s.totalCostCny = Number((s.totalCostCny + c).toFixed(6));
       s.totalTokens += entry.tokens;
       s.byCategory[cat] = (s.byCategory[cat] || 0) + c;
       s.bySession[entry.sessionKey] = (s.bySession[entry.sessionKey] || 0) + c;
       if (entry.peerId) s.byPeer[entry.peerId] = (s.byPeer[entry.peerId] || 0) + c;
       if (entry.ownerChat) {
-        s.ownerChatCostCny = Number((s.ownerChatCostCny + c).toFixed(4));
+        s.ownerChatCostCny = Number((s.ownerChatCostCny + c).toFixed(6));
       } else {
-        s.limitedCostCny = Number((s.limitedCostCny + c).toFixed(4));
+        s.limitedCostCny = Number((s.limitedCostCny + c).toFixed(6));
         s.limitedByCategory[cat] = (s.limitedByCategory[cat] || 0) + c;
         if (entry.peerId) s.limitedByPeer[entry.peerId] = (s.limitedByPeer[entry.peerId] || 0) + c;
       }
@@ -215,9 +216,9 @@ export class UsageLedger {
 
     const summary = {
       day: today,
-      totalCostCny: Number(totalCost.toFixed(4)),
-      ownerChatCostCny: Number(ownerChatCost.toFixed(4)),
-      limitedCostCny: Number(limitedCost.toFixed(4)),
+      totalCostCny: Number(totalCost.toFixed(6)),
+      ownerChatCostCny: Number(ownerChatCost.toFixed(6)),
+      limitedCostCny: Number(limitedCost.toFixed(6)),
       dailyLimitCny: dailyLimit,
       ratio: dailyLimit > 0 ? limitedCost / dailyLimit : 0,
       totalTokens,
@@ -237,8 +238,8 @@ export class UsageLedger {
     return summary;
   }
 
-  checkBudget(category = 'other', peerId = '', { ownerChat = false } = {}) {
-    const sum = this.todaySummary();
+  checkBudget(category = 'other', peerId = '', { ownerChat = false, now = Date.now() } = {}) {
+    const sum = this.todaySummary(now);
     if (ownerChat === true) {
       return { allowed: true, exempt: true, summary: sum };
     }
@@ -260,5 +261,67 @@ export class UsageLedger {
       return { allowed: false, reason: `非主人单人每日聊天预算（¥${nonAdminCap}）已用尽`, silent: true };
     }
     return { allowed: true, summary: sum };
+  }
+
+  recentCacheSummary(days = 7, now = Date.now()) {
+    const spanDays = Math.max(1, Math.min(31, Number(days) || 7));
+    const cutoff = now - spanDays * 86_400_000;
+    const rows = this.readAll(now).filter((r) => Number(r?.at) >= cutoff);
+    let totalCostCny = 0;
+    let totalTokens = 0;
+    let cacheHit = 0;
+    let cacheMiss = 0;
+    let output = 0;
+    const sessionMap = new Map();
+
+    for (const r of rows) {
+      const c = Number(r.costCny) || 0;
+      const t = Number(r.tokens) || 0;
+      const hit = Number(r.buckets?.cacheHit) || 0;
+      const miss = Number(r.buckets?.cacheMiss) || 0;
+      const out = Number(r.buckets?.output) || 0;
+      totalCostCny += c;
+      totalTokens += t;
+      cacheHit += hit;
+      cacheMiss += miss;
+      output += out;
+
+      const sk = String(r.sessionKey || 'unknown');
+      let s = sessionMap.get(sk);
+      if (!s) {
+        s = { sessionKey: sk, calls: 0, costCny: 0, cacheHit: 0, cacheMiss: 0, output: 0 };
+        sessionMap.set(sk, s);
+      }
+      s.calls += 1;
+      s.costCny += c;
+      s.cacheHit += hit;
+      s.cacheMiss += miss;
+      s.output += out;
+    }
+
+    const totalIn = cacheHit + cacheMiss;
+    const topSessions = [...sessionMap.values()]
+      .map((s) => {
+        const sIn = s.cacheHit + s.cacheMiss;
+        return {
+          ...s,
+          costCny: Number(s.costCny.toFixed(4)),
+          cacheHitRate: sIn > 0 ? Number((s.cacheHit / sIn).toFixed(4)) : 0,
+        };
+      })
+      .sort((a, b) => b.costCny - a.costCny || b.calls - a.calls)
+      .slice(0, 10);
+
+    return {
+      days: spanDays,
+      calls: rows.length,
+      costCny: Number(totalCostCny.toFixed(4)),
+      totalTokens,
+      cacheHit,
+      cacheMiss,
+      output,
+      cacheHitRate: totalIn > 0 ? Number((cacheHit / totalIn).toFixed(4)) : 0,
+      topSessions,
+    };
   }
 }

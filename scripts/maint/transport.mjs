@@ -19,7 +19,7 @@ const CONNECT_TIMEOUT_MS = 20_000;
 
 export function parseTarget(sshTarget, { username = '', port = 22 } = {}) {
   const raw = String(sshTarget || '').trim();
-  if (!raw) throw codedError('maint.no-target', '没有配置服务器地址', 'config.json → memory.remoteMaintenance.sshTarget = "root@1.2.3.4"');
+  if (!raw) throw codedError('maint.no-target', '没有配置服务器地址', 'config.json → memory.remoteMaintenance.sshTarget = "root@192.0.2.10"');
   const at = raw.lastIndexOf('@');
   const hostPart = at >= 0 ? raw.slice(at + 1) : raw;
   const user = at >= 0 ? raw.slice(0, at) : (username || 'root');

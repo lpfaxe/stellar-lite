@@ -1,7 +1,7 @@
 import { api } from '../api.js';
 import { confirmDialog, esc, toast } from '../ui.js';
 
-export async function renderConnect(host, { refreshStatusBar, openPage, setDevMode }) {
+export async function renderConnect(host, { refreshStatusBar, openPage, setDevMode, getIdentity }) {
   const [status, caps, qqLogin, bili, toolsRes] = await Promise.all([
     api.get('/api/status'),
     api.get('/api/capabilities'),
@@ -9,6 +9,7 @@ export async function renderConnect(host, { refreshStatusBar, openPage, setDevMo
     api.get('/api/bili/summary'),
     api.get('/api/brain/tools').catch(() => ({ categories: [], totalTools: 0, frequentCount: 0 })),
   ]);
+  const selfName = status.instance?.selfName || getIdentity?.()?.selfName || 'AI';
 
   const ql = qqLogin.login || {};
   const qws = qqLogin.ws || {};
@@ -30,7 +31,7 @@ export async function renderConnect(host, { refreshStatusBar, openPage, setDevMo
           <h3>QQ 账号</h3>
           <span class="pill ${ql.loggedIn && qws.connected ? 'ok' : (qcfg.snowlumaEnabled ? 'warn' : '')}"><i></i>${ql.loggedIn && qws.connected ? '在线' : (qcfg.snowlumaEnabled ? '待连接' : '未启用')}</span>
         </div>
-        <p class="muted">${ql.uin ? `${esc(ql.nickname || 'Cetus')}（${esc(ql.uin)}）` : '暂未检测到登录'}</p>
+        <p class="muted">${ql.uin ? `${esc(ql.nickname || selfName)}（${esc(ql.uin)}）` : '暂未检测到登录'}</p>
         <p class="muted">HTTP ${ql.online ? '通' : '断'} · WebSocket ${qws.connected ? '已连' : '断开'}</p>
         <div class="row" style="margin-top:auto">
           <button id="ucRefreshQq" class="btn ghost sm" type="button">刷新状态</button>
@@ -87,7 +88,7 @@ export async function renderConnect(host, { refreshStatusBar, openPage, setDevMo
     <section class="card">
       <div class="card-head">
         <div>
-          <h3>Cetus 工具大类总览（共 ${esc(toolsRes.totalTools || 0)} 项 · 不设总数上限）</h3>
+          <h3>${esc(selfName)} 工具大类总览（共 ${esc(toolsRes.totalTools || 0)} 项 · 不设总数上限）</h3>
           <small class="muted">常用 ${esc(toolsRes.frequentCount || 0)} 项固定在常用列直接调用；QQ 说说已归类到 QQ 工具大类下</small>
         </div>
         <button id="ucGoDevTools" class="btn ghost sm" type="button">在开发者面板管理</button>

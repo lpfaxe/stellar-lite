@@ -1,5 +1,7 @@
-import { ownerIdForKey, formatTopicForModel } from '../../core/memory/memory-db.js';
-import { formatCompactSummaryPack } from '../../core/memory/retrieval-v2.js';
+import { createHash } from 'node:crypto';
+import { ownerIdForKey, formatTopicForModel, suppressInvalidatedRecall } from '../../core/memory/memory-db.js';
+import { formatCompactSummaryPack,extractTimeWindow } from '../../core/memory/retrieval-v2.js';
+import {explicitArchiveRequest,cutoff,zonedDay,hotScene,sceneVisible} from '../../core/memory/memory-access.js';
 
 function isAllowedForNonOwner(item) {
   return item && String(item.privacy || 'normal') === 'normal';
@@ -14,6 +16,27 @@ export function createMemoryTool({ memoryService, getConfig, inboxStore = null }
     // 自主时间（没有对话对象）里，她能读自己所有对话话题；写入、晋升与 facts 的 privacy 过滤一律不变。
     const freeSelfScope = Boolean(ctx.autonomySelf) && !String(ctx.conversationKey || '').trim();
     const oid = isOwnerScope ? String(args.ownerId || sessionOid) : sessionOid;
+    const allowArchive=Boolean(ctx.requestMessageId&&ctx.archiveRequest&&explicitArchiveRequest(ctx.archiveRequest)&&!ctx.autonomySelf&&!ctx.inboxTriage&&!ctx.workRunId&&!ctx.executionSource);
+    const access={ownerId:freeSelfScope?'self':sessionOid,conversationKey:String(ctx.conversationKey||''),solo:true,allowArchive};
+    const hotAccess={...access,allowArchive:false};
+    if(act==='archive_search'){
+      if(!allowArchive)return {ok:false,code:'explicit_archive_request_required'};
+      let from=String(args.from||''),to=String(args.to||'');const timezone=String(args.timezone||Intl.DateTimeFormat().resolvedOptions().timeZone);
+      let w;try{w=extractTimeWindow(String(ctx.archiveRequest),Date.now(),timezone);}catch{return {ok:false,code:'invalid_timezone'};}
+      if(!w.hasTime&&/\d{4}(?:年|[-/])\s*\d{1,2}(?:月|[-/])\d{1,2}/.test(String(ctx.archiveRequest)))return {ok:false,code:'invalid_date'};
+      if(w.hasTime){if(from&&from<w.startDay||to&&to>w.endDay)return {ok:false,code:'date_range_mismatch',from:w.startDay,to:w.endDay};from=from||w.startDay;to=to||w.endDay;}
+      if(!from||!to)return {ok:false,code:'date_range_required',message:'请明确起止日期'};
+      if(['bili','qzone'].includes(String(args.source||''))){if(!isOwnerScope||ctx.conversationKey!=='private:'+String(cfg.ownerQQ||''))return {ok:false,code:'forbidden'};return memoryService.archiveZone({source:args.source,from,to,timezone,query:String(args.query||''),limit:args.limit,cursor:args.cursor});}
+      return memoryService.archiveSearch({...access,from,to,timezone,query:String(args.query||''),limit:args.limit,cursor:args.cursor});
+    }
+    if(act==='archive_read'){
+      if(!allowArchive)return {ok:false,code:'explicit_archive_request_required'};
+      return memoryService.archiveReadMessage({...access,recordId:args.recordId,recordKind:args.recordKind,offset:args.offset,maxChars:args.maxChars});
+    }
+    if(act==='archive_inbox'){
+      if(!allowArchive||!isOwnerScope||ctx.conversationKey!==('private:'+String(cfg.ownerQQ||'')))return {ok:false,code:'explicit_archive_request_required'};
+      return inboxStore?.readArchiveDay?.({day:String(args.date||args.from||''),ownerAuthorized:true,audience:'owner',conversationKey:ctx.conversationKey,limit:args.limit,offset:args.offset})||{ok:false,code:'inbox_unavailable'};
+    }
 
     if (act === 'regions') {
       return { regions: memoryService.regionStats() };
@@ -26,7 +49,7 @@ export function createMemoryTool({ memoryService, getConfig, inboxStore = null }
         ownerId: freeSelfScope || (isOwnerScope && args.ownerId === '') ? '' : oid,
         regionId,
         days: Number(args.days) || 14,
-        limit: Number(args.limit) || 20,
+        limit:Number(args.limit)||20,access:hotAccess,
       });
       const rawPages = memoryService.listPages({
         regionId,
@@ -34,7 +57,7 @@ export function createMemoryTool({ memoryService, getConfig, inboxStore = null }
         ownerId: subjectId || freeSelfScope ? '' : oid,
         limit: 10,
       });
-      const pages = isOwnerScope ? rawPages : rawPages.filter(isAllowedForNonOwner);
+      const pages=rawPages.filter(p=>memoryService.pageAccess(p,hotAccess));
       return {
         ownerId: oid,
         stats: memoryService.stats(),
@@ -47,10 +70,10 @@ export function createMemoryTool({ memoryService, getConfig, inboxStore = null }
     if (act === 'search') {
       const q = String(args.query || args.q || '').trim();
       if (!q) throw new Error('memory search 需要 query');
-      const scope = isOwnerScope ? (args.scope || 'owner') : (freeSelfScope ? 'all' : 'current');
+      const scope=isOwnerScope&&args.scope==='all'?'all':'current';
       const limit = Math.max(1, Math.min(12, Number(args.limit) || 6));
-      const audience = (scope === 'owner' || scope === 'all') ? 'owner' : 'group';
-      const searchOid = freeSelfScope ? '' : oid;
+      const audience=isOwnerScope?'owner':'group';
+      const searchOid=access.ownerId;
       const dt = memoryService.dualTrackSearch({
         ownerId: searchOid,
         query: q,
@@ -61,10 +84,11 @@ export function createMemoryTool({ memoryService, getConfig, inboxStore = null }
         includeSuperseded: Boolean(args.includeSuperseded && isOwnerScope),
       });
       const base = memoryService.search({
-        ownerId: searchOid,
+        ownerId:searchOid,factOwnerId:isOwnerScope&&args.ownerId?oid:'',
         q,
-        scope,
+        scope:isOwnerScope?(scope==='all'?'all':'owner'):'current',
         ownerQQ: String(cfg.ownerQQ || ''),
+        crossSubjectFacts: isOwnerScope && args.scope==='all' && !args.ownerId,
         limit,
         includeSuperseded: Boolean(args.includeSuperseded && isOwnerScope),
       });
@@ -87,7 +111,7 @@ export function createMemoryTool({ memoryService, getConfig, inboxStore = null }
         summary: s.summary,
         score: Number((s.finalScore || 0).toFixed(3)),
       }));
-      const facts = isOwnerScope ? base.facts : (base.facts || []).filter((f) => String(f?.privacy || 'normal') === 'normal');
+      const facts = (base.facts||[]).filter(f=>f.privacy==='normal'||(isOwnerScope && String(f.ownerId)===String(cfg.ownerQQ||sessionOid)));
       return {
         topics: compactTopics,
         facts,
@@ -95,7 +119,8 @@ export function createMemoryTool({ memoryService, getConfig, inboxStore = null }
         scenes,
         zones: dt.zones,
         timeWindow: dt.timeWindow,
-        compactSummary: formatCompactSummaryPack(dt, { maxChars: 340 }),
+        compactSummary:formatCompactSummaryPack(dt,{maxChars:340}),
+        ...(base.claimNotice ? { claimNotice: base.claimNotice } : {}),
       };
     }
 
@@ -110,15 +135,11 @@ export function createMemoryTool({ memoryService, getConfig, inboxStore = null }
           const topic = memoryService.readTopic(tid, {
             full: Boolean(args.full),
             maxChars: perCap,
-            query: String(args.query || args.q || '').trim(),
+            query:String(args.query||args.q||'').trim(),access,afterSeq:args.afterSeq,offsetChars:args.offsetChars,
           });
           if (!topic) {
             items.push({ topicId: tid, found: false });
             continue;
-          }
-          const topicOwnerId = String(topic.topic?.owner_id ?? topic.owner_id ?? '');
-          if (!isOwnerScope && !freeSelfScope && topicOwnerId !== String(sessionOid)) {
-            throw new Error('无权在非主人会话读取其他人的记忆话题');
           }
           items.push({ topicId: tid, found: true, text: topic.formatted || formatTopicForModel(topic, { maxChars: perCap }) });
         }
@@ -134,14 +155,10 @@ export function createMemoryTool({ memoryService, getConfig, inboxStore = null }
       const topic = memoryService.readTopic(topicId, {
         full: Boolean(args.full),
         maxChars: Math.min(4000, Number(args.maxChars) || 1800),
-        query: String(args.query || args.q || '').trim(),
+        query:String(args.query||args.q||'').trim(),access,afterSeq:args.afterSeq,offsetChars:args.offsetChars,
       });
       if (!topic) return { found: false, topicId };
-      const topicOwnerId = String(topic.topic?.owner_id ?? topic.owner_id ?? '');
-      if (!isOwnerScope && !freeSelfScope && topicOwnerId !== String(sessionOid)) {
-        throw new Error('无权在非主人会话读取其他人的记忆话题');
-      }
-      return { found: true, text: topic.formatted || formatTopicForModel(topic) };
+      return {found:true,text:topic.formatted||formatTopicForModel(topic),continuation:topic.continuation||null};
     }
 
     if (act === 'suppress') {
@@ -175,17 +192,14 @@ export function createMemoryTool({ memoryService, getConfig, inboxStore = null }
         ownerId: isOwnerScope ? String(args.ownerId || '') : oid,
         limit: Number(args.limit) || 20,
       });
-      return { pages: isOwnerScope ? rows : rows.filter(isAllowedForNonOwner) };
+      return {pages:rows.filter(p=>memoryService.pageAccess(p,hotAccess))};
     }
 
     if (act === 'read_page') {
       const pageId = String(args.pageId || args.id || '').trim();
       if (!pageId) throw new Error('read_page 需要 pageId');
       const page = memoryService.readPage(pageId, { maxChars: Number(args.maxChars) || 2400 });
-      if (!page) return { found: false, pageId };
-      if (!isOwnerScope && !isAllowedForNonOwner(page)) {
-        throw new Error('无权在非主人会话读取非公开记忆页');
-      }
+      if(!page||!memoryService.pageAccess(page,access))return {found:false,pageId};
       return { found: true, page, text: page.formatted };
     }
 
@@ -218,17 +232,14 @@ export function createMemoryTool({ memoryService, getConfig, inboxStore = null }
         q: String(args.query || args.q || ''),
         limit: Number(args.limit) || 20,
       });
-      return { scenes: isOwnerScope ? rows : rows.filter(isAllowedForNonOwner) };
+      return {scenes:rows.filter(row=>hotScene(row)&&sceneVisible(memoryService.db(),row,hotAccess)).map(row=>({id:row.id,title:row.title,kind:row.kind,cues:row.cues,summary:row.summary,privacy:row.privacy}))};
     }
 
     if (act === 'read_scene') {
       const sceneId = String(args.sceneId || args.id || '').trim();
       if (!sceneId) throw new Error('read_scene 需要 sceneId');
-      const scene = memoryService.readScene(sceneId, { maxChars: Number(args.maxChars) || 800, touch: true });
+      const scene = memoryService.readScene(sceneId,{maxChars:Number(args.maxChars)||800,touch:true,access});
       if (!scene) return { found: false, sceneId };
-      if (!isOwnerScope && !isAllowedForNonOwner(scene)) {
-        throw new Error('无权在非主人会话读取非公开情景记忆');
-      }
       return { found: true, scene, text: scene.formatted };
     }
 
@@ -255,29 +266,57 @@ export function createMemoryTool({ memoryService, getConfig, inboxStore = null }
     }
 
     if (act === 'facts_list') {
-      const rows = memoryService.listFacts({ ownerId: oid, limit: Number(args.limit) || 30 });
+      const own = isOwnerScope && oid===String(cfg.ownerQQ||sessionOid);
+      const rows = (memoryService.availableFacts||memoryService.listFacts).call(memoryService,{ ownerId: oid, privacy: own?'':'normal', limit: Number(args.limit) || 30 });
       return {
         ownerId: oid,
-        facts: isOwnerScope ? rows : rows.filter((f) => f.privacy === 'normal'),
+        facts: rows.filter(f=>f.privacy==='normal'||(isOwnerScope && String(f.ownerId)===String(cfg.ownerQQ||sessionOid))),
       };
     }
 
-    if (act === 'fact_save') {
+    if(act==='fact_save'){
+      if(oid!==sessionOid)return {ok:false,code:'subject_mismatch'};
+      if(ctx.claimSource?.trusted&&isOwnerScope&&oid===sessionOid){
+        return executeMemory({...args,action:'claim_save',relation:args.targetId?'corrected':'new',evidence:ctx.claimSource.text},ctx);
+      }
+      return memoryService.saveFact({ownerId:oid,kind:args.kind||'note',label:args.label||'记录',text:String(args.text||'').slice(0,120),privacy:'private',source:'unverified_tool'});
+    }
+
+    if (act === 'claim_save') {
+      const source = ctx.claimSource;
+      if (!isOwnerScope || !source || !source.trusted || oid!==sessionOid || (cfg.ownerQQ && String(cfg.ownerQQ)!==oid) || source.conversationKey!==ctx.conversationKey || (source.roleKey && source.roleKey!==String(cfg.characterId||''))) {
+        return { ok: false, code: 'untrusted_source', message: '只有主人本人当前私聊里的原话才能新增、更正或取消记忆；回顾摘要、工具结果和后台事件不算证据。' };
+      }
+      if(ctx.autoCorrection)return ctx.autoCorrection;
+      const flat = (s) => String(s || '').normalize('NFKC').replace(/\s+/g, ' ').trim();
+      const evidence = flat(args.evidence).slice(0, 280);
+      if (evidence.length < 2 || !flat(source.text).includes(evidence)) {
+        return { ok: false, code: 'evidence_not_in_message', message: 'evidence 必须逐字摘自主人当前这条消息（不要引用旧摘要、工具结果或自己编的话）。' };
+      }
       const privacy = ['normal', 'private', 'secret'].includes(args.privacy) ? args.privacy : 'private';
-      if (privacy === 'secret' && !isOwnerScope) throw new Error('只有主人私聊会话可写入 secret 事实');
-      return memoryService.saveFact({
-        ownerId: oid,
-        kind: args.kind || 'note',
-        label: args.label || '记录',
-        text: String(args.text || '').slice(0, 120),
-        privacy,
-        weight: Number(args.weight) || 3,
-        source: 'tool',
+      if (privacy === 'secret' && !isOwnerScope) return { ok: false, code: 'forbidden' };
+      const relation = String(args.relation || (args.targetId != null ? 'corrected' : 'new')).trim().toLowerCase();
+      const hostKey = source.messageId ? 'source:'+createHash('sha256').update(JSON.stringify([source.roleKey,source.conversationKey,source.messageId,String(args.kind||'note'),String(args.label||''),Number(args.targetId??args.id??0),relation])).digest('hex') : '';
+      if(!['cancel','cancelled'].includes(relation)&&!evidence.includes(flat(args.text)))return {ok:false,code:'unsupported_value',message:'请逐字摘取当前证据中的事实值。'};
+      return memoryService.saveClaim({
+        ownerId: oid, kind: args.kind || 'note', label: args.label || '', text: String(args.text || '').slice(0, 200),
+        relation, targetId: args.targetId ?? args.id ?? 0, privacy, weight: Number(args.weight) || 3,
+        evidenceText: evidence, evidenceNote: String(args.note || '').slice(0, 200),
+        idempotencyKey: hostKey || String(args.idempotencyKey || '').trim().slice(0, 160) || undefined,
+        actor: 'owner', requireEvidence: true, source: 'owner_claim',
+        eventType: source.eventType, conversationKey: source.conversationKey, sessionKey: source.sessionKey,
+        sourceExcerpt:source.text,requestId:source.messageId,roleKey:source.roleKey,speakerId:source.speakerId,messageAt:source.messageAt,cacheMsgId:source.cacheMsgId,now:Date.now(),
       });
     }
 
+    if (act === 'claim_history') {
+      if(!isOwnerScope||(cfg.ownerQQ&&oid!==String(cfg.ownerQQ)))return {ok:false,code:'forbidden'};
+      if(!allowArchive)return {ok:false,code:'explicit_archive_request_required',message:'只有主人明确要求核对自己的历史更正链才读取。现行事实请使用 facts_list/search。'};
+      return memoryService.claimHistory({ ownerId: oid, claimId: Number(args.id || args.claimId || args.factId) || 0, limit: Number(args.limit) || 100 });
+    }
+
     if (act === 'fact_delete') {
-      if (!isOwnerScope) throw new Error('只有主人会话可删除重要事实');
+      if(!isOwnerScope||!ctx.requestMessageId||!ctx.claimSource?.trusted||!/(?:删除|删掉|忘掉|彻底清除).*(?:记忆|事实|记录|关于)|(?:记忆|事实|记录).*(?:删除|删掉|忘掉)/.test(String(ctx.claimSource.text||'')))return {ok:false,code:'explicit_delete_required'};
       return memoryService.deleteFact(args.id);
     }
 
@@ -314,13 +353,14 @@ export function createMemoryTool({ memoryService, getConfig, inboxStore = null }
     if (act === 'zone_notes') {
       return {
         zone: args.zone || 'bili',
-        notes: memoryService.listZoneNotes({ zone: args.zone || 'bili', q: args.q || '', limit: Number(args.limit) || 12 }),
+        notes:memoryService.listZoneNotes({zone:args.zone||'bili',q:args.q||'',limit:Number(args.limit)||12}).filter(z=>z.day_key>=zonedDay(cutoff())),
       };
     }
 
     if (act === 'inbox') {
       if (!inboxStore) return { ok: false, error: '收件箱未装配' };
       const day = String(args.date || '').trim() || undefined;
+      if(day&&day<zonedDay(Date.now()-30*86400000))return {ok:false,code:'use_archive_inbox'};
       const source = String(args.source || '').trim().toLowerCase();
       const status = String(args.status || '').trim().toLowerCase();
       const notifyOwner = String(args.notifyOwner || '').trim().toLowerCase();

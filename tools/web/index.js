@@ -11,7 +11,11 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { safeFetch, safePostJson } from '../../core/security/safe-fetch.js';
+import { safeFetch, safePostJson, safeFetchResource } from '../../core/security/safe-fetch.js';
+import { WebDocStore } from './store.js';
+import { fetchAndExtractPage } from './reader.js';
+import { crawlSite } from './crawl.js';
+import { resolveShareCardInput, isShareCardRef, shareCardRoleKey } from '../../core/qq/share-card-registry.js';
 
 function decodeEntities(text) {
   return String(text || '')
@@ -278,20 +282,155 @@ function cacheSet(key, value) {
   searchCache.set(key, { at: Date.now(), value });
 }
 
-export function createWebTool({ getConfig = null } = {}) {
-  return async function executeWeb(args = {}) {
+function intInRange(value, fallback, min, max) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.trunc(n)));
+}
+
+function isHighSurrogate(code) { return code >= 0xd800 && code <= 0xdbff; }
+function isLowSurrogate(code) { return code >= 0xdc00 && code <= 0xdfff; }
+
+function splitPage(text, rawOffset, maxChars) {
+  let start = Number.isFinite(Number(rawOffset)) ? Math.max(0, Math.min(text.length, Math.trunc(Number(rawOffset)))) : 0;
+  if (start > 0 && start < text.length && isLowSurrogate(text.charCodeAt(start)) && isHighSurrogate(text.charCodeAt(start - 1))) start -= 1;
+  let end = Math.min(text.length, start + maxChars);
+  if (end < text.length && end > start && isLowSurrogate(text.charCodeAt(end)) && isHighSurrogate(text.charCodeAt(end - 1))) {
+    end -= 1;
+    if (end === start) end = Math.min(text.length, start + 2);
+  }
+  const nextOffset = end < text.length ? end : null;
+  return { text: text.slice(start, end), offset: start, nextOffset, truncated: nextOffset !== null, remainingChars: Math.max(0, text.length - end) };
+}
+
+function storedDocView(doc, action, rawOffset, maxChars) {
+  const fullText = String(doc.text || '');
+  const chunk = splitPage(fullText, rawOffset, maxChars);
+  const out = {
+    ok: true, action, docId: doc.id, kind: doc.kind || 'page',
+    url: doc.url, requestedUrl: doc.requestedUrl || doc.url, statusCode: doc.statusCode ?? null,
+    contentType: doc.contentType || '', charset: doc.charset || '', encoding: doc.encoding || 'identity',
+    title: doc.title || '', byline: doc.byline || '', siteName: doc.siteName || '', publishedAt: doc.publishedAt || '', lang: doc.lang || '',
+    source: doc.source || '', mode: doc.mode || '', ...(doc.extraction ? { extraction: doc.extraction } : {}),
+    totalChars: fullText.length, offset: chunk.offset, nextOffset: chunk.nextOffset, truncated: chunk.truncated, remainingChars: chunk.remainingChars,
+    text: chunk.text, outline: doc.outline || [], links: doc.links || [], warnings: doc.warnings || [],
+  };
+  if (doc.kind === 'crawl') {
+    out.pages = doc.pages || []; out.attempted = doc.attempted ?? 0; out.succeeded = doc.succeeded ?? 0; out.failed = doc.failed ?? 0;
+    out.stoppedReason = doc.stoppedReason || ''; out.limitReached = !!doc.limitReached;
+  }
+  return out;
+}
+
+/** 仅在内存里擦除带签名参数的原 URL/敏感参数；fail/error 路径还会整体隐藏 URL，成功正文只定点脱敏。 */
+function shareCardRedactionVariants(raw) {
+  const set = new Set();
+  const add = (v) => { const s = String(v || ''); if (s) set.add(s); };
+  const s = String(raw || '');
+  add(s);
+  try { add(encodeURI(s)); add(encodeURIComponent(s)); add(decodeURIComponent(s)); } catch {}
+  try { add(new URL(s).toString()); } catch {}
+  return [...set].sort((a, b) => b.length - a.length);
+}
+function redactShareCardSecrets(text, variants = []) {
+  let out = String(text ?? '');
+  for (const v of variants) out = out.split(v).join('[分享卡片原链接已隐藏]');
+  out = out.replace(/((?:token|secret|ticket|session|signature|passkey|password|passwd|cookie|csrf|auth|sign|sig|access_key|api_key)\s*[=:]\s*)[^\s&"'<>]+/gi, '$1[已隐藏]');
+  return out;
+}
+function redactShareCardText(text, variants = []) {
+  return redactShareCardSecrets(text, variants).replace(/https?:\/\/[^\s"'<>]+/gi, '[链接已隐藏]');
+}
+function sanitizeShareCardValue(value, variants, broad = true, seen = new WeakSet()) {
+  if (typeof value === 'string') return broad ? redactShareCardText(value, variants) : redactShareCardSecrets(value, variants);
+  if (value == null || typeof value !== 'object') return value;
+  if (value instanceof Error) return broad ? redactShareCardText(value.message, variants) : redactShareCardSecrets(value.message, variants);
+  if (seen.has(value)) return null;
+  seen.add(value);
+  if (Array.isArray(value)) return value.map((v) => sanitizeShareCardValue(v, variants, broad, seen));
+  const out = {};
+  for (const [k, v] of Object.entries(value)) out[k] = sanitizeShareCardValue(v, variants, broad, seen);
+  return out;
+}
+
+export function createWebTool({ getConfig = null, paths = null, store = null, fetchResource = safeFetchResource, pageFetcher = null, fetchRobots = null, sleep = null, now = null } = {}) {
+  const docs = store || new WebDocStore({ dir: paths && paths.stateDir ? path.join(paths.stateDir, 'web-docs') : '' });
+  const fetchPage = (url, opts = {}) => pageFetcher ? pageFetcher(url, opts) : fetchAndExtractPage({ url, fetchResource, ...opts });
+  const robotsFetcher = fetchRobots || ((u, o) => fetchResource(u, o));
+  const pause = sleep || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+  const nowFn = now || Date.now;
+  return async function executeWeb(args = {}, ctx = {}) {
     const act = String(args.action || '').trim().toLowerCase();
     if (act === 'fetch') {
-      const url = String(args.url || '').trim();
+      let url = String(args.url || '').trim();
       if (!url) throw new Error('web fetch 需要 url');
-      const maxChars = Math.max(500, Math.min(30000, Number(args.maxChars) || 12000));
-      const res = await safeFetch(url, { maxChars: maxChars * 2, timeoutMs: 15000 });
-      return {
-        url: res.url,
-        statusCode: res.statusCode,
-        truncated: res.truncated,
-        text: stripHtml(res.body).slice(0, maxChars),
-      };
+      // QQ 分享卡片的临时引用只凭 ToolRegistry 透传的可信 ctx 解析；模型 args 不能自报会话。
+      let cardRef = null;
+      let redactionVariants = [];
+      if (isShareCardRef(url)) {
+        cardRef = resolveShareCardInput(url, { roleKey: shareCardRoleKey(paths, typeof getConfig === 'function' ? getConfig() : null), context: ctx });
+        url = cardRef.url;
+        redactionVariants = shareCardRedactionVariants(url);
+      }
+      const maxChars = intInRange(args.maxChars, 12000, 500, 30000);
+      const maxBytes = intInRange(args.maxBytes, 4 * 1024 * 1024, 64 * 1024, 16 * 1024 * 1024);
+      const mode = String(args.mode || 'main').trim().toLowerCase() === 'full' ? 'full' : 'main';
+      let res;
+      try {
+        res = await fetchPage(url, { mode, maxBytes, timeoutMs: 15000 });
+      } catch (err) {
+        if (!cardRef) throw err;
+        const detail = redactShareCardText(err?.message || String(err || ''), redactionVariants);
+        throw new Error('当前会话分享卡片引用读取失败：' + (detail || '网页读取器异常'));
+      }
+      if (!res || !res.ok) {
+        if (!cardRef) return { ok: false, action: 'fetch', ...(res || { code: 'empty_result', error: '网页抓取器未返回结果' }) };
+        if (!res || typeof res !== 'object') {
+          return { ok: false, action: 'fetch', code: 'fetch_failed', error: redactShareCardText(res || '网页抓取器未返回结果', redactionVariants) };
+        }
+        // 失败结果可能被 reader 回填 url/finalUrl/error/hint；对引用路径全部脱敏并禁止回显原链接。
+        return { ...sanitizeShareCardValue(res, redactionVariants), ok: false, action: 'fetch' };
+      }
+      // 成功正文保留普通网页内容；只擦除注册表原文/敏感参数本身，不把无关链接当错误隐藏。
+      const safeRes = cardRef ? sanitizeShareCardValue(res, redactionVariants, false) : res;
+      const safeDisplayUrl = cardRef ? (cardRef.card?.url || '分享卡片临时引用（原链接不落盘）') : null;
+      const saved = docs.save({
+        kind: 'page', url: safeDisplayUrl || safeRes.finalUrl || safeRes.url || url, requestedUrl: safeDisplayUrl || url, statusCode: safeRes.statusCode ?? null,
+        contentType: safeRes.contentType || '', charset: safeRes.charset || '', encoding: safeRes.encoding || 'identity',
+        title: safeRes.title || '', byline: safeRes.byline || '', siteName: safeRes.siteName || '', publishedAt: safeRes.publishedAt || '', lang: safeRes.lang || '',
+        source: safeRes.source || '', mode: safeRes.mode || mode, ...(safeRes.extraction ? { extraction: safeRes.extraction } : {}),
+        text: String(safeRes.text || ''), links: safeRes.links || [], outline: safeRes.outline || [], warnings: safeRes.warnings || [],
+      });
+      return storedDocView(saved, 'fetch', args.offset, maxChars);
+    }
+
+    if (act === 'read') {
+      const docId = String(args.docId || args.doc_id || '').trim();
+      if (!docId) throw new Error('web read 需要 docId');
+      const maxChars = intInRange(args.maxChars, 12000, 500, 30000);
+      const doc = docs.get(docId);
+      if (!doc) return { ok: false, action: 'read', docId, code: 'doc_not_found', error: '找不到该全文文档（可能已过期或已被清理）', hint: '请重新调用 web action="fetch" 或 action="crawl" 生成新的 docId，再读取全文分页。' };
+      return storedDocView(doc, 'read', args.offset, maxChars);
+    }
+
+    if (act === 'crawl') {
+      const url = String(args.url || '').trim();
+      if (!url) throw new Error('web crawl 需要 url');
+      const maxChars = intInRange(args.maxChars, 12000, 500, 30000);
+      const mode = String(args.mode || 'main').trim().toLowerCase() === 'full' ? 'full' : 'main';
+      const res = await crawlSite({
+        startUrl: url, maxPages: args.maxPages, maxDepth: args.maxDepth, delayMs: args.delayMs, maxTotalMs: args.maxTotalMs,
+        fetchPage: (u) => fetchPage(u, { mode, timeoutMs: 15000 }), fetchRobots: robotsFetcher, sleep: pause, now: nowFn,
+      });
+      if (!res || !res.ok) return { ok: false, action: 'crawl', ...(res || { code: 'crawl_failed', error: '整站抓取未返回结果', pages: [] }) };
+      const saved = docs.save({
+        kind: 'crawl', url: res.finalUrl || res.url || url, requestedUrl: url, statusCode: res.statusCode ?? null,
+        contentType: 'text/plain', charset: 'utf-8', encoding: 'identity', title: res.title || '', byline: '', siteName: res.siteName || '', publishedAt: '', lang: '',
+        source: 'crawl', mode: 'crawl', extraction: 'crawl', text: String(res.text || ''), links: [], outline: [], warnings: res.warnings || [],
+        pages: res.pages || [], attempted: res.attempted || 0, succeeded: res.succeeded || 0, failed: res.failed || 0,
+        stoppedReason: res.stoppedReason || '', limitReached: !!res.limitReached,
+      });
+      return storedDocView(saved, 'crawl', args.offset, maxChars);
     }
 
     if (act === 'search') {

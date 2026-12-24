@@ -3,6 +3,7 @@ import path from 'node:path';
 import { atomicWriteJson, atomicWriteText } from '../../core/config.js';
 import { safeFetch } from '../../core/security/safe-fetch.js';
 import { ensureBiliCookie, getWbiKeys, signWbiParams } from './api.js';
+import { BILI_CACHE_VERSION, biliSubtitleCachePaths, normalizeBiliCid } from './target-part.js';
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
@@ -112,32 +113,59 @@ export function searchSubtitleBody(body = [], { query = '', atSec = null, limit 
   return picked.map(({ center: _c, ...rest }) => rest);
 }
 
-export async function fetchAndCacheSubtitles({ bvid, aid, cid, cookieHeader = '', biliDir, preferLan = 'ai-zh' } = {}) {
+export async function fetchAndCacheSubtitles({ bvid, aid, cid, cookieHeader = '', biliDir, preferLan = 'ai-zh', role = '', cfg = null } = {}) {
   const subsDir = path.join(biliDir, 'subs');
-  const cacheFile = path.join(subsDir, `${bvid}.json`);
-  const srtFile = path.join(subsDir, `${bvid}.srt`);
-
-  if (fs.existsSync(cacheFile)) {
+  const cidKey = normalizeBiliCid(cid);
+  const legacyJson = path.join(subsDir, bvid + '.json');
+  const legacySrt = path.join(subsDir, bvid + '.srt');
+  const compatJson = cidKey ? path.join(subsDir, bvid + '__' + cidKey + '.json') : '';
+  const compatSrt = cidKey ? path.join(subsDir, bvid + '__' + cidKey + '.srt') : '';
+  // 新版按 role+BV+cid+缓存版本分目录；无 cid 的旧调用仍写 bvid-only 旧键。
+  const cache = biliSubtitleCachePaths({ biliDir, bvid, cid: cidKey, role, cfg });
+  const cacheFile = cidKey ? cache.json : legacyJson;
+  const srtFile = cidKey ? cache.srt : legacySrt;
+  const readVersioned = (file, srt) => {
+    if (!fs.existsSync(file)) return null;
     try {
-      const cached = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
-      if (Array.isArray(cached?.body) && cached.body.length) {
-        if (!fs.existsSync(srtFile)) {
-          try {
-            const srt = subtitlesToSrt(cached.body);
-            if (srt) atomicWriteText(srtFile, srt);
-          } catch {}
+      const cached = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (!Array.isArray(cached?.body) || !cached.body.length) return null;
+      // 身份任何一项不精确（旧文件缺角色/版本/cid）都不当新版命中。
+      if (cached.version !== BILI_CACHE_VERSION || cached.role !== cache.roleKey || cached.bvid !== bvid || String(cached.cid ?? '') !== cidKey) return null;
+      if (!fs.existsSync(srt)) {
+        try {
+          const srtText = subtitlesToSrt(cached.body);
+          if (srtText) atomicWriteText(srt, srtText);
+        } catch {}
+      }
+      return { cached: true, found: true, lan: cached.lan, source: cached.source, body: cached.body, srtPath: fs.existsSync(srt) ? srt : '' };
+    } catch { return null; }
+  };
+  const readLegacyExact = (file, srt) => {
+    // 旧版缓存只读复用：必须文件本身已写明同一 bvid+cid 且 body 非空；绝不写回/补写旧文件。
+    if (!file || !fs.existsSync(file)) return null;
+    try {
+      const cached = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (!Array.isArray(cached?.body) || !cached.body.length) return null;
+      if (cached.bvid !== bvid || String(cached.cid ?? '') !== cidKey) return null;
+      return { cached: true, found: true, lan: cached.lan, source: cached.source, body: cached.body, srtPath: fs.existsSync(srt) ? srt : '' };
+    } catch { return null; }
+  };
+  let cachedHit = null;
+  if (cidKey) {
+    cachedHit = readVersioned(cacheFile, srtFile) || readLegacyExact(compatJson, compatSrt) || readLegacyExact(legacyJson, legacySrt);
+  } else {
+    // 无 cid 的旧兼容调用：沿用 bvid-only 缓存行为。
+    try {
+      if (fs.existsSync(legacyJson)) {
+        const legacy = JSON.parse(fs.readFileSync(legacyJson, 'utf8'));
+        if (Array.isArray(legacy?.body) && legacy.body.length) {
+          if (!fs.existsSync(legacySrt)) { try { const t = subtitlesToSrt(legacy.body); if (t) atomicWriteText(legacySrt, t); } catch {} }
+          cachedHit = { cached: true, found: true, lan: legacy.lan, source: legacy.source, body: legacy.body, srtPath: fs.existsSync(legacySrt) ? legacySrt : '' };
         }
-        return {
-          cached: true,
-          found: true,
-          lan: cached.lan,
-          source: cached.source,
-          body: cached.body,
-          srtPath: fs.existsSync(srtFile) ? srtFile : '',
-        };
       }
     } catch {}
   }
+  if (cachedHit) return cachedHit;
 
   const effectiveCookie = await ensureBiliCookie(cookieHeader);
   const headers = {
@@ -191,7 +219,7 @@ export async function fetchAndCacheSubtitles({ bvid, aid, cid, cookieHeader = ''
   if (!body.length) return { cached: false, found: false, body: [], source: src };
 
   atomicWriteJson(cacheFile, {
-    bvid,
+    ...(cidKey ? { version: BILI_CACHE_VERSION, role: cache.roleKey, bvid, cid: cidKey } : { bvid }),
     lan: pick.lan,
     lanDoc: pick.lan_doc || '',
     source: src,

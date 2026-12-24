@@ -256,8 +256,9 @@ function buildTable(D, columns, rows, colors, { labelColumn = false } = {}) {
   });
 }
 
-export async function buildDocxWorkbook(rawSpec, { docx: D } = {}) {
+export async function buildDocxWorkbook(rawSpec, { docx: D, agentName = '' } = {}) {
   if (!D || typeof D.Document !== 'function' || typeof D.Packer?.toBuffer !== 'function') throw new OfficeError('Word 生成库接口不可用', 'office_dependency_missing');
+  const creator = String(agentName || '').trim() ? `Stellar Lite · ${String(agentName).trim()}` : 'Stellar Lite';
   const spec = normalizeDocxSpec(rawSpec);
   const def = DEFS[spec.template];
   const c = THEMES[spec.theme];
@@ -329,7 +330,7 @@ export async function buildDocxWorkbook(rawSpec, { docx: D } = {}) {
   ];
   const footer = new D.Footer({ children: [new D.Paragraph({ alignment: D.AlignmentType.CENTER, spacing: { after: 0 }, children: footerChildren })] });
   const doc = new D.Document({
-    creator: 'Stellar Lite · Cetus', lastModifiedBy: 'Stellar Lite · Cetus', title: spec.title, subject: def.label + ' · 固定模板 v1',
+    creator, lastModifiedBy: creator, title: spec.title, subject: def.label + ' · 固定模板 v1',
     description: '由 Stellar Lite 受管办公产物库生成的 Word 文档；正文与来源按纯文本处理。',
     features: { updateFields: true },
     sections: [{

@@ -26,16 +26,6 @@ const STATUS_LABELS = {
   needs_review: '待复核',
 };
 
-function unlinkSafe(filePath) {
-  try {
-    fs.unlinkSync(filePath);
-    return true;
-  } catch (err) {
-    if (err?.code === 'ENOENT') return false;
-    throw err;
-  }
-}
-
 function fmtHm(ts) {
   const d = new Date(Number(ts) || Date.now());
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
@@ -96,13 +86,14 @@ export class InboxStore {
     const file = this._dayFile(safeDay);
     const itemsMap = new Map();
     const dedupMap = new Map();
+    let parseErrors = 0;
 
     if (fs.existsSync(file)) {
       const lines = fs.readFileSync(file, 'utf8').split(/\r?\n/).filter(Boolean);
       for (const line of lines) {
         let rec;
-        try { rec = JSON.parse(line); } catch { continue; }
-        if (!rec || !rec.id) continue;
+        try { rec = JSON.parse(line); } catch { parseErrors += 1; continue; }
+        if (!rec || !rec.id) { parseErrors += 1; continue; }
         if (rec.op === 'add' || (!rec.op && rec.source)) {
           const { op: _op, ...rest } = rec;
           itemsMap.set(rec.id, rest);
@@ -118,7 +109,7 @@ export class InboxStore {
       }
     }
 
-    const bucket = { day: safeDay, itemsMap, dedupMap };
+    const bucket = { day: safeDay, itemsMap, dedupMap, parseErrors };
     this.dayCache.set(safeDay, bucket);
     return bucket;
   }
@@ -446,101 +437,48 @@ export class InboxStore {
     };
   }
 
-  async archiveDayToMemory({ day = localDayKey(), memoryService, ask = null, force = false } = {}) {
-    const targetDay = String(day || localDayKey());
-    if (!memoryService) {
-      return { ok: false, error: 'memoryService 未装配', day: targetDay };
-    }
-    const meta = this._readMeta();
-    if (meta.archivedDays?.[targetDay] && !force) {
-      return { ok: true, skipped: 'already_archived', day: targetDay, ...meta.archivedDays[targetDay] };
-    }
-    if (!fs.existsSync(this._dayFile(targetDay))) {
-      meta.archivedDays[targetDay] = { archivedAt: Date.now(), importedCount: 0, skippedQq: 0 };
-      this._writeMeta(meta);
-      return { ok: true, day: targetDay, importedCount: 0, skippedQq: 0 };
-    }
-
+  // Explicit archival reads are owner-gated by the host tool. This is a view of
+  // the original stored inbox item fields (not a reconstruction of full chats).
+  readArchiveDay({ day, ownerAuthorized = false, audience = '', limit = 20, offset = 0 } = {}) {
+    if (ownerAuthorized !== true || audience !== 'owner') return { ok: false, reason: 'owner_authorization_required' };
+    const targetDay = String(day || '');
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(targetDay) || !Number.isFinite(parseDayKeyMs(targetDay)) ||
+        new Date(parseDayKeyMs(targetDay)).toISOString().slice(0, 10) !== targetDay) return { ok: false, reason: 'invalid_day' };
+    if (!fs.existsSync(this._dayFile(targetDay))) return { ok: false, reason: 'original_unavailable', day: targetDay };
     const bucket = this._loadDay(targetDay);
-    const bySource = new Map();
-    let skippedQq = 0;
-
-    for (const item of bucket.itemsMap.values()) {
-      // QQ 原话已在入站时由 qq-ws.js 写入 memoryService.appendMessage，避免重复写入
-      if (item.source === 'qq' && item.notifyOwner === 'none' && !item.handledNote) {
-        skippedQq += 1;
-        continue;
-      }
-      if (!bySource.has(item.source)) bySource.set(item.source, []);
-      bySource.get(item.source).push(item);
-    }
-
-    let importedCount = 0;
-    for (const [source, list] of bySource.entries()) {
-      list.sort((a, b) => a.ts - b.ts);
-      const label = SOURCE_LABELS[source] || source;
-      const lines = list.slice(0, 40).map((it) => {
-        const note = it.handledNote ? ` => ${it.handledNote}` : '';
-        return `[${fmtHm(it.ts)}] ${it.senderName}: ${it.summary}${note}`;
-      });
-      const digest = `[${targetDay} ${label}收件箱汇总 (${list.length}条)]\n${lines.join('\n')}`;
-      const res = memoryService.appendMessage({
-        conversationKey: `inbox:${source}`,
-        speakerId: source,
-        speakerName: `${label}动态`,
-        role: 'user',
-        text: digest.slice(0, 3500),
-        at: list[list.length - 1]?.ts || Date.now(),
-      });
-      if (res && res.ok !== false) importedCount += list.length;
-
-      if ((source === 'bili' || source === 'qzone') && memoryService) {
-        try {
-          const noteText = `${targetDay} 收件箱汇总：「` + lines.slice(0, 6).join('；').slice(0, 280) + '」';
-          if (typeof memoryService.upsertDailyZoneNote === 'function') {
-            memoryService.upsertDailyZoneNote({ zone: source, day: targetDay, source: 'inbox-archive', text: noteText });
-          } else if (typeof memoryService.insertZoneNote === 'function') {
-            memoryService.insertZoneNote({ zone: source, day: targetDay, source: 'inbox-archive', text: noteText });
-          }
-        } catch {}
-      }
-    }
-
-    if (typeof ask === 'function' && importedCount > 0 && typeof memoryService.runMaintenance === 'function') {
-      try {
-        await memoryService.runMaintenance({ now: Date.now() });
-      } catch {}
-    }
-
-    meta.archivedDays[targetDay] = {
-      archivedAt: Date.now(),
-      importedCount,
-      skippedQq,
-    };
-    this._writeMeta(meta);
-    this.logger?.info('inbox', 'inbox.archived', { day: targetDay, importedCount, skippedQq });
-    return { ok: true, day: targetDay, importedCount, skippedQq };
+    const rows = [...bucket.itemsMap.values()].sort((a,b)=>a.ts-b.ts || String(a.id).localeCompare(String(b.id)));
+    const size = Math.max(1, Math.min(100, Math.floor(Number(limit) || 20)));
+    const start = Math.max(0, Math.floor(Number(offset) || 0));
+    return { ok:true, day:targetDay, mode:'original-inbox-fields', completeStoredItems:bucket.parseErrors===0,
+      parseErrors:bucket.parseErrors, total:rows.length, offset:start, hasMore:start+size<rows.length,
+      note:'仅保留当时收件箱的字段与原始分日文件；摘要与详情不等同于完整聊天原文。',
+      items:rows.slice(start,start+size).map(x=>structuredClone(x)) };
   }
 
-  pruneOldFiles({ now = Date.now(), keepDays = this.retentionDays } = {}) {
-    const keep = Math.max(3, Number(keepDays) || 30);
-    const meta = this._readMeta();
-    const todayMs = parseDayKeyMs(localDayKey(now));
-    if (!Number.isFinite(todayMs)) return { removed: 0 };
+  async archiveDayToMemory({ day = localDayKey(), force = false } = {}) {
+    const targetDay = String(day || localDayKey());
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(targetDay) || !Number.isFinite(parseDayKeyMs(targetDay)) ||
+        new Date(parseDayKeyMs(targetDay)).toISOString().slice(0, 10) !== targetDay) return { ok:false, reason:'invalid_day' };
+    const meta = this._readMeta(), file = this._dayFile(targetDay);
+    // Keep the real day partition permanently; no lossy/cross-audience synthetic
+    // conversation, no inflated imported counts, no background model call.
+    if (!fs.existsSync(file)) return { ok:true, day:targetDay, skipped:'original_unavailable', importedCount:0, rawItemCount:0 };
+    const bucket = this._loadDay(targetDay), stat = fs.statSync(file), prev = meta.archivedDays?.[targetDay];
+    if (bucket.parseErrors) return { ok:false, day:targetDay, reason:'original_parse_error', retained:true, parseErrors:bucket.parseErrors };
+    if (!force && prev?.archiveMode==='original-retained' && prev.bytes===stat.size && prev.mtimeMs===stat.mtimeMs)
+      return { ok:true, day:targetDay, skipped:'already_archived', ...prev };
+    const record = { archivedAt:Date.now(), archiveMode:'original-retained', importedCount:0,
+      rawItemCount:bucket.itemsMap.size, skippedQq:[...bucket.itemsMap.values()].filter(x=>x.source==='qq').length,
+      bytes:stat.size, mtimeMs:stat.mtimeMs,
+      ...(prev && prev.archiveMode!=='original-retained'?{legacyImportedCount:Number(prev.importedCount)||0}:prev?.legacyImportedCount!==undefined?{legacyImportedCount:prev.legacyImportedCount}:{}) };
+    meta.archivedDays[targetDay] = record; this._writeMeta(meta);
+    this.logger?.info('inbox','inbox.archived_originals',{day:targetDay,rawItemCount:record.rawItemCount});
+    return { ok:true, day:targetDay, ...record };
+  }
 
-    let removed = 0;
-    for (const day of this.listDays()) {
-      const dayMs = parseDayKeyMs(day);
-      if (!Number.isFinite(dayMs)) continue;
-      const ageDays = Math.floor((todayMs - dayMs) / 86_400_000);
-      const isArchived = Boolean(meta.archivedDays?.[day]);
-      if ((ageDays > keep && isArchived) || ageDays > keep * 2) {
-        if (unlinkSafe(this._dayFile(day))) {
-          this.dayCache.delete(day);
-          removed += 1;
-        }
-      }
-    }
-    return { removed };
+  pruneOldFiles() {
+    // Archive retention no longer means deletion. Explicit user deletion, not
+    // age or a summarizer's receipt, is the only removal path for source data.
+    return { removed:0, retained:true, policy:'preserve-originals' };
   }
 }

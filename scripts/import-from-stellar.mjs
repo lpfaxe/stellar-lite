@@ -17,17 +17,17 @@ function defaultOldStellarRepo() {
   const candidates = [
     process.env.STELLAR_SOURCE_REPO,
     path.resolve(LITE_ROOT, '..', 'stellar'),
-    'd:\\桌面\\Dsh\\Robot\\stellar',
   ].filter(Boolean);
   return candidates.find((p) => fs.existsSync(p)) || candidates[0];
 }
 
-export function importFromOldStellar({
-  targetDataDir = '',
-  dshHome = process.env.DSH_HOME || path.join(os.homedir(), '.dsh'),
-  oldStellarRepo = defaultOldStellarRepo(),
-} = {}) {
-  const paths = ensureDataDirs(createPaths(targetDataDir));
+export function importFromOldStellar(options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const {
+    dshHome = process.env.DSH_HOME || path.join(os.homedir(), '.dsh'),
+    oldStellarRepo = defaultOldStellarRepo(),
+  } = opts;
+  const paths = ensureDataDirs(Object.hasOwn(opts, 'targetDataDir') ? createPaths(opts.targetDataDir) : createPaths());
   const cfg = readConfig(paths);
   const charId = cfg.characterId || 'deepseek';
   const cp = characterPaths(paths, charId);

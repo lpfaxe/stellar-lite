@@ -1,0 +1,26 @@
+import assert from 'node:assert/strict';
+import { ownerDelay, createMediaNotice } from '../triggers/owner-latency.js';
+const cfg={characterId:'vela',ownerQQ:'12345',qq:{enabled:true},snowluma:{enabled:true}};
+const task={category:'qq',sessionKey:'owner:private',conversationKey:'private:12345',peerId:'12345',isOwner:true,trusted:true,ownerChat:true,requestMessageId:'m1',eventType:'qq:active-mode'};
+const msg={userId:'12345',key:'private:12345',plain:'今天晚上做什么？'};
+assert.equal(ownerDelay(cfg,msg,2500),650);
+assert.equal(ownerDelay(cfg,msg,200),200);
+assert.equal(ownerDelay(cfg,msg,0),0);
+for(const extra of [{images:['x']},{files:[{}]},{forwardIds:['x']},{key:'group:12345'},{userId:'777'},{plain:'我想说…'}])
+  assert.equal(ownerDelay(cfg,{...msg,...extra},2500),2500);
+assert.equal(ownerDelay({...cfg,characterId:'cetus'},msg,3500),3500);
+let sends=0, stopped=false, current=cfg;
+const make=(input=task)=>createMediaNotice(input,{getConfig:()=>current,isStopped:()=>stopped,delay:15,send:async()=>{sends++;return {message_id:1}}});
+const wait=()=>new Promise(r=>setTimeout(r,40));
+const run=(a,extra={})=>{const n=make({...task,...extra});n.start(1,a);return n};
+const quick=run('clip');quick.end(1);
+run('other');run('video',{trusted:false});run('pdf',{peerId:'888'});run('clip',{conversationKey:'group:12345'});
+const done=run('video');done.close();
+const answered=run('clip');answered.replied();
+await wait();assert.equal(sends,0);
+const long=run('video');long.start(2,'pdf');await wait();
+assert.equal(sends,1);long.start(3,'clip');await wait();assert.equal(sends,1);
+run('pdf');stopped=true;await wait();stopped=false;assert.equal(sends,1);
+run('pdf');current={...cfg,ownerQQ:'678'};await wait();assert.equal(sends,1);
+current={...cfg,characterId:'cetus'};run('clip');await wait();assert.equal(sends,1);
+console.log('VELA_LATENCY_OK delay, scope, stop, owner switch, single notice, cleanup');

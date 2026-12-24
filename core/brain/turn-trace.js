@@ -11,6 +11,10 @@ export class TurnTraceStore {
     const rec = {
       id: 'tr-' + crypto.randomBytes(4).toString('hex'),
       at: Date.now(),
+      activity: String(entry.activity || entry.category || 'other'),
+      failed: Boolean(entry.failed),
+      ...(entry.qqTextDelivery ? { qqTextDelivery: entry.qqTextDelivery } : {}),
+      durationMs: entry.durationMs ?? null,
       sessionKey: String(entry.sessionKey || ''),
       category: String(entry.category || 'other'),
       eventType: String(entry.eventType || 'chat'),

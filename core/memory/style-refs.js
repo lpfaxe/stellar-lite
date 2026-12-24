@@ -50,9 +50,9 @@ export function scrubStyleText(text) {
 
 /** 情境标签词表：命中越多越像「高情绪」。没命中就是普通闲聊，不注入。 */
 const TAG_RULES = [
-  ['撒娇', /撒娇|呜哇|抱抱|亲亲|要嘛|哼哼|蹭|黏|好想|想你/g],
+  ['撒娇', /撒娇|呜哇|抱抱|亲亲|要嘛|哼哼|蹭|黏|好想|想你|贴贴/g],
   ['生气', /生气|火大|烦死|讨厌|不爽|凭什么|气死|哼|不理你|凶/g],
-  ['被夸', /夸|好看|漂亮|厉害|可爱|好棒|称赞|表扬/g],
+  ['被夸', /夸|好看|漂亮|厉害|可爱|好棒|称赞|表扬|真棒/g],
   ['要安慰', /难过|委屈|伤心|郁闷|想哭|哭了|好累|撑不住|低落/g],
   ['尴尬', /尴尬|害羞|脸红|被看穿|拆穿|窘|社死|不好意思/g],
   ['抱怨', /抱怨|吐槽|又来了|总是|每次都是|烦|受不了/g],
@@ -281,8 +281,23 @@ export function parseReferenceText({ text, part: onlyPart = '' } = {}) {
   return out;
 }
 
+function parseStyleTags(raw) {
+  if (Array.isArray(raw)) return raw.map(String);
+  if (typeof raw === 'string') {
+    const s = raw.trim();
+    if (s.startsWith('[')) {
+      try {
+        const arr = JSON.parse(s);
+        if (Array.isArray(arr)) return arr.map(String);
+      } catch {}
+    }
+    return s ? s.split(/[,，、/\s]+/).filter(Boolean) : [];
+  }
+  return [];
+}
+
 function tagScore(slice, tags) {
-  const own = Array.isArray(slice.tags) ? slice.tags : [];
+  const own = parseStyleTags(slice.tags);
   let score = 0;
   for (const t of tags) if (own.includes(t)) score += 1;
   if (!score) return 0;
@@ -310,20 +325,21 @@ export function pickStyleSlices(slices, { tags = [], maxSlices = 2, maxChars = 9
       (b.score - a.score) ||
       // 同一情境下优先「输入：→ 反应」这类正向演法，纯禁忌放后面当兜底。
       (Number(/输入[：:]/.test(a.slice.text)) ? 0 : 1) - (Number(/输入[：:]/.test(b.slice.text)) ? 0 : 1) ||
-      (a.slice.chars - b.slice.chars));
+      ((Number(a.slice.chars) || String(a.slice.text).length) - (Number(b.slice.chars) || String(b.slice.text).length)));
   if (!scored.length) return [];
   const picks = [];
   const used = new Set();
   let left = budget;
   const take = (kinds) => {
     for (const x of scored) {
+      const chars = Number(x.slice.chars) || String(x.slice.text).length;
       if (used.has(x.slice.id ?? x.slice.text)) continue;
       if (!kinds.includes(x.slice.kind)) continue;
-      if (x.slice.chars > 400) continue;
-      if (x.slice.chars > left) continue;
+      if (chars > 400) continue;
+      if (chars > left) continue;
       used.add(x.slice.id ?? x.slice.text);
-      picks.push({ kind: x.slice.kind, text: x.slice.text, chars: x.slice.chars });
-      left -= x.slice.chars;
+      picks.push({ kind: x.slice.kind, text: x.slice.text, chars });
+      left -= chars;
       return true;
     }
     return false;

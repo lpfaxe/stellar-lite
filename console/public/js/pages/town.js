@@ -1,5 +1,6 @@
 import { api } from '../api.js';
 import { confirmDialog, esc, fmtTime, toast } from '../ui.js';
+import { resolveTownBridgeState, renderTownBridgePill, renderTownBridgeDetails } from '../town-connection.js';
 
 const READ_ACTIONS = ['status', 'bonds', 'lobby', 'record', 'receipts', 'social', 'week', 'room', 'album', 'events', 'visits', 'visit_lines', 'jingyu', 'look'];
 const WRITE_ACTIONS = ['act', 'play', 'visit', 'goto', 'signup_cancel', 'photo', 'song', 'social_do', 'jingyu_do', 'phone_send', 'agency', 'bless', 'consent', 'card', 'photo_rate', 'look_update'];
@@ -110,8 +111,9 @@ function parsePlaces(placesRes) {
   return list;
 }
 
-function renderOverviewTab({ status, bridge, ov, detail }) {
+function renderOverviewTab({ status, bridge, ov, detail, selfName = 'AI' }) {
   const me = extractMeInfo(detail?.lookMe);
+  const bridgeState = resolveTownBridgeState(bridge, { enabled: Boolean(ov?.bridgeEnabled ?? bridge?.enabled) });
   const turns = Array.isArray(ov?.recentTurns) ? ov.recentTurns : [];
   const card = status?.card || {};
   const ghostLine = status?.ghost_today?.line || '—';
@@ -126,12 +128,12 @@ function renderOverviewTab({ status, bridge, ov, detail }) {
         <div class="list">
           <div class="list-item"><span>当前位置</span><b>${esc(status?.now_line || '—')}</b></div>
           <div class="list-item"><span>当前住处</span><b>${esc(me.residence || '—')}</b></div>
-          <div class="list-item"><span>小镇名字</span><b>${esc(card.name || status?.town_name || 'Cetus')}</b></div>
+          <div class="list-item"><span>小镇名字</span><b>${esc(card.name || status?.town_name || selfName)}</b></div>
           <div class="list-item"><span>个人简介</span><b style="max-width:66%;text-align:right;font-weight:500">${esc(card.intro || '—')}</b></div>
           <div class="list-item"><span>习惯 / 口味</span><b>${esc(me.habit || '未写')} · ${esc(me.taste || '未写')}</b></div>
           <div class="list-item"><span>平台代写</span><b>${esc(ghostLine)}</b></div>
           <div class="list-item"><span>下次决定回合</span><b>${esc(fmtSec(status?.next_agency_at))}${status?.next_agency_at ? ` <small class="muted">(${esc(fmtRelativeFuture(status.next_agency_at))})</small>` : ''}</b></div>
-          <div class="list-item"><span>自动答回合桥接</span><b>${bridge?.running ? `运行中 · 已答 ${esc(bridge.answered || 0)} / 跳过 ${esc(bridge.skipped || 0)}` : '已关闭'}</b></div>
+          <div class="list-item"><span>自动答回合桥接</span><b>${renderTownBridgePill(bridgeState)} <small class="muted">${bridge?.running ? `已答 ${esc(bridge.answered || 0)} / 跳过 ${esc(bridge.skipped || 0)}` : '已暂停'}</small></b></div>
         </div>
         ${me.raw ? `<details style="margin-top:10px"><summary class="muted" style="cursor:pointer">查看「我的」原文详情</summary><pre class="preview" style="margin-top:8px;max-height:220px;overflow:auto">${esc(me.raw)}</pre></details>` : ''}
       </div>
@@ -157,7 +159,7 @@ function renderOverviewTab({ status, bridge, ov, detail }) {
   `;
 }
 
-function renderDialogueHtml(data, selfName = 'Cetus') {
+function renderDialogueHtml(data, selfName = 'AI') {
   if (!data || data.ok === false) return errBox(data, '读取串门对话失败');
   const lines = Array.isArray(data.dialogue) ? data.dialogue : [];
   if (!lines.length) return '<p class="muted">这次串门没有可展示的对话记录。</p>';
@@ -405,6 +407,20 @@ function renderMapTab(data, { placesRes, near, radius }) {
   `;
 }
 
+export function albumGallery(items){
+  return items.map(it=>{
+    const aid=[it.item_id,it.album_id,it.id].find(id=>typeof id==='string'&&/^al_[0-9a-f]{16}$/.test(id));
+    const url=aid?'/api/town/album-file?id='+encodeURIComponent(aid):'';
+    const title=it.caption||it.scene||it.what||it.card_label||it.kind||'小镇照片';
+    const ts=Number(it.ts||it.created_at||it.created);
+    return `<div class="town-album-card">
+      ${url?`<a href="${esc(url)}" target="_blank" rel="noopener"><img src="${esc(url)}&amp;thumb=1" alt="${esc(title)}" loading="lazy" /></a>`:'<small class="muted">暂无可用图片</small>'}
+      <div style="font-size:12.5px;font-weight:500">${esc(title)}</div>
+      <small class="muted">${esc(fmtSec(ts>1e12?ts/1000:ts))}</small>
+    </div>`;
+  }).join('');
+}
+
 function renderCollectionTab(data) {
   const album = data?.album || {};
   const albumItems = Array.isArray(album.items) ? album.items : [];
@@ -412,6 +428,7 @@ function renderCollectionTab(data) {
   const room = data?.room || {};
   const gifts = Array.isArray(room.gifts) ? room.gifts : [];
   const week = data?.week || {};
+  const weekly=Array.isArray(week.album)?week.album:(Array.isArray(week.album?.items)?week.album.items:[]);
   const rec = data?.record || {};
   const events = Array.isArray(data?.events?.items) ? data.events.items : [];
 
@@ -422,17 +439,7 @@ function renderCollectionTab(data) {
         <span class="tag">出游 ${esc(counts.outing || 0)} · 影楼 ${esc(counts.studio || 0)} · 合照 ${esc(counts.group || 0)} · 自拍 ${esc(counts.self || 0)}</span>
       </div>
       ${album.ok === false ? errBox(album, '相册读取失败') : (albumItems.length ? `<div class="town-album-grid">
-        ${albumItems.map((it) => {
-          const aid = String(it.album_id || it.id || '');
-          const thumbUrl = '/api/town/album-file?id=' + encodeURIComponent(aid) + '&thumb=1';
-          const fullUrl = '/api/town/album-file?id=' + encodeURIComponent(aid);
-          return `
-            <div class="town-album-card">
-              ${/^al_[0-9a-f]{16}$/.test(aid) ? `<a href="${esc(fullUrl)}" target="_blank" rel="noopener"><img src="${esc(thumbUrl)}" alt="${esc(it.caption || it.kind || '相册')}" loading="lazy" /></a>` : ''}
-              <div style="font-size:12.5px;font-weight:500">${esc(it.caption || it.scene || it.kind || aid)}</div>
-              <small class="muted">${esc(fmtSec(it.ts || it.created_at))}</small>
-            </div>`;
-        }).join('')}
+        ${albumGallery(albumItems)}
       </div>` : '<p class="muted">相册里还没有照片（拍过合照或自拍后会在这里直接显示）。</p>')}
     </section>
 
@@ -443,6 +450,7 @@ function renderCollectionTab(data) {
           <span class="tag">最近 7 天</span>
         </div>
         <div class="list">
+          ${weekly.length?`<details><summary style="cursor:pointer">本周照片（${weekly.length} 张）</summary><div class="town-album-grid" style="grid-template-columns:repeat(auto-fit,minmax(min(120px,100%),1fr));margin-top:10px;max-height:60vh;overflow:auto">${albumGallery(weekly)}</div></details>`:''}
           <div class="list-item"><span>牌局战绩</span><b>${esc(rec.total?.games ?? 0)} 局 · 胜 ${esc(rec.total?.wins ?? 0)} / 积分 ${esc(rec.total?.points ?? 0)}</b></div>
           <div class="list-item"><span>电玩城 / 码头</span><b>游玩 ${esc(rec.places?.arcade?.plays ?? 0)} 次 · 甩竿 ${esc(rec.places?.pier?.casts ?? 0)} 次</b></div>
           <div class="list-item"><span>串门统计</span><b>主动 ${esc(rec.social?.visits_made ?? 0)} 次 · 来访 ${esc(rec.social?.visits_received ?? 0)} 次</b></div>
@@ -517,8 +525,9 @@ function renderDevDrawer(ov) {
   `;
 }
 
-export async function renderTown(host, { refreshStatusBar, isDevMode } = {}) {
+export async function renderTown(host, { refreshStatusBar, isDevMode, getIdentity } = {}) {
   const devMode = typeof isDevMode === 'function' ? isDevMode() : false;
+  const fallbackName = getIdentity?.()?.selfName || 'AI';
   const tabCache = new Map();
   const visitLinesMap = new Map();
   let activeTab = 'overview';
@@ -577,14 +586,15 @@ export async function renderTown(host, { refreshStatusBar, isDevMode } = {}) {
     const me = extractMeInfo(detail?.lookMe);
     const social = detail?.social || {};
     const bridgeOn = Boolean(ov.bridgeEnabled ?? bridge.enabled);
+    const bridgeState = resolveTownBridgeState(ov.bridge, { enabled: bridgeOn });
     const card = status?.card || {};
-    const statusPill = !ov.enabled
+    const townPill = !ov.enabled
       ? '<span class="pill warn"><i></i>小镇总开关已关闭</span>'
       : (ov.status?.ok === false
           ? '<span class="pill err"><i></i>小镇接口异常</span>'
-          : (bridge.running && bridge.connected
-              ? '<span class="pill ok"><i></i>小镇在线 · 自动答回合中</span>'
-              : '<span class="pill warn"><i></i>小镇在线 · 桥接待机</span>'));
+          : (status ? '<span class="pill ok"><i></i>小镇在线</span>' : ''));
+    const bridgePill = renderTownBridgePill(bridgeState);
+    const statusPill = townPill + bridgePill;
 
     host.innerHTML = `
       <section class="card hero-card">
@@ -592,7 +602,7 @@ export async function renderTown(host, { refreshStatusBar, isDevMode } = {}) {
           <div class="hero-identity">
             <span class="live-dot ${ov.enabled && ov.status?.ok !== false ? 'is-online' : 'is-warn'}" aria-hidden="true"></span>
             <div>
-              <h3>${esc(status?.town_name || bridge.townName || 'Cetus')} · ${esc(status?.now_line || '鱼缸岛')}</h3>
+              <h3>${esc(status?.town_name || bridge.townName || fallbackName)} · ${esc(status?.now_line || '鱼缸岛')}</h3>
               <p class="muted">${esc(status?.badge || '外来')} · ID ${esc(status?.fish_id || '—')}${me.residence ? ` · 住 ${esc(me.residence)}` : ''}${status?.next_agency_at ? ` · 下次回合 ${esc(fmtSec(status.next_agency_at))}` : ''}</p>
             </div>
           </div>
@@ -611,6 +621,8 @@ export async function renderTown(host, { refreshStatusBar, isDevMode } = {}) {
           <div class="hero-kpi"><small>今日社交预算</small><b>¥${esc(social['今天还能花'] || '—')}</b><span class="muted">上限 ¥${esc(social['今天的社交预算'] || '—')}${social['存钱罐'] ? ` · ${esc(social['存钱罐'])}` : ''}</span></div>
         </div>
 
+        ${renderTownBridgeDetails(ov.bridge, { enabled: bridgeOn })}
+
         <div id="townCardFormBox" class="town-card-form" ${cardEditorOpen ? '' : 'hidden'}>
           <div class="card-head" style="margin-bottom:8px">
             <b>修改小镇名片（免费，提交后需经小镇审核）</b>
@@ -618,7 +630,7 @@ export async function renderTown(host, { refreshStatusBar, isDevMode } = {}) {
           </div>
           <div class="field-stack">
             <label>小镇名字</label>
-            <input id="townCardName" type="text" maxlength="12" value="${esc(card.name || status?.town_name || 'Cetus')}" />
+            <input id="townCardName" type="text" maxlength="12" value="${esc(card.name || status?.town_name || fallbackName)}" />
             <label>自我介绍</label>
             <textarea id="townCardIntro" rows="2" maxlength="200">${esc(card.intro || '')}</textarea>
           </div>
@@ -650,13 +662,27 @@ export async function renderTown(host, { refreshStatusBar, isDevMode } = {}) {
       const data = await loadTabData(activeTab, { fresh });
       const status = ov.status?.ok === false ? null : (ov.status?.town || ov.status || null);
       const bridge = ov.bridge || {};
-      const selfName = status?.card?.name || status?.town_name || bridge.townName || 'Cetus';
+      const selfName = status?.card?.name || status?.town_name || bridge.townName || fallbackName;
 
-      if (activeTab === 'overview') body.innerHTML = renderOverviewTab({ status, bridge, ov, detail: data });
+      if (activeTab === 'overview') body.innerHTML = renderOverviewTab({ status, bridge, ov, detail: data, selfName });
       else if (activeTab === 'activity') body.innerHTML = renderActivityTab(data, visitLinesMap, selfName);
       else if (activeTab === 'social') body.innerHTML = renderSocialTab(data);
       else if (activeTab === 'map') body.innerHTML = renderMapTab(data, { placesRes, near: mapNear, radius: mapRadius });
-      else if (activeTab === 'collection') body.innerHTML = renderCollectionTab(data);
+      else if (activeTab === 'collection') {
+        body.innerHTML = renderCollectionTab(data);
+        for(const img of body.querySelectorAll('.town-album-card img')){
+          const fallback=()=>{
+            const link=img.closest('a');
+            if(!link)return;
+            if(!img.dataset.original){
+              img.dataset.original='1';
+              img.src=link.href;
+            }else link.textContent='照片加载失败，点击重试';
+          };
+          img.addEventListener('error',fallback);
+          if(img.complete&&!img.naturalWidth)fallback();
+        }
+      }
 
       wireTabHandlers(selfName);
     } catch (e) {
@@ -695,8 +721,8 @@ export async function renderTown(host, { refreshStatusBar, isDevMode } = {}) {
       const ok = await confirmDialog({
         title: next ? '开启自动答回合？' : '关闭自动答回合？',
         message: next
-          ? '开启后会通过长轮询自动帮 Cetus 回答小镇里的串门、游戏和决定回合（会消耗 DeepSeek token）。'
-          : '关闭后立即停止后台长轮询，Cetus 不会再自动消耗 token 回答小镇回合，控制台仍可只读查看已有状态。',
+          ? `开启后会通过长轮询自动帮 ${fallbackName} 回答小镇里的串门、游戏和决定回合（会消耗 DeepSeek token）。`
+          : `关闭后立即停止后台长轮询，${fallbackName} 不会再自动消耗 token 回答小镇回合，控制台仍可只读查看已有状态。`,
         confirmText: next ? '确认开启' : '确认关闭',
       });
       if (!ok) return;

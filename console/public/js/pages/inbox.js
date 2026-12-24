@@ -24,7 +24,8 @@ const state = {
   status: '',
 };
 
-export async function renderInbox(host, { refreshStatusBar }) {
+export async function renderInbox(host, { refreshStatusBar, getIdentity }) {
+  const selfName = getIdentity?.()?.selfName || 'AI';
   const qs = new URLSearchParams();
   if (state.day) qs.set('day', state.day);
   if (state.source) qs.set('source', state.source);
@@ -84,7 +85,7 @@ export async function renderInbox(host, { refreshStatusBar }) {
                 <div style="word-break:break-word">${esc(q.question || '')}</div>
               </div>
               <div class="row" style="width:100%;gap:8px">
-                <input class="js-ask-input" data-id="${esc(q.id)}" placeholder="输入答复，将通知 Cetus 转达原会话">
+                <input class="js-ask-input" data-id="${esc(q.id)}" placeholder="输入答复，将通知 ${esc(selfName)} 转达原会话">
                 <button class="btn sm js-ask-reply" data-id="${esc(q.id)}" style="flex-shrink:0">答复</button>
               </div>
             </div>`).join('')}

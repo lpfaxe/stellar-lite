@@ -1,3 +1,7 @@
+import { handleMemoryLinksRoutes } from './routes/memory-links.js';
+import { handleHealthRoutes } from './routes/health.js';
+import { handleLifeRoutes } from './routes/life.js';
+import { handleStudioRoutes, handlePeer } from './routes/studio.js';
 import http from 'node:http';
 import { applySecurityHeaders, readJsonBody, sendJson, serveStaticFile } from './http-util.js';
 import { ConsoleAuth, clientIp, crossSite, requestScope } from './auth.js';
@@ -9,11 +13,17 @@ import { handleOpsRoutes } from './routes/ops.js';
 import { handleAccessRoutes } from './routes/access.js';
 import { handleTownRoutes } from './routes/town.js';
 import { handleMediaRoutes } from './routes/media.js';
+import { handleAudioWorkbenchRoutes } from './routes/audio-workbench.js';
 import { handleArtifactsRoutes } from './routes/artifacts.js';
 import { handleInboxRoutes } from './routes/inbox.js';
 import { handleNotesRoutes } from './routes/notes.js';
 import { handleWorkRoutes } from './routes/work.js';
 import { handleInitiativeRoutes } from './routes/initiative.js';
+import { handleTiebaRoutes } from './routes/tieba.js';
+import { handleReminderRoutes } from './routes/reminders.js';
+import { handleInstancesRoutes } from './routes/instances.js';
+import { maskUin, resolveInstanceIdentity } from '../core/instances/registry.js';
+import { collectQqLoginVerification } from '../core/health/qq-login-evidence.js';
 
 export function startConsoleServer(app, { portOverride = null, hostOverride = null } = {}) {
   const cfg = app.getConfig();
@@ -67,6 +77,44 @@ export function startConsoleServer(app, { portOverride = null, hostOverride = nu
         });
       }
 
+      if (url.pathname === '/api/instance-meta' && req.method === 'GET') {
+        if (requestScope(req) !== 'local') {
+          return sendJson(res, 403, { ok: false, message: '实例元信息仅限本机回环查询' });
+        }
+        const liveCfg = app.getConfig();
+        const identity = resolveInstanceIdentity(liveCfg, app.paths, actualPort);
+        const busStat = app.eventBus?.status ? app.eventBus.status() : {};
+        const qqStat = app.qqWs?.status ? app.qqWs.status() : {};
+        const memStats = app.memoryService?.stats ? app.memoryService.stats() : {};
+        const qqEnabled = liveCfg.qq?.enabled !== false;
+        const snowlumaEnabled = Boolean(liveCfg.snowluma?.enabled);
+        const qqVerification = await collectQqLoginVerification({
+          qqEnabled, snowlumaEnabled, targetUin: liveCfg.snowluma?.targetUin,
+          getWsStatus: () => qqStat,
+          checkLogin: typeof app.onebot?.checkLoginStatus === 'function' ? () => app.onebot.checkLoginStatus() : null,
+        });
+        return sendJson(res, 200, {
+          ok: true,
+          id: identity.id,
+          characterId: identity.characterId,
+          selfName: identity.selfName,
+          accent: identity.accent,
+          port: actualPort,
+          stopped: Boolean(busStat.stop?.stopped),
+          qq: {
+            enabled: qqEnabled,
+            snowlumaEnabled,
+            wsConnected: Boolean(qqStat.connected),
+            targetUinMasked: maskUin(liveCfg.snowluma?.targetUin),
+            verification: qqVerification,
+          },
+          memory: {
+            topics: Number(memStats.topics || 0),
+          },
+        });
+      }
+
+      if (url.pathname === '/internal/studio') return await handlePeer({app,req,res});
       if (!auth.gate(req, res, url)) return undefined;
 
       if (mutating && url.pathname.startsWith('/api/')) {
@@ -75,20 +123,28 @@ export function startConsoleServer(app, { portOverride = null, hostOverride = nu
       }
 
       if (url.pathname.startsWith('/api/')) {
-        const ctx = { req, res, url, app, auth };
+        const ctx = { req, res, url, app, auth, getPort: () => actualPort };
+        if (await handleMemoryLinksRoutes(ctx) || res.headersSent) return undefined;
+        if (await handleStudioRoutes(ctx) || res.headersSent) return undefined;
+        if (await handleHealthRoutes(ctx) || res.headersSent) return undefined;
+        if (await handleLifeRoutes(ctx) || res.headersSent) return undefined;
         if (await handleOverviewRoutes(ctx) || res.headersSent) return undefined;
+        if (await handleInstancesRoutes(ctx) || res.headersSent) return undefined;
         if (await handleBrainRoutes(ctx) || res.headersSent) return undefined;
         if (await handleChannelsRoutes(ctx) || res.headersSent) return undefined;
         if (await handleMemoryRoutes(ctx) || res.headersSent) return undefined;
         if (await handleOpsRoutes(ctx) || res.headersSent) return undefined;
         if (await handleAccessRoutes(ctx) || res.headersSent) return undefined;
         if (await handleTownRoutes(ctx) || res.headersSent) return undefined;
+        if (await handleAudioWorkbenchRoutes(ctx) || res.headersSent) return undefined;
         if (await handleMediaRoutes(ctx) || res.headersSent) return undefined;
         if (await handleArtifactsRoutes(ctx) || res.headersSent) return undefined;
         if (await handleWorkRoutes(ctx) || res.headersSent) return undefined;
         if (await handleInitiativeRoutes(ctx) || res.headersSent) return undefined;
         if (await handleInboxRoutes(ctx) || res.headersSent) return undefined;
         if (await handleNotesRoutes(ctx) || res.headersSent) return undefined;
+        if (await handleTiebaRoutes(ctx) || res.headersSent) return undefined;
+        if (await handleReminderRoutes(ctx) || res.headersSent) return undefined;
         return sendJson(res, 404, { ok: false, message: `未知接口：${url.pathname}` });
       }
 

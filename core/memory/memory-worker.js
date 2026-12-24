@@ -15,18 +15,50 @@
  *
  * 这个文件**不 import 任何桥接/插件模块**，只依赖 memory-db.js，方便插件侧与脚本侧都用。
  */
-import fs from 'node:fs';
-import path from 'node:path';
 import {
   openDb, pendingRows, heldRows, segmentRows, insertTopic, insertFragment,
   markRows, dropStaleHeld, pruneWindow, archiveColdTopics, saveJobState, jobState, dayKey, stats,
-  promoteTopic, getProfile, upsertProfile, upsertFact, ensureSubjectForOwner, upsertPage, updateTopicTitle, REGIONS,
+  promoteTopic, getProfile, upsertProfile, upsertFact, normalizeFactKind, ensureSubjectForOwner, upsertPage, updateTopicTitle, REGIONS,
   listScenes, upsertScene, upsertSceneEdge, setSceneForgetLevel, linkTopicToMatchingScenes, SCENE_EDGE_KINDS,
-  resolveDbFile, refreshSceneQuotes, collectSceneTombstones, deleteSceneCascade,
+  refreshSceneQuotes, collectSceneTombstones,
   markMemorySuperseded, listTopicsForAudit,
 } from './memory-db.js';
+import crypto from 'node:crypto';
+import { saveClaim } from './memory-claims.js';
+import { verifiedCurrentFact } from './memory-integrity.js';
+import { hotTopicSql,hotSceneSql,cutoff } from './memory-access.js';
 import { extractFacts, looksFactful } from './memory-facts.js';
 import { cleanForMemoryTitle, cleanInboundText, isNoiseOnlyText, normalizeRelativeDatesInText, checkSummaryQuality } from './text-cleaner.js';
+import {
+  REVIEW_SYSTEM_PROMPT,
+  DREAM_SYSTEM_PROMPT,
+  SCENE_DREAM_SYSTEM_PROMPT,
+  CONSOLIDATE_SYSTEM_PROMPT,
+  AUDIT_SYSTEM_PROMPT,
+  PROFILE_SYSTEM_PROMPT,
+  buildReviewPrompt,
+  buildDreamPrompt,
+  buildSceneDreamPrompt,
+  buildConsolidatePrompt,
+  buildAuditPrompt,
+  buildProfilePrompt,
+  askJsonWithFallback,
+} from './memory-worker-prompts.js';
+
+export {
+  REVIEW_SYSTEM_PROMPT,
+  DREAM_SYSTEM_PROMPT,
+  SCENE_DREAM_SYSTEM_PROMPT,
+  CONSOLIDATE_SYSTEM_PROMPT,
+  AUDIT_SYSTEM_PROMPT,
+  PROFILE_SYSTEM_PROMPT,
+  buildReviewPrompt,
+  buildDreamPrompt,
+  buildSceneDreamPrompt,
+  buildConsolidatePrompt,
+  buildAuditPrompt,
+  buildProfilePrompt,
+};
 
 const HOLD_MS = 2 * 60 * 60 * 1000;      // 单边段最多挂 2 小时
 const MONOLOGUE_MIN_CHARS = 40;          // 单边独白够长才降级成零碎记忆
@@ -34,7 +66,7 @@ const MONOLOGUE_MIN_CHARS = 40;          // 单边独白够长才降级成零碎
 // 排在 00:05 的作业等于永远不跑。实际值由 config.json 的 memory.window 覆盖。
 const WINDOW_HOUR = 6;
 const WINDOW_MINUTE = 30;
-const WINDOW_DAYS = 3;                    // D-3（2026-11-22 主人：daily 话题留 3 天再清）
+const WINDOW_DAYS = 14;                    // D-3（2026-11-22 主人：daily 话题留 3 天再清）
 
 // 群聊「旁观话题」门槛（2026-11-15 主人要求：群里跟她无关的内容也按话题存）。
 // 为什么不用「有 self 就建」那一套：群里她常常整段不插话，但那段对话对别人是记忆。
@@ -127,36 +159,54 @@ function buildAmbientTopic(seg, db) {
  * 返回 { scanned, written, rows }：写进 job_state 的 stats 里，出问题时能看出来是「没抽到」
  * 还是「没扫描」。
  */
+function verifiedFactSource(db,row){
+  const id=Number(row?.source_cache_id||row?.id)||0;
+  let stored=id?db.prepare("SELECT id,conversation_key AS ck,owner_id AS oid,speaker_id,role,at,source_message_id,source_role,fact_text,attachment_ids FROM cache_msg WHERE id=?").get(id):null;
+  if(!stored&&row?.source_message_id&&row?.source_role&&row?.speaker_id&&row?.at){
+    stored=db.prepare("SELECT m.source_cache_id AS id,t.conversation_key AS ck,t.owner_id AS oid,m.speaker_id,m.role,m.at,m.source_message_id,m.source_role,m.fact_text,m.attachment_ids FROM topic_msg m JOIN topic t ON t.id=m.topic_id WHERE m.source_message_id=? AND m.source_role=? AND m.speaker_id=? AND m.at=? AND m.role='user'").get(row.source_message_id,row.source_role,row.speaker_id,row.at)||null;
+  }
+  // Old rows without persisted raw-text lineage and explicit message identity
+  // are historical text only; never manufacture stable personal facts from them.
+  if(!stored||stored.role!=='user'||!stored.source_message_id||!stored.source_role||!stored.fact_text||
+      !/^\d{5,15}$/.test(String(stored.speaker_id||''))||!/^(private|group):/.test(stored.ck)||
+      (stored.ck.startsWith('private:')&&stored.ck!=='private:'+stored.speaker_id))return null;
+  if(row.source_message_id && String(row.source_message_id)!==String(stored.source_message_id))return null;
+  if(row.source_role && String(row.source_role)!==String(stored.source_role))return null;
+  if(row.speaker_id && String(row.speaker_id)!==String(stored.speaker_id))return null;
+  if(row.at && Number(row.at)!==Number(stored.at))return null;
+  if(row.fact_text && String(row.fact_text)!==String(stored.fact_text))return null;
+  try{const a=JSON.parse(String(stored.attachment_ids||'[]'));if(!Array.isArray(a)||a.length)return null;}catch{return null;}
+  return stored;
+}
+function saveVerifiedAutoFact(db,stored,f){
+  const owner=String(stored.speaker_id),ck=String(stored.ck),fact={
+    kind:normalizeFactKind(f.kind),label:String(f.label||'记录'),text:String(f.text||''),
+    privacy:f.privacy==='secret'?'secret':'private',weight:Number(f.weight)||3
+  };
+  const old=db.prepare('SELECT * FROM fact WHERE owner_id=? AND kind=? AND label=?').get(owner,fact.kind,fact.label);
+  const rank={normal:0,private:1,secret:2};
+  if(old){
+    const same=String(old.text).trim()===fact.text.trim() && String(old.claim_status||'active')==='active';
+    if(!same)return {ok:false,code:'fact_conflict_requires_confirmation'};
+    if((rank[old.privacy]??-1)>=rank[fact.privacy]&&verifiedCurrentFact(db,old))return {ok:true,id:old.id,duplicate:true};
+    if((rank[old.privacy]??-1)>rank[fact.privacy])fact.privacy=old.privacy;
+    // The same legacy value with fresh verified source is allowed to acquire a
+    // verified revision; an unverified historical projection is never enough.
+  }
+  const idempotencyKey='auto-raw:'+crypto.createHash('sha256').update(JSON.stringify([stored.source_role,ck,stored.source_message_id,fact.kind,fact.label,fact.text])).digest('hex').slice(0,48);
+  return saveClaim({db,ownerId:owner,actor:'auto',source:'auto',relation:'new',...fact,requireEvidence:true,evidenceText:stored.fact_text,sourceExcerpt:stored.fact_text,
+    requestId:stored.source_message_id,speakerId:owner,messageAt:stored.at,roleKey:stored.source_role,conversationKey:ck,cacheMsgId:stored.id,
+    dayKey:dayKey(Number(stored.at)),sessionKey:ck.startsWith('private:')?'owner:private':ck,eventType:ck.startsWith('group:')?'qq:group-message':'qq:private-message',idempotencyKey});
+}
 export function extractFactsFromRows(rows = [], { db: conn, log } = {}) {
-  const db = conn || openDb();
-  const out = { scanned: 0, written: 0, ids: [] };
-  for (const row of rows) {
-    if (String(row.role || '') !== 'user') continue;
-    const text = String(row.text || '');
-    if (!looksFactful(text)) continue;
-    out.scanned += 1;
-    let list = [];
-    try { list = extractFacts(text); } catch { list = []; }
-    const ck = String(row.ck || row.conversation_key || '');
-    const sid = String(row.speaker_id || '').trim();
-    const factOwnerId = (ck.startsWith('group:') && sid) ? sid : (row.oid || row.owner_id || 'unknown');
-    for (const f of list) {
-      try {
-        const res = upsertFact({
-          ownerId: factOwnerId,
-          kind: f.kind,
-          label: f.label,
-          text: f.text,
-          privacy: f.privacy,
-          weight: f.weight,
-          source: 'auto',
-          at: Number(row.at) || Date.now(),
-          db,
-        });
-        if (res && res.ok) { out.written += 1; out.ids.push(res.id); }
-      } catch (error) {
-        try { if (log) log('[记忆] 事实写入失败：' + (error?.message ?? error)); } catch {}
-      }
+  const db=conn||openDb(),out={scanned:0,written:0,skipped:0,ids:[]};
+  for(const row of rows){
+    if(String(row.role||'')!=='user')continue;
+    const stored=verifiedFactSource(db,row);if(!stored||!looksFactful(stored.fact_text))continue;
+    out.scanned++;
+    for(const f of extractFacts(stored.fact_text)){
+      try{const r=saveVerifiedAutoFact(db,stored,f);if(r?.ok){if(r.duplicate||r.idempotent)out.skipped++;else{out.written++;if(r.id||r.factId)out.ids.push(r.id||r.factId);}}else out.skipped++;}
+      catch{out.skipped++;if(log)log('[记忆] 原话事实写入失败（保留来源，等待核验）');}
     }
   }
   return out;
@@ -172,13 +222,42 @@ export function extractFactsFromRows(rows = [], { db: conn, log } = {}) {
 export function backfillFacts({ db: conn, limit = 5000, log } = {}) {
   const db = conn || openDb();
   const rows = db.prepare(
-    "SELECT id, conversation_key AS ck, owner_id AS oid, speaker_id, role, text, at, day_key FROM cache_msg "
-    + "WHERE role = 'user' ORDER BY at DESC LIMIT ?",
+    "SELECT id, conversation_key AS ck, owner_id AS oid, speaker_id, role, text, at, day_key,source_message_id,source_role,fact_text,attachment_ids FROM cache_msg "
+    + "WHERE role = 'user' AND fact_text<>'' AND source_message_id<>'' AND source_role<>'' ORDER BY at DESC LIMIT ?",
   ).all(Number(limit) || 5000);
   const res = extractFactsFromRows(rows, { db, log });
   let facts = 0;
-  try { facts = Number(db.prepare('SELECT COUNT(*) AS n FROM fact').get().n) || 0; } catch {}
+  try { facts = Number(db.prepare("SELECT COUNT(*) AS n FROM fact WHERE claim_status = 'active'").get().n) || 0; } catch {}
   return { ok: true, rows: rows.length, ...res, facts };
+}
+
+/** Host-only task lifecycle sync. Activity is derived from verified personal
+ * task claims, not from model-generated importance, title or guesswork. */
+export function syncVerifiedTaskActivity({db:conn,topicIds=null,claimId=0,now=Date.now()}={}){
+  const db=conn||openDb(),ids=Array.isArray(topicIds)?[...new Set(topicIds.map(String))].slice(0,400):null;
+  if(ids&&!ids.length)return {ok:true,topics:0,scenes:0};
+  const joined=" FROM topic_msg m JOIN topic t ON t.id=m.topic_id JOIN memory_claim_evidence e ON e.source_message_id<>'' AND e.source_message_id=m.source_message_id AND e.source_role=m.source_role AND e.speaker_id=m.speaker_id AND e.message_at=m.at AND e.conversation_key=t.conversation_key JOIN memory_claim_revision r ON r.evidence_id=e.id JOIN fact f ON f.id=r.claim_id AND f.owner_id=e.speaker_id AND f.kind='note' AND f.label LIKE '待办:%'";
+  const args=[];let where=" WHERE COALESCE(t.suppressed,0)=0";
+  if(ids){where+=" AND t.id IN ("+ids.map(()=>'?').join(',')+")";args.push(...ids);}
+  if(Number(claimId)>0){where+=" AND f.id=?";args.push(Number(claimId));}
+  const topics=db.prepare("SELECT DISTINCT t.id"+joined+where+" ORDER BY t.ended_at ASC LIMIT 400").all(...args);
+  const affectedScenes=new Set();let changed=0,scenes=0;
+  for(const {id} of topics){
+    const rows=db.prepare("SELECT DISTINCT f.*,r.revision_no AS source_revision"+joined+" WHERE t.id=?").all(id);
+    const open=rows.some(r=>r.source_revision===r.claim_revision && verifiedCurrentFact(db,r,now));
+    const closed=!open&&rows.some(r=>String(r.claim_status)==='cancelled'&&db.prepare("SELECT 1 ok FROM memory_claim_revision rr JOIN memory_claim_evidence ee ON ee.id=rr.evidence_id WHERE rr.claim_id=? AND rr.revision_no=? AND rr.status='cancelled' AND ee.source_message_id<>'' AND ee.source_role<>'' AND ee.speaker_id=?").get(r.id,r.claim_revision,r.owner_id));
+    if(!open&&!closed)continue;
+    const state=open?'open':'closed';
+    changed+=Number(db.prepare("UPDATE topic SET activity_state=?,importance=CASE WHEN ?='open' THEN MAX(importance,50) ELSE importance END WHERE id=? AND (activity_state<>? OR (?='open' AND importance<50))").run(state,state,id,state,state).changes);
+    for(const a of db.prepare('SELECT scene_id FROM memory_topic_scene WHERE topic_id=?').all(id))affectedScenes.add(String(a.scene_id));
+  }
+  for(const id of affectedScenes){
+    const links=db.prepare('SELECT t.activity_state,t.importance FROM memory_topic_scene l JOIN topic t ON t.id=l.topic_id WHERE l.scene_id=? AND COALESCE(t.suppressed,0)=0').all(id);
+    const state=links.some(t=>t.activity_state==='open'&&Number(t.importance)>=50)?'open':links.some(t=>t.activity_state==='closed')?'closed':'';
+    if(!state)continue;
+    scenes+=Number(db.prepare("UPDATE memory_scene SET activity_state=?,importance=CASE WHEN ?='open' THEN MAX(importance,50) ELSE importance END WHERE id=? AND COALESCE(suppressed,0)=0 AND (activity_state<>? OR (?='open' AND importance<50))").run(state,state,id,state,state).changes);
+  }
+  return {ok:true,topics:changed,scenes};
 }
 
 export function runSplit(opts = {}) {
@@ -273,6 +352,7 @@ export function runSplit(opts = {}) {
     saveJobState('split', { lastRunAt: Date.now(), lastError: out.errors[0] || '', stats: { segments: out.segments, topics: out.topics.length, held: out.held, fragments: out.fragments, facts: Number(out.facts) || 0 } }, { db });
   } catch {}
   if (out.errors.length) log('[memory] 切分告警：' + out.errors.slice(0, 3).join(' | '));
+  if(!opts.dryRun)try {syncVerifiedTaskActivity({db,topicIds:out.topics,now:Number(opts.now)||Date.now()});}catch{out.errors.push('task_activity_sync');}
   return out;
 }
 
@@ -302,33 +382,6 @@ export function reviewCandidates({ targetDay, db: conn, perOwner = 12, maxChars 
   return { day, topics, fragments };
 }
 
-/** 复核用的 prompt（模型只回 JSON）。 */
-export function buildReviewPrompt(cand, days = WINDOW_DAYS) {
-  const lines = [];
-  lines.push('下面是 ' + cand.day + '（' + days + ' 天前）留下的记忆条目。判断哪些「以后还值得记住」，只回 JSON，不要解释。');
-  lines.push('');
-  lines.push('## 话题');
-  if (!cand.topics.length) lines.push('（无）');
-  for (const item of cand.topics) {
-    lines.push('- ' + item.id + ' | ' + item.title + (item.summary && item.summary !== item.title ? ' | ' + item.summary : ''));
-  }
-  lines.push('');
-  lines.push('## 零碎');
-  if (!cand.fragments.length) lines.push('（无）');
-  for (const frag of cand.fragments) {
-    lines.push('- #' + frag.id + ' [' + (frag.facet || 'note') + '] ' + frag.text);
-  }
-  lines.push('');
-  lines.push('判断标准：称呼、约定、雷区、身份事实、长期偏好、未完成的事 → 值得；');
-  lines.push('一次性的寒暄、当天的心情、已经被后来的话推翻的内容 → 不值得。');
-  lines.push('');
-  lines.push('要求：');
-  lines.push('1) 只输出一个 JSON 对象：{"promote":["话题id或#零碎id"],"rewrite":[{"id":"话题id","title":"不超过20字","summary":"不超过60字"}],"reason":"一句话"}');
-  lines.push('2) promote 里只能出现上面列出的 id；宁少不多，没有就空数组。');
-  lines.push('3) rewrite 只对话题用，改的是给人看的标题与摘要，不要编造原文没有的事实。');
-  return lines.join('\n');
-}
-
 /** 从模型输出里抠出 JSON（容忍围栏与前后废话）。围栏字符用 charCode 拼，避免本文件出现三反引号。 */
 export function parseReviewJson(text) {
   const FENCE = String.fromCharCode(96, 96, 96);
@@ -338,6 +391,152 @@ export function parseReviewJson(text) {
   const end = raw.lastIndexOf('}');
   if (start < 0 || end <= start) return null;
   try { return JSON.parse(raw.slice(start, end + 1)); } catch { return null; }
+}
+
+/** 判断 JSON 文本是否疑似截断（括号/引号未闭合），绝不放宽解析接受损坏 JSON。 */
+function looksTruncatedJson(text) {
+  const FENCE = String.fromCharCode(96, 96, 96);
+  const raw = String(text || '').trim().split(FENCE + 'json').join('').split(FENCE).join('').trim();
+  const start = raw.search(/[\{\[]/);
+  if (start < 0) return false;
+  const sub = raw.slice(start);
+  let inStr = false;
+  let escape = false;
+  let braces = 0;
+  let brackets = 0;
+  for (let i = 0; i < sub.length; i += 1) {
+    const ch = sub[i];
+    if (inStr) {
+      if (escape) { escape = false; continue; }
+      if (ch === '\\') { escape = true; continue; }
+      if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === '"') inStr = true;
+    else if (ch === '{') braces += 1;
+    else if (ch === '}') braces -= 1;
+    else if (ch === '[') brackets += 1;
+    else if (ch === ']') brackets -= 1;
+  }
+  return inStr || braces > 0 || brackets > 0;
+}
+
+export function classifyModelJsonFailure({ text = '', parsed = null, error = null, finishReason = '', validate = null } = {}) {
+  if (error) return 'upstream_error';
+  if (String(finishReason || '').toLowerCase() === 'length') return 'truncated';
+  if (parsed === null || parsed === undefined) {
+    const raw = String(text || '').trim();
+    if (!raw) return 'unknown';
+    if (looksTruncatedJson(raw)) return 'truncated';
+    return 'non_json';
+  }
+  if (typeof parsed !== 'object' || Array.isArray(parsed)) return 'schema_mismatch';
+  if (typeof validate === 'function' && !validate(parsed)) return 'schema_mismatch';
+  return 'unknown';
+}
+
+function isPlainObj(v) {
+  return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+}
+
+function isStringArray(v) {
+  return Array.isArray(v) && v.every((x) => typeof x === 'string');
+}
+
+function isValidConsolidatePayload(obj, { topicIds = null, fragIds = null } = {}) {
+  if (!isPlainObj(obj)) return false;
+  const arrayKeys = ['topics', 'scenes', 'facts', 'fragments'];
+  let hasKnownKey = Object.prototype.hasOwnProperty.call(obj, 'reason');
+  if (Object.prototype.hasOwnProperty.call(obj, 'reason') && typeof obj.reason !== 'string') return false;
+  for (const k of arrayKeys) {
+    if (Object.prototype.hasOwnProperty.call(obj, k)) {
+      hasKnownKey = true;
+      if (!Array.isArray(obj[k])) return false;
+    }
+  }
+  if (!hasKnownKey) return false;
+
+  if (Array.isArray(obj.topics)) {
+    for (const item of obj.topics) {
+      if (!isPlainObj(item)) return false;
+      const id = typeof item.id === 'string' ? item.id.trim() : '';
+      if (!id) return false;
+      if (topicIds && !topicIds.has(id)) return false;
+      if (item.status !== undefined && !['rewrite','unchanged'].includes(item.status)) return false;
+      if (item.title !== undefined && typeof item.title !== 'string') return false;
+      if (item.summary !== undefined && typeof item.summary !== 'string') return false;
+      if (item.keywords !== undefined && !isStringArray(item.keywords)) return false;
+      if (item.importance !== undefined && (!Number.isFinite(Number(item.importance)))) return false;
+      if (item.supersedesId !== undefined && typeof item.supersedesId !== 'string') return false;
+    }
+  }
+
+  if (Array.isArray(obj.scenes)) {
+    for (const item of obj.scenes) {
+      if (!isPlainObj(item)) return false;
+      const title = typeof item.title === 'string' ? item.title.trim() : '';
+      if (!title) return false;
+      if (!Array.isArray(item.topicIds) || !item.topicIds.length) return false;
+      for (const tidRaw of item.topicIds) {
+        const tid = typeof tidRaw === 'string' ? tidRaw.trim() : '';
+        if (!tid) return false;
+        if (topicIds && !topicIds.has(tid)) return false;
+      }
+      if (item.kind !== undefined && item.kind !== '' && item.kind !== 'episode' && item.kind !== 'schema') return false;
+      if (item.cues !== undefined && !isStringArray(item.cues)) return false;
+      if (item.summary !== undefined && typeof item.summary !== 'string') return false;
+      if (item.pattern !== undefined && typeof item.pattern !== 'string') return false;
+      if (item.responseHint !== undefined && typeof item.responseHint !== 'string') return false;
+      if (item.response_hint !== undefined && typeof item.response_hint !== 'string') return false;
+      if (item.supersedesSceneId !== undefined && typeof item.supersedesSceneId !== 'string') return false;
+      if (item.confidence !== undefined && !Number.isFinite(Number(item.confidence))) return false;
+      if (item.importance !== undefined && !Number.isFinite(Number(item.importance))) return false;
+    }
+  }
+
+  if (Array.isArray(obj.facts)) {
+    for (const item of obj.facts) {
+      if (!isPlainObj(item)) return false;
+      const oid = typeof item.ownerId === 'string' ? item.ownerId.trim() : '';
+      const text = typeof item.text === 'string' ? item.text.trim() : '';
+      if (!oid || !text) return false;
+      if (item.topicId !== undefined && typeof item.topicId !== 'string') return false;
+      if (item.kind !== undefined && typeof item.kind !== 'string') return false;
+      if (item.label !== undefined && typeof item.label !== 'string') return false;
+      if (item.privacy !== undefined && item.privacy !== '' && !['normal', 'private', 'secret'].includes(item.privacy)) return false;
+    }
+  }
+
+  if (Array.isArray(obj.fragments)) {
+    for (const item of obj.fragments) {
+      if (!isPlainObj(item)) return false;
+      const rawId = item.id;
+      const id = (typeof rawId === 'number' || (typeof rawId === 'string' && rawId.trim() !== '')) ? Number(rawId) : NaN;
+      if (!Number.isFinite(id)) return false;
+      if (fragIds && !fragIds.has(id)) return false;
+      if (item.status !== undefined && item.status !== '' && !['promoted', 'deferred', 'archived'].includes(String(item.status).toLowerCase())) return false;
+      if (item.note !== undefined && typeof item.note !== 'string') return false;
+    }
+  }
+
+  return true;
+}
+
+function readJobStats(row) {
+  if (!row?.stats) return {};
+  try {
+    const obj = JSON.parse(String(row.stats));
+    return obj && typeof obj === 'object' ? obj : {};
+  } catch {
+    return {};
+  }
+}
+
+function computeJobBackoff({ prevStats = {}, now = Date.now(), minMs = 2 * 60_000, maxMs = 30 * 60_000 } = {}) {
+  const prevBackoff = Math.max(0, Number(prevStats?.backoffMs) || 0);
+  const backoffMs = prevBackoff ? Math.min(maxMs, prevBackoff * 2) : minMs;
+  const failCount = Math.max(0, Number(prevStats?.failCount) || 0) + 1;
+  return { failCount, backoffMs, nextRetryAt: now + backoffMs };
 }
 
 /**
@@ -358,14 +557,14 @@ export async function runReview(opts = {}) {
   if (!opts.force && !check.due) return { ok: true, skipped: check.reason, targetDay };
   if (!targetDay) return { ok: true, skipped: 'no-target', targetDay: '' };
 
-  const preserveTimeline = opts.preserveTimeline !== false;
+  const preserveTimeline = true;
   const cand = reviewCandidates({ targetDay, db });
   const reviewed = cand.topics.length + cand.fragments.length;
   if (!reviewed) {
     // 没东西可复核：preserveTimeline=true 时仅冷存低分话题不删原文，不花钱调模型
     const res = opts.dryRun
       ? { ok: true, dryRun: true, deleted: {} }
-      : (preserveTimeline ? archiveColdTopics({ targetDay, db }) : pruneWindow({ targetDay, trashDir: opts.trashDir, db }));
+      : (preserveTimeline ? archiveColdTopics({ targetDay, db, now }) : pruneWindow({ targetDay, trashDir: opts.trashDir, db }));
     try {
       saveJobState('window', { dayKey: check.today || ymd(now), cursor: targetDay, state: 'done', lastRunAt: now, lastError: '', stats: { reviewed: 0, promoted: 0, preservedTimeline: preserveTimeline, cooledTopics: res.cooledTopics || 0, deleted: res.deleted || {} } }, { db });
     } catch {}
@@ -379,22 +578,46 @@ export async function runReview(opts = {}) {
 
   let decision = null;
   let askError = '';
+  let errorClass = '';
+  let outputLength = 0;
+  let modelCalls = 0;
+  let finishReason = '';
+  const countedAsk = (p) => { modelCalls += 1; return ask(p); };
   try {
-    const text = await ask({
-      system: '你是 Stellar 的记忆复核器。只输出 JSON。',
+    const out = await askJsonWithFallback({
+      ask: countedAsk,
+      system: REVIEW_SYSTEM_PROMPT,
       user: buildReviewPrompt(cand, windowDays(opts.window)),
       maxTokens: 1200,
-      reasoningEffort: 'low',
+      primaryEffort: opts.reasoningEffort || 'none',
+      fallbackEffort: 'low',
+      parse: parseReviewJson,
     });
-    decision = parseReviewJson(text);
-    if (!decision) askError = 'model-returned-non-json';
+    outputLength = Number(out.outputLength) || 0;
+    finishReason = String(out.finishReason || '');
+    decision = out.parsed;
+    if (!decision || typeof decision !== 'object' || Array.isArray(decision)) {
+      errorClass = classifyModelJsonFailure({ text: out.text, parsed: decision, finishReason });
+      decision = null;
+      askError = `${errorClass}:review`;
+    }
   } catch (error) {
-    askError = error && error.message ? error.message : String(error);
+    errorClass = classifyModelJsonFailure({ error });
+    askError = `${errorClass}:review`;
   }
   if (!decision) {
-    try { saveJobState('window', { dayKey: check.today || ymd(now), cursor: targetDay, state: 'failed', lastRunAt: now, lastError: askError, stats: { reviewed } }, { db }); } catch {}
-    log('[memory] 复核失败（不删除，等下一轮）：' + askError);
-    return { ok: false, error: askError, targetDay, reviewed };
+    const prevWin = jobState('window', { db });
+    const backoff = computeJobBackoff({ prevStats: readJobStats(prevWin), now });
+    try {
+      saveJobState('window', {
+        state: 'failed',
+        lastRunAt: now,
+        lastError: askError,
+        stats: { stage: 'review', errorClass: errorClass || 'unknown', reviewed, outputLength, modelCalls, failCount: backoff.failCount, backoffMs: backoff.backoffMs, nextRetryAt: backoff.nextRetryAt, lastAttemptDay: check.today || ymd(now) },
+      }, { db });
+    } catch {}
+    log(`[memory] 复核失败（不删除、不推进游标，${Math.round(backoff.backoffMs / 60_000)}m 后重试）：${askError}`);
+    return { ok: false, error: askError, errorClass: errorClass || 'unknown', stage: 'review', targetDay, reviewed, outputLength, modelCalls, nextRetryAt: backoff.nextRetryAt, backoffMs: backoff.backoffMs };
   }
 
   const topicIds = new Set(cand.topics.map((item) => item.id));
@@ -423,8 +646,10 @@ export async function runReview(opts = {}) {
     const id = String((item && item.id) || '').trim();
     if (!topicIds.has(id)) continue;
     const title = String((item && item.title) || '').replace(/\s+/g, ' ').trim().slice(0, 24);
-    const summary = String((item && item.summary) || '').replace(/\s+/g, ' ').trim().slice(0, 80);
-    if (!title && !summary) continue;
+    const summary = String((item && item.summary) || '').replace(/\s+/g,' ').trim().slice(0,80);
+    if(!title&&!summary)continue;
+    const original=db.prepare('SELECT text FROM topic_msg WHERE topic_id=? ORDER BY seq').all(id).map(r=>r.text).join('\n');
+    if(summary&&!checkSummaryQuality({summary,rawText:original}).ok){errors.push('rewrite_quality:'+id);continue;}
     try {
       const up = updateTopicTitle({ topicId: id, title, summary, source: 'auto', reason: 'review', db });
       if (up.ok) rewritten += 1;
@@ -436,7 +661,7 @@ export async function runReview(opts = {}) {
   let cooledTopics = 0;
   if (!opts.dryRun) {
     if (preserveTimeline) {
-      const res = archiveColdTopics({ targetDay, db });
+      const res = archiveColdTopics({ targetDay, db, now });
       if (res.ok) {
         deleted = res.deleted || {};
         cooledTopics = Number(res.cooledTopics) || 0;
@@ -472,7 +697,7 @@ export async function runReview(opts = {}) {
 /** 复核窗口留几天：以 memory.window.days 为准（1–14），没配才回落到 WINDOW_DAYS。 */
 export function windowDays(win) {
   const n = Math.floor(Number(win && win.days));
-  return Number.isFinite(n) && n >= 1 && n <= 14 ? n : WINDOW_DAYS;
+  return Number.isFinite(n) && n >= 1 && n <= 365 ? n : WINDOW_DAYS;
 }
 
 export function windowDue({ now = Date.now(), db: conn, window: win } = {}) {
@@ -507,10 +732,10 @@ export function runWindow(opts = {}) {
     const s = stats({ db });
     return { ok: true, dryRun: true, targetDay, before: s };
   }
-  const preserveTimeline = opts.preserveTimeline !== false;
+  const preserveTimeline = true;
   try {
     const res = preserveTimeline
-      ? archiveColdTopics({ targetDay, db })
+      ? archiveColdTopics({ targetDay, db, now })
       : pruneWindow({ targetDay, trashDir: opts.trashDir, db });
     saveJobState('window', { dayKey: check.today || ymd(now), cursor: targetDay, state: 'done', lastRunAt: now, lastError: '', stats: { preservedTimeline: preserveTimeline, cooledTopics: res.cooledTopics || 0, deleted: res.deleted || {} } }, { db });
     log(preserveTimeline
@@ -531,69 +756,70 @@ export function runWindow(opts = {}) {
  * 做梦（2026-11-27）：读最近 days 天还没整理过的原始话题，改写标题/摘要、写主体页、路由零碎。
  * 硬规则：没有模型通道 / JSON 坏 → 整轮不写、不标记 dreamed_at（prune 会因 dreamed_at=0 保留原文）。
  */
-export function dreamBacklog({ targetDay = '', db: conn, days = WINDOW_DAYS } = {}) {
-  const db = conn || openDb();
-  const since = targetDay || ymd(Date.now() - days * 86400000);
-  try {
-    const row = db.prepare("SELECT COUNT(*) AS n FROM topic WHERE day_key >= ? AND COALESCE(dreamed_at, 0) = 0 AND tier = 'daily'").get(since);
-    return Number(row && row.n ? row.n : 0);
-  } catch { return 0; }
+function pendingTopicWhere(db,allowColdBackfill=false) {
+  const hasActivity=db.prepare("PRAGMA table_info(topic)").all().some(c=>c.name==='activity_state');
+  const open=hasActivity?" OR (activity_state='open' AND importance>=50)":"";
+  return "(tier='daily'"+open+") AND COALESCE(dreamed_at,0)=0 AND COALESCE(suppressed,0)=0 AND COALESCE(superseded_by,'')='' AND COALESCE(life_state,'')<>'superseded'"+(allowColdBackfill?'':" AND (COALESCE(life_state,'')<>'cold' AND COALESCE(activity_state,'')<>'closed'"+open+")");
+}
+function scopeWindow(db) {
+  const hasActivity=db.prepare("PRAGMA table_info(topic)").all().some(c=>c.name==='activity_state');
+  return hasActivity?"(day_key>=? OR (activity_state='open' AND importance>=50))":"day_key>=?";
+}
+export function dreamBacklog({targetDay='',db:conn,days=WINDOW_DAYS,now=Date.now(),allowColdBackfill=false}={}){
+  const db=conn||openDb(),floor=ymd(now-30*86400000),wanted=targetDay||ymd(now-windowDays({days})*86400000),since=allowColdBackfill?wanted:(wanted<floor?floor:wanted);
+  return Number(db.prepare("SELECT COUNT(*) n FROM topic WHERE "+pendingTopicWhere(db,allowColdBackfill)+" AND "+scopeWindow(db)+" AND day_key<=?").get(since,ymd(now))?.n||0);
 }
 
-export function dreamCandidates({ now = Date.now(), db: conn, days = WINDOW_DAYS, maxTopics = 12, maxChars = 1200 } = {}) {
-  const db = conn || openDb();
-  const since = ymd(now - days * 86400000);
-  const topics = db.prepare(
-    "SELECT id, owner_id, title, summary, subject_id, day_key, scope FROM topic WHERE day_key >= ? AND COALESCE(dreamed_at, 0) = 0 AND tier = 'daily' ORDER BY day_key DESC, ended_at DESC LIMIT ?",
-  ).all(since, Math.max(1, Math.min(40, Number(maxTopics) || 12)));
-  const out = [];
-  for (const t of topics) {
-    const msgs = db.prepare('SELECT role, speaker_name, text FROM topic_msg WHERE topic_id = ? ORDER BY seq').all(t.id);
-    let used = 0;
-    const lines = [];
-    for (const m of msgs) {
-      const text = String(m.text || '').replace(/\s+/g, ' ').trim();
-      if (!text) continue;
-      const line = (m.role === 'user' ? String(m.speaker_name || '对方') : '她') + '：' + text;
-      if (used + line.length > maxChars) break;
-      lines.push(line);
-      used += line.length;
+export function dreamCandidates({now=Date.now(),db:conn,days=WINDOW_DAYS,maxTopics=12,maxChars=1200,allowColdBackfill=false}={}){
+  const db=conn||openDb(),since=ymd(now-(allowColdBackfill?windowDays({days}):Math.min(30,windowDays({days})))*86400000),today=ymd(now);
+  const cap=Math.max(1,Math.min(40,Math.floor(Number(maxTopics)||12))),textMax=Math.max(128,Math.min(6000,Number(maxChars)||1200));
+  const topics=db.prepare("SELECT id,owner_id,title,summary,subject_id,region_id,day_key,scope,conversation_key,ended_at,title_source FROM topic WHERE "+pendingTopicWhere(db,allowColdBackfill)+" AND "+scopeWindow(db)+" AND day_key<=? ORDER BY day_key ASC,ended_at ASC,id ASC LIMIT ?").all(since,today,cap);
+  const out=[];
+  for(const t of topics){
+    const msgs=db.prepare('SELECT role,speaker_name,speaker_id,text,at,source_cache_id,source_message_id,source_role,fact_text FROM topic_msg WHERE topic_id=? ORDER BY seq').all(t.id);
+    let used=0,partial=false;const lines=[],userEvidence=[],factEvidence=[];
+    for(const m of msgs){
+      const text=String(m.text||'').replace(/\s+/g,' ').trim();if(!text)continue;
+      const prefix=(m.role==='user'?String(m.speaker_name||'对方'):'她')+'：';
+      const room=textMax-used-prefix.length;
+      if(room<=0){partial=true;break;}
+      const slice=text.slice(0,room);lines.push(prefix+slice);used+=prefix.length+slice.length+1;
+      if(m.role==='user'&&slice.length===text.length){
+        const stored=verifiedFactSource(db,m);
+        if(stored&&String(stored.speaker_id)===String(t.owner_id)&&!/(?:假设|如果|假如|转述|引用|比如|据说|听说|开玩笑)/.test(stored.fact_text)){
+          userEvidence.push(stored.fact_text);
+          for(const fact of extractFacts(stored.fact_text))factEvidence.push({stored,fact});
+        }
+      }
+      if(slice.length!==text.length){partial=true;break;}
     }
-    out.push({ id: String(t.id), ownerId: String(t.owner_id || ''), title: String(t.title || ''), summary: String(t.summary || ''), subjectId: String(t.subject_id || ''), dayKey: String(t.day_key || ''), scope: String(t.scope || 'direct'), text: lines.join('\n') });
+    out.push({id:String(t.id),ownerId:String(t.owner_id||''),title:String(t.title||''),summary:String(t.summary||''),subjectId:String(t.subject_id||''),regionId:String(t.region_id||''),dayKey:String(t.day_key||''),scope:String(t.scope||'direct'),conversationKey:String(t.conversation_key||''),endedAt:Number(t.ended_at)||now,titleSource:t.title_source,text:lines.join('\n'),partial,userEvidence,factEvidence});
   }
-  const fragments = db.prepare(
-    "SELECT id, owner_id, text, facet, status FROM fragment WHERE COALESCE(status, 'inbox') IN ('inbox', 'deferred') ORDER BY at DESC LIMIT 30",
-  ).all().map((r) => ({ id: Number(r.id), ownerId: String(r.owner_id || ''), text: String(r.text || '').slice(0, 200), facet: String(r.facet || ''), status: String(r.status || 'inbox') }));
-  return { since, topics: out, fragments };
-}
-
-export function buildDreamPrompt(cand) {
-  const lines = [];
-  lines.push('下面是最近几天她还没整理过的原始记录（只给原文，不含已有结论）。像人睡前回想一样：把记错的改掉、把同一个人/同一件事接起来，最后只回 JSON。');
-  lines.push('');
-  lines.push('## 话题原文');
-  if (!cand.topics.length) lines.push('（无）');
-  for (const t of cand.topics) {
-    lines.push('### ' + t.id + ' [' + t.dayKey + '] 现标题：' + t.title);
-    lines.push(t.text || '（无原文）');
-    lines.push('');
-  }
-  lines.push('## 零碎收件箱');
-  if (!cand.fragments.length) lines.push('（无）');
-  for (const f of cand.fragments) lines.push('- #' + f.id + ' [' + (f.facet || 'note') + '] ' + f.text);
-  lines.push('');
-  lines.push('## 要求');
-  lines.push('1) 标题要一眼看出「跟谁、说了什么」，≤20 字，不要「聊天记录」「日常」这种空话；摘要 ≤60 字，只写原文有的事。可选附带 keywords（3~5 个同义/上位检索词，如提到大闸蟹/虾标 ["海鲜","甲壳类"]，便于换词召回）。');
-  lines.push('2) pages 是「对这个人/这件事，现在怎么看」的结论页：一页只写一个主体，≤300 字，必须带 topic 来源 id；证据不足就少写，不要编。');
-  lines.push('3) 零碎必须路由：长期偏好 → status=promoted 并在 note 写 fact:标签；一次性但还有用 → deferred；没用/已过时 → archived。');
-  lines.push('4) 只输出 JSON：{"topics":[{"id":"tp_...","title":"...","summary":"...","keywords":["..."]}],"pages":[{"topic":"tp_...","title":"...","body":"...","links":["..."],"keywords":["..."]}],"fragments":[{"id":123,"status":"promoted|deferred|archived","note":"..."}],"reason":"一句话"}');
-  return lines.join('\n');
+  const fragments=db.prepare("SELECT id,owner_id,text,facet,status,day_key FROM fragment WHERE COALESCE(status,'inbox') IN ('inbox','deferred') AND day_key>=? AND day_key<=? ORDER BY at ASC,id ASC LIMIT 30").all(since,today).map(r=>({id:Number(r.id),ownerId:String(r.owner_id||''),dayKey:String(r.day_key||''),text:String(r.text||'').slice(0,200),facet:String(r.facet||''),status:String(r.status||'inbox')}));
+  return {since,topics:out,fragments};
 }
 
 /**
  * 做梦后的情景阶段（P2）：把这一批话题聚成「一次经历 / 一类模式」，并给情景连边。
  * 输入只给 id/标题/摘要，不把原文再喂一遍；输出按主体校验，绝不把两个人的事拼进一个情景。
  */
+function relevantHotScenes(cand,db,now,limit=40){
+  const out=[],seen=new Set();
+  for(const t of cand.topics||[]){
+    if(!t.subjectId||!t.conversationKey)continue;
+    const rows=db.prepare("SELECT s.* FROM memory_scene s WHERE s.subject_id=? AND s.status IN ('active','candidate') AND "+hotSceneSql('s')+
+      " AND EXISTS(SELECT 1 FROM memory_topic_scene l JOIN topic t ON t.id=l.topic_id WHERE l.scene_id=s.id AND t.conversation_key=?)"+
+      " AND NOT EXISTS(SELECT 1 FROM memory_topic_scene l LEFT JOIN topic t ON t.id=l.topic_id WHERE l.scene_id=s.id AND (t.id IS NULL OR t.conversation_key<>? OR COALESCE(t.suppressed,0)=1 OR COALESCE(t.superseded_by,'')<>'' OR NOT("+hotTopicSql('t')+")))"+
+      " ORDER BY s.updated_at DESC LIMIT ?").all(t.subjectId,cutoff(now),t.conversationKey,t.conversationKey,cutoff(now),limit);
+    for(const s of rows){
+      if(seen.has(s.id))continue;seen.add(s.id);
+      let cues=[];try{cues=JSON.parse(String(s.cues||'[]'));}catch{}
+      out.push({id:String(s.id),title:String(s.title||''),kind:String(s.kind||'episode'),cues:Array.isArray(cues)?cues:[]});
+    }
+  }
+  return out.slice(0,60);
+}
+
 export function dreamSceneCandidates(cand, { db: conn } = {}) {
   const db = conn || openDb();
   const topics = [];
@@ -606,62 +832,27 @@ export function dreamSceneCandidates(cand, { db: conn } = {}) {
       summary: String(row.summary || '').slice(0, 80),
     });
   }
-  const subjectIds = [...new Set(topics.map((x) => x.subjectId).filter(Boolean))];
-  const existing = [];
-  const seen = new Set();
-  for (const sid of subjectIds) {
-    for (const s of listScenes({ subjectId: sid, limit: 60, db })) {
-      if (!['active', 'candidate'].includes(String(s.status))) continue;
-      if (Number(s.forget_level) >= 2) continue;
-      if (seen.has(String(s.id))) continue;
-      seen.add(String(s.id));
-      existing.push({ id: String(s.id), title: String(s.title || ''), kind: String(s.kind || 'episode'), cues: Array.isArray(s.cues) ? s.cues : [] });
-    }
-  }
+  const existing=relevantHotScenes(cand,db,Date.now(),60);
   return { topics, existing };
 }
 
-export function buildSceneDreamPrompt(cand) {
-  const lines = [];
-  lines.push('下面是刚整理过的话题（只有标题和摘要，不含原文），以及已经存在的情景。像人回想一样把它们归成情景：同一次经历归一簇，反复出现的相处方式归成规律；不要只因为同属一个大类就硬并。');
-  lines.push('');
-  const topics = Array.isArray(cand && cand.topics) ? cand.topics : [];
-  lines.push('## 新话题（按主体分开，不能跨主体合并）');
-  if (!topics.length) lines.push('（无）');
-  let cur = '';
-  for (const t of topics) {
-    if (t.subjectId !== cur) { cur = t.subjectId; lines.push('### 主体 ' + (cur || '（未定）')); }
-    lines.push('- ' + t.id + '｜' + t.title + (t.summary ? '｜' + t.summary : ''));
-  }
-  lines.push('');
-  lines.push('## 已有情景（能对上就沿用完全相同的标题，不要造第二个同义情景）');
-  const existing = Array.isArray(cand && cand.existing) ? cand.existing : [];
-  if (!existing.length) lines.push('（无）');
-  for (const s of existing.slice(0, 40)) lines.push('- ' + s.id + '｜' + s.title + '｜' + s.kind + (s.cues && s.cues.length ? '｜线索：' + s.cues.slice(0, 5).join('/') : ''));
-  lines.push('');
-  lines.push('## 要求');
-  lines.push('1) scenes 最多 8 个；每个必须带 1–6 个真实 topic id，只能来自同一个主体；title ≤20 字，一眼看出是什么事/什么模式。');
-  lines.push('2) kind 只能是 episode（一次经历）或 schema（反复出现的规律）；cues 2–6 个短词（≤8 字），是以后能勾出这件事的线索；summary ≤120 字，pattern ≤100 字，responseHint ≤80 字，只写话题里有的事。');
-  lines.push('3) 已有情景能对上就沿用相同标题（会更新，不会堆重复）；对不上才新建。');
-  lines.push('4) edges 只连这次 output 里的情景或已有情景 id；kind 只能是 same_cue/contrast/cause/sequence/same_entity/part_of；weight 0–1；没有可靠关系就少连。');
-  lines.push('5) 只输出 JSON：{"scenes":[{"title":"...","kind":"episode","cues":["..."],"summary":"...","pattern":"...","responseHint":"...","topicIds":["tp_..."],"confidence":0.6,"importance":30}],"edges":[{"from":"tp 标题或 sc_id","to":"...","kind":"same_cue","weight":0.6,"note":"..."}],"reason":"一句话"}');
-  return lines.join('\n');
-}
-
-export async function runDreamScenes({ cand, ask, db: conn, log = () => {}, now = Date.now() } = {}) {
+export async function runDreamScenes({ cand, ask, db: conn, log = () => {}, now = Date.now(), reasoningEffort = '' } = {}) {
   const db = conn || openDb();
   const cand2 = dreamSceneCandidates(cand, { db });
   if (!cand2.topics.length) return { ok: true, scenes: 0, links: 0, edges: 0, empty: true };
   if (typeof ask !== 'function') return { ok: false, skipped: 'model-unavailable', scenes: 0, links: 0, edges: 0 };
   let decision = null;
   try {
-    const text = await ask({
-      system: '你是 Stellar 的记忆整理器。只输出 JSON，不写解释，不编造原文没有的事。',
+    const out = await askJsonWithFallback({
+      ask,
+      system: SCENE_DREAM_SYSTEM_PROMPT,
       user: buildSceneDreamPrompt(cand2),
       maxTokens: 1400,
-      reasoningEffort: 'low',
+      primaryEffort: reasoningEffort || 'none',
+      fallbackEffort: 'low',
+      parse: parseReviewJson,
     });
-    decision = parseReviewJson(text);
+    decision = out.parsed;
   } catch (error) {
     return { ok: false, error: String(error?.message ?? error), scenes: 0, links: 0, edges: 0 };
   }
@@ -690,7 +881,7 @@ export async function runDreamScenes({ cand, ask, db: conn, log = () => {}, now 
       responseHint: String((item && (item.responseHint || item.response_hint)) || '').slice(0, 80),
       status: 'active', confidence: Math.max(0, Math.min(1, Number(item && item.confidence) || 0.6)),
       importance: Math.max(0, Math.min(100, Math.round(Number(item && item.importance) || 30))),
-      source: 'dream', updatedBy: 'dream', sources: topicIds, replaceSources: true, db,
+      source: 'dream', updatedBy: 'dream', sources: topicIds, db,
     });
     if (!res.ok) { if (res.reason !== 'manual-locked') errors.push('scene ' + title + ': ' + res.reason); if (res.id) titleToId.set(title, res.id); continue; }
     scenes += 1;
@@ -744,176 +935,22 @@ export function dreamDue({ now = Date.now(), db: conn, window: win } = {}) {
 }
 
 export async function runDream(opts = {}) {
-  const db = opts.db || openDb();
-  const log = typeof opts.log === 'function' ? opts.log : () => {};
-  const now = Number(opts.now) || Date.now();
-  const ask = typeof opts.ask === 'function' ? opts.ask : null;
-  const due = dreamDue({ now, db, window: opts.window });
-  if (!opts.force && !due.due) return { ok: true, skipped: due.reason, topics: 0 };
-  const cand = dreamCandidates({ now, db, days: windowDays(opts.window) });
-  if (!cand.topics.length) {
-    try { saveJobState('dream', { dayKey: due.today || ymd(now), cursor: cand.since, state: 'done', lastRunAt: now, lastError: '', stats: { topics: 0, pages: 0, fragments: 0 } }, { db }); } catch {}
-    return { ok: true, topics: 0, pages: 0, fragments: 0, empty: true };
-  }
-  if (!ask) {
-    try { saveJobState('dream', { dayKey: due.today || ymd(now), cursor: cand.since, state: 'pending', lastRunAt: now, lastError: 'model-unavailable', stats: { topics: cand.topics.length } }, { db }); } catch {}
-    log('[memory] 做梦跳过：模型通道不可用，' + cand.topics.length + ' 个话题保留原文');
-    return { ok: false, skipped: 'model-unavailable', topics: cand.topics.length };
-  }
-  let decision = null;
-  let askError = '';
-  try {
-    const text = await ask({
-      system: '你是 Stellar 的记忆整理器。只输出 JSON，不写解释，不编造原文没有的事。',
-      user: buildDreamPrompt(cand),
-      maxTokens: 2000,
-      reasoningEffort: 'low',
-    });
-    decision = parseReviewJson(text);
-    if (!decision) askError = 'model-returned-non-json';
-  } catch (error) {
-    askError = error && error.message ? error.message : String(error);
-  }
-  if (!decision || typeof decision !== 'object') {
-    try { saveJobState('dream', { dayKey: due.today || ymd(now), cursor: cand.since, state: 'failed', lastRunAt: now, lastError: askError, stats: { topics: cand.topics.length } }, { db }); } catch {}
-    log('[memory] 做梦失败（不写、不标记，等下一轮）：' + askError);
-    return { ok: false, error: askError, topics: cand.topics.length };
-  }
-  const byId = new Map(cand.topics.map((t) => [t.id, t]));
-  const errors = [];
-  let renamed = 0;
-  for (const item of Array.isArray(decision.topics) ? decision.topics.slice(0, 40) : []) {
-    const id = String((item && item.id) || '');
-    if (!byId.has(id)) continue;
-    try {
-      const r = updateTopicTitle({
-        topicId: id,
-        title: item.title,
-        summary: item.summary,
-        keywords: Array.isArray(item.keywords) ? item.keywords : [],
-        source: 'dream',
-        reason: 'dream',
-        db,
-      });
-      if (r.ok) renamed += 1;
-    } catch (e) { errors.push('title ' + id + ': ' + (e && e.message ? e.message : e)); }
-  }
-  let pages = 0;
-  for (const item of Array.isArray(decision.pages) ? decision.pages.slice(0, 20) : []) {
-    const tid = String((item && (item.topic || item.topicId)) || '');
-    const t = byId.get(tid);
-    if (!t) continue;
-    try {
-      let subjectId = t.subjectId;
-      if (!subjectId) {
-        const sub = ensureSubjectForOwner(t.ownerId, { db });
-        subjectId = sub ? sub.id : '';
-      }
-      if (!subjectId) continue;
-      const r = upsertPage({
-        subjectId,
-        title: item.title,
-        body: item.body,
-        links: item.links,
-        sources: [tid],
-        keywords: Array.isArray(item.keywords) ? item.keywords : [],
-        updatedBy: 'dream',
-        reason: 'dream',
-        db,
-      });
-      if (r.ok) pages += 1;
-    } catch (e) { errors.push('page ' + tid + ': ' + (e && e.message ? e.message : e)); }
-  }
-  let fragments = 0;
-  const fragIds = new Set(cand.fragments.map((x) => Number(x.id)));
-  for (const item of Array.isArray(decision.fragments) ? decision.fragments.slice(0, 60) : []) {
-    const id = Number(item && item.id);
-    if (!Number.isFinite(id) || !fragIds.has(id)) continue;
-    const raw = String((item && item.status) || '').toLowerCase();
-    const status = raw === 'promoted' ? 'promoted' : raw === 'archived' ? 'archived' : raw === 'deferred' ? 'deferred' : 'deferred';
-    try {
-      const note = String((item && item.note) || '').slice(0, 120);
-      if (status === 'promoted') {
-        db.prepare("UPDATE fragment SET status = 'promoted', tier = 'important', routed_to = ?, promoted_at = ?, resolved_at = ? WHERE id = ?").run(note, now, now, id);
-        const fragRow = db.prepare('SELECT owner_id, text, at, day_key FROM fragment WHERE id = ?').get(id);
-        if (fragRow && fragRow.text) {
-          const mLabel = /^fact\s*[:：]\s*([^\s；;，,]+)/i.exec(note);
-          const label = (mLabel ? mLabel[1] : '记忆整理').slice(0, 24);
-          upsertFact({
-            ownerId: String(fragRow.owner_id || 'unknown'),
-            kind: 'note',
-            label,
-            text: String(fragRow.text).slice(0, 120),
-            privacy: 'private',
-            weight: 3,
-            source: 'dream',
-            at: Number(fragRow.at) || now,
-            dayKey: fragRow.day_key || undefined,
-            db,
-          });
-        }
-      } else {
-        db.prepare('UPDATE fragment SET status = ?, routed_to = ?, resolved_at = ? WHERE id = ?').run(status, note, now, id);
-      }
-      fragments += 1;
-    } catch (e) { errors.push('fragment ' + id + ': ' + (e && e.message ? e.message : e)); }
-  }
-  // P2 情景阶段：同一批话题再聚一次（独立调用，失败不影响标题/页/零碎的落盘）。
-  let scene = null;
-  try {
-    scene = await runDreamScenes({ cand, ask, db, log, now });
-  } catch (e) {
-    scene = { ok: false, error: String(e && e.message ? e.message : e) };
-  }
-  // P3 高亮原话：情景刚写完就把 2–3 句原话快照下来；失败不影响主流程，下一轮做梦再补。
-  if (scene && Array.isArray(scene.sceneIds)) {
-    for (const sid of scene.sceneIds) {
-      try { refreshSceneQuotes({ sceneId: sid, max: 3, db }); } catch (e) { errors.push('quote ' + sid); }
-    }
-  }
-  // 只有模型给出了可解析结果才标记，标记后 prune 才允许删这些原文。
-  const mark = db.prepare('UPDATE topic SET dreamed_at = ? WHERE id = ?');
-  for (const t of cand.topics) { try { mark.run(now, t.id); } catch (e) { errors.push('mark ' + t.id); } }
-  try {
-    saveJobState('dream', {
-      dayKey: due.today || ymd(now), cursor: cand.since, state: errors.length ? 'failed' : 'done', lastRunAt: now,
-      lastError: errors[0] || '', stats: { topics: cand.topics.length, renamed, pages, fragments, scenes: scene && scene.scenes || 0, sceneEdges: scene && scene.edges || 0, sceneError: scene && !scene.ok ? String(scene.error || scene.skipped || '') : '', reason: String(decision.reason || '').slice(0, 80) },
-    }, { db });
-  } catch {}
-  log('[memory] 做梦 ' + cand.since + '：话题 ' + cand.topics.length + ' / 改名 ' + renamed + ' / 页 ' + pages + ' / 零碎 ' + fragments + ' / 情景 ' + (scene && scene.scenes || 0));
-  return { ok: errors.length === 0, topics: cand.topics.length, renamed, pages, fragments, scene, errors };
+  const db=opts.db||openDb(),now=Number(opts.now)||Date.now();
+  const due=dreamDue({now,db,window:opts.window});
+  if(!opts.force&&!due.due)return {ok:true,skipped:due.reason,topics:0};
+  const result=await runConsolidate({...opts,db,now,force:!!opts.force,window:opts.window,maxTopics:opts.maxTopics||12});
+  return {...result,pages:0,via:'verified-consolidate',scene:{ok:result.ok!==false,scenes:Number(result.scenes)||0,edges:0}};
 }
 
 /**
  * 墓碑真删（P3）：4 级且冻结满 90 天才删；删前一定先写 memory-trash/scene-purge-*.jsonl。
  * 只删墓碑，不碰 active/candidate；单次有上限，避免一次维护卡太久。
  */
-export function purgeSceneTombstones({ now = Date.now(), olderThanDays = 90, dryRun = false, limit = 20, db: conn, log = () => {} } = {}) {
-  const db = conn || openDb();
-  const rows = collectSceneTombstones({ olderThanDays, now, limit, db });
-  const plan = rows.map((r) => ({ id: String(r.id), title: String(r.title || ''), forgottenAt: Number(r.forgotten_at) || 0 }));
-  if (dryRun || !rows.length) return { ok: true, dryRun, candidates: plan.length, purged: 0, plan };
-  const dir = path.join(path.dirname(resolveDbFile()), 'memory-trash');
-  let out = '';
-  const purged = [];
-  try {
-    fs.mkdirSync(dir, { recursive: true });
-    const stamp = new Date(now).toISOString().replace(/[:.]/g, '-');
-    out = path.join(dir, 'scene-purge-' + stamp + '.jsonl');
-  } catch (e) {
-    return { ok: false, dryRun, candidates: plan.length, purged: 0, error: 'trash-dir: ' + String(e?.message ?? e) };
-  }
-  for (const row of rows) {
-    try {
-      fs.appendFileSync(out, JSON.stringify({ kind: 'scene', at: now, row }) + '\n', 'utf8');
-      const res = deleteSceneCascade({ sceneId: row.id, db });
-      if (res.ok) purged.push({ id: String(row.id), title: String(row.title || '') });
-    } catch (e) {
-      log('[memory] 墓碑删除失败（' + row.id + '）：' + String(e?.message ?? e));
-    }
-  }
-  if (purged.length) log('[memory] 墓碑真删：' + purged.length + ' 个（备份 ' + path.basename(out) + '）');
-  return { ok: true, dryRun, candidates: plan.length, purged: purged.length, trash: out, items: purged };
+export function purgeSceneTombstones({ now=Date.now(), olderThanDays=90, dryRun=false, limit=20, db:conn }={}) {
+  const db=conn||openDb();
+  const plan=collectSceneTombstones({olderThanDays,now,limit,db}).map(r=>({id:String(r.id),title:String(r.title||''),forgottenAt:Number(r.forgotten_at)||0}));
+  // Never automatically destroy original scene rows, quotes, sources or edges.
+  return {ok:true,dryRun,candidates:plan.length,purged:0,retained:plan.length,policy:'preserve-originals',plan};
 }
 
 /**
@@ -937,17 +974,14 @@ export function runSceneMaintenance({ now = Date.now(), db: conn, dryRun = false
   const stepDays = Math.max(0.1, Number(elapsedDays) || 1);
   const importanceFloor = (imp) => (imp >= 70 ? 0.45 : (imp >= 50 ? 0.25 : 0));
 
-  const rows = db.prepare("SELECT id, title, kind, importance, activation, life_state, hit_count, forget_level, created_at, updated_at, updated_by, last_hit_at, suppressed FROM memory_scene WHERE status != 'merged' AND forget_level < 4").all();
-  const ret = new Map();
-  try {
-    for (const r of db.prepare('SELECT scene_id, MAX(at) AS at FROM memory_retrieval_log GROUP BY scene_id').all()) ret.set(String(r.scene_id), Number(r.at) || 0);
-  } catch {}
+  const rows = db.prepare("SELECT id, title, kind, importance, activation, life_state, hit_count, forget_level, created_at, updated_at, updated_by, last_hit_at, suppressed,activity_state FROM memory_scene WHERE status != 'merged' AND forget_level < 4").all();
   const plan = [];
   for (const s of rows) {
     const lv = Number(s.forget_level) || 0;
     const contentAt = String(s.updated_by || '') === 'forget' ? Number(s.created_at) || 0 : Math.max(Number(s.created_at) || 0, Number(s.updated_at) || 0);
-    const lastAt = Math.max(contentAt, Number(s.last_hit_at) || 0, ret.get(String(s.id)) || 0);
+    const lastAt=contentAt;
     const ageDays = Math.max(0, (now - lastAt) / 86400000);
+    if(ageDays<30||(s.activity_state==='open'&&Number(s.importance)>=50))continue;
     const schema = String(s.kind) === 'schema';
     const important = Number(s.importance) >= 70;
     let target = 0;
@@ -966,7 +1000,7 @@ export function runSceneMaintenance({ now = Date.now(), db: conn, dryRun = false
   let scenesCooled = 0;
   if (!dryRun) {
     // 1) 话题双速指数连续衰减 + 试用期退位 + importance 地板保护
-    const topicRows = db.prepare("SELECT id, activation, life_state, importance, hit_count, created_at FROM topic WHERE COALESCE(suppressed, 0) = 0 AND COALESCE(life_state, 'probation') != 'superseded'").all();
+    const topicRows = db.prepare("SELECT id, activation, life_state, importance, hit_count, created_at,ended_at,activity_state FROM topic WHERE COALESCE(suppressed, 0) = 0 AND COALESCE(life_state, 'probation') != 'superseded'").all();
     const updTopic = db.prepare('UPDATE topic SET activation = ?, life_state = ? WHERE id = ?');
     for (const t of topicRows) {
       const life = String(t.life_state || 'probation');
@@ -975,15 +1009,11 @@ export function runSceneMaintenance({ now = Date.now(), db: conn, dryRun = false
       const tHalf = life === 'probation' ? probationHalf : topicHalf;
       const curAct = Number.isFinite(Number(t.activation)) ? Number(t.activation) : 0.70;
       const nextAct = Math.max(floor, curAct * Math.pow(0.5, stepDays / tHalf));
-      const ageDays = Math.max(0, (now - (Number(t.created_at) || now)) / 86400000);
-      let nextLife = life;
-      if (life === 'probation' && (Number(t.hit_count) || 0) === 0 && (ageDays >= probationDays || nextAct < 0.35)) {
-        nextLife = 'active';
-      }
-      if (nextAct < coldThreshold && imp < 50) {
-        if (nextLife !== 'cold') topicsCooled += 1;
-        nextLife = 'cold';
-      }
+      const ageDays=Math.max(0,(now-(Number(t.ended_at)||Number(t.created_at)||now))/86400000);
+      const protectedOpen=t.activity_state==='open'&&imp>=50;
+      let nextLife=life;
+      if(!protectedOpen&&(ageDays>=30||t.activity_state==='closed')){if(nextLife!=='cold')topicsCooled++;nextLife='cold';}
+      else if(nextLife==='cold')nextLife='probation';
       updTopic.run(nextAct, nextLife, String(t.id));
       topicsDecayed += 1;
     }
@@ -1000,20 +1030,17 @@ export function runSceneMaintenance({ now = Date.now(), db: conn, dryRun = false
       const tHalf = life === 'probation' ? probationHalf : baseHalf;
       const curAct = Number.isFinite(Number(s.activation)) ? Number(s.activation) : 0.70;
       const nextAct = Math.max(floor, curAct * Math.pow(0.5, stepDays / tHalf));
-      const ageDays = Math.max(0, (now - (Number(s.created_at) || now)) / 86400000);
-      let nextLife = life;
-      if (life === 'probation' && (Number(s.hit_count) || 0) === 0 && (ageDays >= probationDays || nextAct < 0.35)) {
-        nextLife = 'active';
-      }
-      if (nextAct < coldThreshold && imp < 50) {
-        if (nextLife !== 'cold') scenesCooled += 1;
-        nextLife = 'cold';
-      }
+      const contentAt=String(s.updated_by||'')==='forget'?(Number(s.created_at)||0):Math.max(Number(s.created_at)||0,Number(s.updated_at)||0);
+      const ageDays=Math.max(0,(now-(contentAt||now))/86400000);
+      const protectedOpen=s.activity_state==='open'&&imp>=50;
+      let nextLife=life;
+      if(!protectedOpen&&(ageDays>=30||s.activity_state==='closed')){if(nextLife!=='cold')scenesCooled++;nextLife='cold';}
+      else if(nextLife==='cold')nextLife='probation';
       updScene.run(nextAct, nextLife, String(s.id));
     }
 
     for (const one of plan) {
-      try { setSceneForgetLevel({ sceneId: one.id, level: one.to, reason: 'maintenance age=' + one.ageDays + 'd', db }); } catch {}
+      try{db.prepare("UPDATE memory_scene SET forget_level=?,forgotten_at=CASE WHEN ?>=4 THEN COALESCE(NULLIF(forgotten_at,0),?) ELSE forgotten_at END,status=CASE WHEN ?>=4 THEN 'archived' ELSE status END,life_state='cold' WHERE id=? AND activity_state<>'open'").run(one.to,one.to,now,one.to,one.id);}catch{}
     }
     try { purge = purgeSceneTombstones({ now, db, limit: purgeLimit, dryRun: false, log }); } catch (e) { purge = { ok: false, error: String(e?.message ?? e), purged: 0 }; }
     try { saveJobState('scene-forget', { dayKey: today, state: 'done', lastRunAt: now, lastError: '', stats: { decayed: rows.length, topicsDecayed, topicsCooled, scenesCooled, raised: plan.length, purged: purge.purged || 0, levels: plan.map((x) => x.id + ':' + x.to).slice(0, 20) } }, { db }); } catch {}
@@ -1030,21 +1057,33 @@ export function runSceneMaintenance({ now = Date.now(), db: conn, dryRun = false
  * 三合一离线整理（v2）：单次 LLM 调用完成「标题/带绝对日期概要 + 多对多聚情景 + 识别覆盖旧事 + 补充硬事实 + 零碎路由」，
  * 替代过去 runDream → runDreamScenes → runReview 的三趟调用，离线 token 砍半以上。
  */
-export async function runConsolidate({ now = Date.now(), db: conn, ask = null, log = () => {}, force = false, maxTopics = 12, window: win = null, realtime = false } = {}) {
+export async function runConsolidate({ now = Date.now(), db: conn, ask = null, log = () => {}, force = false, maxTopics = 12, window: win = null, realtime = false, reasoningEffort = '' } = {}) {
   const db = conn || openDb();
   const today = ymd(now);
   const days = windowDays(win);
-  if (!force && !realtime) {
-    const prev = jobState('consolidate', { db });
-    if (prev && String(prev.state) === 'done' && String(prev.day_key || '') === today) {
+  const prevCon = jobState('consolidate', { db });
+  const prevConStats = readJobStats(prevCon);
+  if (!force) {
+    if (!realtime && prevCon && String(prevCon.state) === 'done' && String(prevCon.day_key || '') === today) {
       return { ok: true, skipped: 'done-today', topics: 0 };
+    }
+    if (prevCon && String(prevCon.state) === 'failed' && Number(prevConStats.nextRetryAt) > now) {
+      return {
+        ok: false,
+        skipped: 'backoff',
+        errorClass: String(prevConStats.errorClass || 'unknown'),
+        stage: 'consolidate',
+        nextRetryAt: Number(prevConStats.nextRetryAt),
+        backoffMs: Number(prevConStats.backoffMs) || 0,
+        topics: 0,
+      };
     }
   }
   const cand = dreamCandidates({ now, db, days, maxTopics });
   if (!cand.topics.length && !cand.fragments.length) {
     if (!realtime) {
-      try { saveJobState('consolidate', { dayKey: today, cursor: cand.since, state: 'done', lastRunAt: now, lastError: '', stats: { topics: 0 } }, { db }); } catch {}
-      try { saveJobState('dream', { dayKey: today, cursor: cand.since, state: 'done', lastRunAt: now, lastError: '', stats: { topics: 0, via: 'consolidate' } }, { db }); } catch {}
+      try { saveJobState('consolidate', { dayKey: today, cursor: cand.since, state: 'done', lastRunAt: now, lastError: '', stats: { stage: 'consolidate', topics: 0, failCount: 0, backoffMs: 0, nextRetryAt: 0, errorClass: '' } }, { db }); } catch {}
+      try { saveJobState('dream', { dayKey: today, cursor: cand.since, state: 'done', lastRunAt: now, lastError: '', stats: { stage: 'dream', topics: 0, via: 'consolidate', failCount: 0, backoffMs: 0, nextRetryAt: 0, errorClass: '' } }, { db }); } catch {}
     }
     return { ok: true, realtime, topics: 0, renamed: 0, scenes: 0, links: 0, facts: 0, fragments: 0, superseded: 0, qualityFlags: 0, empty: true };
   }
@@ -1052,233 +1091,261 @@ export async function runConsolidate({ now = Date.now(), db: conn, ask = null, l
     return { ok: false, skipped: 'model-unavailable', topics: cand.topics.length };
   }
 
-  const subjectIds = [...new Set(cand.topics.map((t) => t.subjectId).filter(Boolean))];
-  const existingScenes = [];
-  const seenScenes = new Set();
-  for (const sid of subjectIds) {
-    for (const s of listScenes({ subjectId: sid, limit: 40, db })) {
-      if (!['active', 'candidate'].includes(String(s.status)) || Number(s.suppressed) === 1 || String(s.life_state || '') === 'superseded') continue;
-      if (seenScenes.has(String(s.id))) continue;
-      seenScenes.add(String(s.id));
-      existingScenes.push({ id: String(s.id), title: String(s.title || ''), kind: String(s.kind || 'episode'), cues: Array.isArray(s.cues) ? s.cues : [] });
+  const existingScenes=relevantHotScenes(cand,db,now,40);
+  const existingTopics=[],oldSeen=new Set();
+  for(const t of cand.topics.slice(0,12)){
+    for(const old of db.prepare("SELECT t.id,t.owner_id,t.day_key,t.title FROM topic t WHERE t.owner_id=? AND t.conversation_key=? AND COALESCE(t.dreamed_at,0)>0 AND "+hotTopicSql('t')+" ORDER BY t.ended_at DESC LIMIT 8").all(t.ownerId,t.conversationKey,cutoff(now))){
+      if(oldSeen.has(old.id))continue;oldSeen.add(old.id);
+      existingTopics.push({id:String(old.id),ownerId:String(old.owner_id),dayKey:String(old.day_key),title:String(old.title||'').slice(0,20)});
     }
   }
-  const ownerIds = [...new Set(cand.topics.map((t) => t.ownerId).filter(Boolean))];
-  const existingTopics = [];
-  for (const oid of ownerIds.slice(0, 6)) {
-    for (const oldT of db.prepare("SELECT id, owner_id, day_key, title, summary FROM topic WHERE owner_id = ? AND COALESCE(dreamed_at, 0) > 0 AND COALESCE(life_state, 'probation') != 'superseded' ORDER BY ended_at DESC LIMIT 8").all(oid)) {
-      existingTopics.push({ id: String(oldT.id), ownerId: String(oldT.owner_id), dayKey: String(oldT.day_key), title: String(oldT.title || '').slice(0, 20) });
-    }
-  }
-
-  const promptLines = [
-    '你是 Stellar 的记忆三合一整理器。一次性输出干净标题/摘要、情景聚类、旧事覆盖关系、硬事实与零碎路由，只回 JSON，不编造原文没有的事。',
-    '',
-    '## 新话题原文（按 id）',
-    ...(cand.topics.length ? cand.topics.map((t) => `### ${t.id} [${t.dayKey}] owner=${t.ownerId} subject=${t.subjectId || '-'}\n${t.text || t.summary || t.title}`) : ['（无）']),
-    '',
-    '## 已有近期话题（如新话题明确推翻/更新了旧事，请在 supersedesId 填旧 id）',
-    ...(existingTopics.length ? existingTopics.map((t) => `- ${t.id} [${t.dayKey}] owner=${t.ownerId}｜${t.title}`) : ['（无）']),
-    '',
-    '## 已有情景（能对上就沿用相同标题，不要跨主体合并）',
-    ...(existingScenes.length ? existingScenes.slice(0, 30).map((s) => `- ${s.id}｜${s.title}｜${s.kind}｜线索:${s.cues.slice(0, 5).join('/')}`) : ['（无）']),
-    '',
-    '## 零碎收件箱',
-    ...(cand.fragments.length ? cand.fragments.map((f) => `- #${f.id} [${f.facet || 'note'}] ${f.text}`) : ['（无）']),
-    '',
-    '只输出一个 JSON 对象：{"topics":[{"id":"tp_...","title":"≤20字","summary":"≤60字","keywords":["..."],"importance":0,"supersedesId":""}],"scenes":[{"title":"≤20字","kind":"episode|schema","cues":["..."],"summary":"≤120字","pattern":"","responseHint":"","topicIds":["tp_..."],"confidence":0.6,"importance":30,"supersedesSceneId":""}],"facts":[{"ownerId":"...","kind":"note|like|dislike|birthday","label":"...","text":"...","privacy":"private"}],"fragments":[{"id":1,"status":"promoted|deferred|archived","note":"..."}],"reason":"一句话"}',
-  ];
+  const userPrompt = buildConsolidatePrompt({ cand, existingTopics, existingScenes });
 
   let decision = null;
   let askError = '';
+  let errorClass = '';
+  let outputLength = 0;
+  let modelCalls = 0;
+  let finishReason = '';
+  const validTopicIds = new Set(cand.topics.map((t) => String(t.id)));
+  const validFragIds = new Set(cand.fragments.map((x) => Number(x.id)));
+  const validatePayload = (obj) => isValidConsolidatePayload(obj, { topicIds: validTopicIds, fragIds: validFragIds });
+  const countedAsk = (p) => { modelCalls += 1; return ask(p); };
   try {
-    const text = await ask({
-      system: '你是 Stellar 的记忆整理器。只输出合法 JSON，不写解释，不编造原文没有的事实。',
-      user: promptLines.join('\n'),
+    const out = await askJsonWithFallback({
+      ask: countedAsk,
+      system: CONSOLIDATE_SYSTEM_PROMPT,
+      user: userPrompt,
       maxTokens: 2200,
-      reasoningEffort: 'low',
+      primaryEffort: reasoningEffort || 'none',
+      fallbackEffort: 'low',
+      parse: parseReviewJson,
     });
-    decision = parseReviewJson(text);
-    if (!decision) askError = 'model-returned-non-json';
+    outputLength = Number(out.outputLength) || 0;
+    finishReason = String(out.finishReason || '');
+    const candidateParsed = out.parsed;
+    if (!candidateParsed || !validatePayload(candidateParsed)) {
+      errorClass = classifyModelJsonFailure({ text: out.text, parsed: candidateParsed, finishReason, validate: validatePayload });
+      askError = `${errorClass}:consolidate`;
+      decision = null;
+    } else {
+      decision = candidateParsed;
+    }
   } catch (error) {
-    askError = error?.message ?? String(error);
+    errorClass = classifyModelJsonFailure({ error });
+    askError = `${errorClass}:consolidate`;
   }
   if (!decision || typeof decision !== 'object') {
+    const backoff = computeJobBackoff({ prevStats: prevConStats, now });
     if (!realtime) {
-      try { saveJobState('consolidate', { dayKey: today, cursor: cand.since, state: 'failed', lastRunAt: now, lastError: askError, stats: { topics: cand.topics.length } }, { db }); } catch {}
+      try {
+        saveJobState('consolidate', {
+          state: 'failed',
+          lastRunAt: now,
+          lastError: askError,
+          stats: {
+            stage: 'consolidate',
+            errorClass: errorClass || 'unknown',
+            topics: cand.topics.length,
+            fragments: cand.fragments.length,
+            outputLength,
+            modelCalls,
+            failCount: backoff.failCount,
+            backoffMs: backoff.backoffMs,
+            nextRetryAt: backoff.nextRetryAt,
+            lastAttemptDay: today,
+          },
+        }, { db });
+      } catch {}
     }
-    return { ok: false, realtime, error: askError, topics: cand.topics.length };
+    log(`[memory] 整理失败（不写、不推进游标，${Math.round(backoff.backoffMs / 60_000)}m 后重试）：${askError} topics=${cand.topics.length} len=${outputLength} calls=${modelCalls}`);
+    return {
+      ok: false,
+      realtime,
+      error: askError,
+      errorClass: errorClass || 'unknown',
+      stage: 'consolidate',
+      topics: cand.topics.length,
+      fragments: cand.fragments.length,
+      outputLength,
+      modelCalls,
+      failCount: backoff.failCount,
+      backoffMs: backoff.backoffMs,
+      nextRetryAt: backoff.nextRetryAt,
+    };
   }
 
-  const byId = new Map(cand.topics.map((t) => [t.id, t]));
-  const topicAnchorMap = new Map();
-  for (const t of cand.topics) {
-    const row = db.prepare('SELECT ended_at FROM topic WHERE id = ?').get(t.id);
-    topicAnchorMap.set(t.id, Number(row?.ended_at) || now);
+  const byId=new Map(cand.topics.map(t=>[t.id,t]));
+  const outcomes=new Map(cand.topics.map(t=>[t.id,{id:t.id,status:'missing',reason:'model_omitted_candidate'}]));
+  const writes=new Map(),factPlans=[],scenePlans=[],fragmentPlans=[];
+  const failed=(id,reason)=>{if(byId.has(id))outcomes.set(id,{id,status:'failed',reason});};
+  const quality=(sum,t)=>checkSummaryQuality({summary:sum,rawText:normalizeRelativeDatesInText(t.text||'',t.endedAt),allowedNumbers:String(t.dayKey||'').split('-')});
+  for(const item of (Array.isArray(decision.topics)?decision.topics:[])){
+    const id=String(item.id).trim(),t=byId.get(id);
+    if(writes.has(id)||outcomes.get(id)?.status==='failed'){failed(id,'duplicate_candidate_result');continue;}
+    const unchanged=item.status==='unchanged';
+    const summary=unchanged?t.summary:normalizeRelativeDatesInText(String(item.summary||''),t.endedAt).slice(0,80);
+    const title=unchanged?t.title:String(item.title||'').trim().slice(0,24);
+    if(!t.text||!title||!quality(summary,t).ok||/\[CQ:/i.test(title)){failed(id,'summary_quality');continue;}
+    writes.set(id,{item,t,summary,title,unchanged});
+    outcomes.set(id,{id,status:'ready',reason:''});
   }
-  const errors = [];
-  let renamed = 0;
-  let superseded = 0;
-  let qualityFlags = 0;
-
-  for (const item of (Array.isArray(decision.topics) ? decision.topics.slice(0, 40) : [])) {
-    const id = String(item?.id || '').trim();
-    const meta = byId.get(id);
-    if (!meta) continue;
-    try {
-      const anchoredSummary = normalizeRelativeDatesInText(String(item.summary || ''), topicAnchorMap.get(id) || now);
-      const qCheck = checkSummaryQuality({ summary: anchoredSummary, rawText: meta.text || '' });
-      if (!qCheck.ok) qualityFlags += 1;
-      const r = updateTopicTitle({
-        topicId: id,
-        title: String(item.title || '').slice(0, 24),
-        summary: anchoredSummary.slice(0, 120),
-        keywords: Array.isArray(item.keywords) ? item.keywords : [],
-        source: 'dream',
-        reason: realtime ? 'consolidate-rt' : 'consolidate',
-        db,
-      });
-      if (r.ok) renamed += 1;
-      const imp = Number(item.importance);
-      if (Number.isFinite(imp) && imp > 0) {
-        db.prepare('UPDATE topic SET importance = MAX(importance, ?) WHERE id = ?').run(Math.min(100, Math.round(imp)), id);
-      }
-      const oldId = String(item.supersedesId || '').trim();
-      if (oldId && oldId !== id) {
-        const oldRow = db.prepare('SELECT owner_id FROM topic WHERE id = ?').get(oldId);
-        if (oldRow && String(oldRow.owner_id) === String(meta.ownerId)) {
-          const supRes = markMemorySuperseded({ refType: 'topic', oldId, newId: id, db });
-          if (supRes.ok) superseded += 1;
+  const norm=x=>String(x||'').replace(/\s+/g,' ').trim().replace(/[。！？!？；;]+$/,'').trim();
+  const evidenceMatches=(f,t)=>String(f.ownerId)===t.ownerId ? (t.factEvidence||[]).filter(x=>
+    normalizeFactKind(f.kind)===x.fact.kind && String(f.label||'').trim()===x.fact.label && norm(f.text)===norm(x.fact.text)):[];
+  for(const f of (Array.isArray(decision.facts)?decision.facts.slice(0,10):[])){
+    const requested=String(f.topicId||'').trim();
+    const matches=cand.topics.flatMap(t=>(!requested||t.id===requested)?evidenceMatches(f,t).map(e=>({id:t.id,...e})):[]);
+    if(!matches.length){
+      const affected=requested&&byId.has(requested)?[requested]:cand.topics.filter(t=>t.ownerId===String(f.ownerId)).map(t=>t.id);
+      for(const id of (affected.length?affected:[...byId.keys()]))failed(id,'unsupported_fact');
+      continue;
+    }
+    // Repeated raw evidence of one already equal fact is idempotent; choose the
+    // earliest source from the bounded authorized candidate set.
+    matches.sort((a,b)=>Number(a.stored.at)-Number(b.stored.at));
+    factPlans.push(matches[0]);
+  }
+  for(const item of (Array.isArray(decision.scenes)?decision.scenes.slice(0,8):[])){
+    const ids=[...new Set(item.topicIds.map(x=>String(x).trim()))].slice(0,6),topics=ids.map(id=>byId.get(id));
+    if(!ids.length||topics.some(t=>!t)||new Set(topics.map(t=>t.subjectId)).size!==1||
+       new Set(topics.map(t=>t.regionId)).size!==1||new Set(topics.map(t=>t.conversationKey)).size!==1||!topics[0].subjectId){
+      for(const id of ids)failed(id,'scene_scope_mismatch');
+      continue;
+    }
+    const raw=topics.map(t=>normalizeRelativeDatesInText(t.text||'',t.endedAt)).join('\n');
+    const supplied=String(item.summary||'').trim();
+    if(supplied&&!checkSummaryQuality({summary:supplied,rawText:raw,allowedNumbers:topics.flatMap(t=>String(t.dayKey||'').split('-'))}).ok){for(const id of ids)failed(id,'scene_quality');continue;}
+    scenePlans.push({item,ids,first:topics[0],summary:supplied||topics.map(t=>writes.get(t.id)?.summary||'').filter(Boolean).join('；').slice(0,120)});
+  }
+  const seenFragments=new Set();
+  for(const f of (Array.isArray(decision.fragments)?decision.fragments.slice(0,60):[])){
+    const id=Number(f.id);
+    if(seenFragments.has(id))continue;
+    seenFragments.add(id);fragmentPlans.push(f);
+  }
+  let renamed=0,scenes=0,links=0,facts=0,factsSkipped=0,fragments=0,superseded=0,supersedeDeferred=0;
+  const savepointName='consolidate_batch_v1';
+  let finalStats=null,resultOk=false,resultBackoff=null;
+  try{
+    db.exec('SAVEPOINT '+savepointName);
+    for(const [id,w] of writes){
+      if(outcomes.get(id).status!=='ready')continue;
+      db.exec('SAVEPOINT consolidate_candidate');
+      let renamedHere=0,factsHere=0,skippedHere=0,superHere=0,deferredHere=0;
+      try{
+        if(!w.unchanged){
+          const r=updateTopicTitle({topicId:id,title:w.title,summary:w.summary,keywords:Array.isArray(w.item.keywords)?w.item.keywords:[],source:'dream',reason:realtime?'consolidate-rt':'consolidate',db});
+          if(!r?.ok){
+            const cur=db.prepare('SELECT title,summary FROM topic WHERE id=?').get(id);
+            if(!(r?.reason==='dream-newer'&&cur?.title===w.title&&cur?.summary===w.summary))throw Object.assign(Error('topic_update_failed'),{candidateReason:r?.reason||'topic_update_failed'});
+          }else renamedHere++;
         }
+        const imp=Number(w.item.importance);
+        if(Number.isFinite(imp)&&imp>0)db.prepare('UPDATE topic SET importance=MAX(importance,?) WHERE id=?').run(Math.min(100,Math.round(imp)),id);
+        // A model may propose a replacement but only explicit evidence in the
+        // same participant/domain and a named earlier event can authorize it.
+        const oldId=String(w.item.supersedesId||'').trim();
+        if(oldId&&oldId!==id){
+          const old=db.prepare('SELECT * FROM topic WHERE id=?').get(oldId),name=String(old?.title||'').trim();
+          const explicit=w.t.userEvidence.some(raw=>/(取消|改成|换成|不再|作废|更正)/.test(raw)&&name.length>=4&&raw.includes(name));
+          if(old&&explicit&&old.owner_id===w.t.ownerId&&old.subject_id===w.t.subjectId&&old.conversation_key===w.t.conversationKey&&Number(old.ended_at)<w.t.endedAt){
+            if(!markMemorySuperseded({refType:'topic',oldId,newId:id,db})?.ok)throw Error('topic_supersede_failed');
+            superHere++;
+          }else deferredHere++;
+        }
+        for(const f of factPlans.filter(x=>x.id===id)){
+          const saved=saveVerifiedAutoFact(db,f.stored,f.fact);
+          if(saved?.ok!==true)throw Object.assign(Error('fact_upsert_failed'),{candidateReason:saved?.code||'fact_upsert_failed'});
+          if(saved.duplicate||saved.idempotent||saved.outcome==='reaffirmed')skippedHere++;else factsHere++;
+        }
+        db.exec('RELEASE SAVEPOINT consolidate_candidate');
+        renamed+=renamedHere;facts+=factsHere;factsSkipped+=skippedHere;superseded+=superHere;supersedeDeferred+=deferredHere;
+        outcomes.set(id,{id,status:w.unchanged?'unchanged':'completed',reason:''});
+      }catch(err){
+        db.exec('ROLLBACK TO SAVEPOINT consolidate_candidate');db.exec('RELEASE SAVEPOINT consolidate_candidate');
+        if(!err?.candidateReason)throw err;
+        failed(id,String(err.candidateReason).slice(0,80));
       }
-    } catch (e) {
-      errors.push('topic ' + id + ': ' + (e?.message ?? e));
     }
-  }
-
-  let scenes = 0;
-  let links = 0;
-  const createdSceneIds = [];
-  for (const item of (Array.isArray(decision.scenes) ? decision.scenes.slice(0, 8) : [])) {
-    const topicIds = [...new Set((Array.isArray(item?.topicIds) ? item.topicIds : []).map((x) => String(x || '')))].filter((id) => byId.has(id)).slice(0, 6);
-    if (!topicIds.length) continue;
-    const subjects = new Set(topicIds.map((id) => byId.get(id).subjectId).filter(Boolean));
-    if (subjects.size !== 1) { errors.push('scene cross-subject: ' + (item?.title || '')); continue; }
-    const subjectId = [...subjects][0];
-    const first = byId.get(topicIds[0]);
-    const title = String(item?.title || '').replace(/\s+/g, ' ').trim().slice(0, 20);
-    if (!title) continue;
-    const kind = String(item?.kind || 'episode') === 'schema' ? 'schema' : 'episode';
-    const cues = (Array.isArray(item?.cues) ? item.cues : []).map((x) => String(x || '').replace(/\s+/g, ' ').trim().slice(0, 12)).filter(Boolean).slice(0, 6);
-    const res = upsertScene({
-      regionId: 'region_01',
-      subjectId,
-      title,
-      kind,
-      cues,
-      summary: normalizeRelativeDatesInText(String(item?.summary || ''), now).slice(0, 120),
-      pattern: String(item?.pattern || '').slice(0, 100),
-      responseHint: String(item?.responseHint || item?.response_hint || '').slice(0, 80),
-      status: 'active',
-      confidence: Math.max(0, Math.min(1, Number(item?.confidence) || 0.6)),
-      importance: Math.max(0, Math.min(100, Math.round(Number(item?.importance) || 30))),
-      source: 'dream',
-      updatedBy: 'dream',
-      sources: topicIds,
-      replaceSources: true,
-      db,
-    });
-    if (!res.ok) continue;
-    scenes += 1;
-    links += Number(res.linked) || 0;
-    createdSceneIds.push(res.id);
-    const oldSc = String(item?.supersedesSceneId || '').trim();
-    if (oldSc && oldSc !== res.id) {
-      const supSc = markMemorySuperseded({ refType: 'scene', oldId: oldSc, newId: res.id, db });
-      if (supSc.ok) superseded += 1;
+    for(const plan of scenePlans){
+      if(plan.ids.some(id=>!['completed','unchanged'].includes(outcomes.get(id)?.status)))continue;
+      const item=plan.item,cues=(Array.isArray(item.cues)?item.cues:[]).map(x=>String(x||'').trim().slice(0,12)).filter(Boolean).slice(0,6);
+      const res=upsertScene({regionId:plan.first.regionId,subjectId:plan.first.subjectId,title:String(item.title||'').trim().slice(0,20),
+        kind:item.kind==='schema'?'schema':'episode',cues,summary:plan.summary.slice(0,120),pattern:String(item.pattern||'').slice(0,100),
+        responseHint:String(item.responseHint||item.response_hint||'').slice(0,80),status:'active',confidence:Math.max(0,Math.min(1,Number(item.confidence)||0.6)),
+        importance:Math.max(0,Math.min(100,Number(item.importance)||30)),source:'dream',updatedBy:'dream',sources:plan.ids,db});
+      if(!res?.ok){for(const id of plan.ids)failed(id,res?.reason||'scene_upsert_failed');continue;}
+      scenes++;links+=Number(res.linked)||0;
+      refreshSceneQuotes({sceneId:res.id,max:3,db});
+      if(item.supersedesSceneId)supersedeDeferred++;
     }
-  }
-  for (const sid of createdSceneIds) {
-    try { refreshSceneQuotes({ sceneId: sid, max: 3, db }); } catch {}
-  }
-
-  let facts = 0;
-  for (const f of (Array.isArray(decision.facts) ? decision.facts.slice(0, 10) : [])) {
-    const oid = String(f?.ownerId || '').trim();
-    const text = normalizeRelativeDatesInText(String(f?.text || '').trim(), now).slice(0, 120);
-    if (!oid || !text) continue;
-    try {
-      upsertFact({
-        ownerId: oid,
-        kind: String(f?.kind || 'note'),
-        label: String(f?.label || '记录').slice(0, 24),
-        text,
-        privacy: ['normal', 'private', 'secret'].includes(f?.privacy) ? f.privacy : 'private',
-        weight: 3,
-        source: 'consolidate',
-        at: now,
-        db,
-      });
-      facts += 1;
-    } catch {}
-  }
-
-  let fragments = 0;
-  const fragIds = new Set(cand.fragments.map((x) => Number(x.id)));
-  for (const item of (Array.isArray(decision.fragments) ? decision.fragments.slice(0, 60) : [])) {
-    const id = Number(item?.id);
-    if (!Number.isFinite(id) || !fragIds.has(id)) continue;
-    const raw = String(item?.status || '').toLowerCase();
-    const status = raw === 'promoted' ? 'promoted' : raw === 'archived' ? 'archived' : 'deferred';
-    const note = String(item?.note || '').slice(0, 120);
-    try {
-      if (status === 'promoted') {
-        db.prepare("UPDATE fragment SET status = 'promoted', tier = 'important', routed_to = ?, promoted_at = ?, resolved_at = ? WHERE id = ?").run(note, now, now, id);
-      } else {
-        db.prepare('UPDATE fragment SET status = ?, routed_to = ?, resolved_at = ? WHERE id = ?').run(status, note, now, id);
+    // Fragments are archival labels, not facts. Only real provided fragment IDs
+    // may be modified; no fabricated text or timeline replacement.
+    for(const item of fragmentPlans){
+      const id=Number(item.id),status=String(item.status||'').toLowerCase();
+      if(!['promoted','archived','deferred'].includes(status))continue;
+      const note=String(item.note||'').slice(0,120);
+      const info=status==='promoted'?db.prepare("UPDATE fragment SET status='promoted',tier='important',routed_to=?,promoted_at=?,resolved_at=? WHERE id=?").run(note,now,now,id):
+        db.prepare('UPDATE fragment SET status=?,routed_to=?,resolved_at=? WHERE id=?').run(status,note,now,id);
+      if(Number(info.changes)!==1)throw Error('fragment_update_failed');
+      fragments++;
+    }
+    syncVerifiedTaskActivity({db,topicIds:[...byId.keys()],now});
+    const mark=db.prepare('UPDATE topic SET dreamed_at=? WHERE id=? AND COALESCE(dreamed_at,0)=0 AND COALESCE(suppressed,0)=0');
+    for(const r of outcomes.values())if(['completed','unchanged'].includes(r.status)&&Number(mark.run(now,r.id).changes)!==1)throw Error('topic_mark_failed');
+    const candidateResults=[...outcomes.values()];
+    resultOk=candidateResults.every(r=>['completed','unchanged'].includes(r.status));
+    const qualityFlags=candidateResults.filter(r=>r.reason==='summary_quality'||r.reason==='scene_quality').length;
+    finalStats={stage:'consolidate',topics:cand.topics.length,completed:candidateResults.filter(r=>['completed','unchanged'].includes(r.status)).length,
+      renamed,scenes,links,facts,factsSkipped,fragments,superseded,supersedeDeferred,qualityFlags,outputLength,modelCalls,candidateResults};
+    // Partial success never advances the batch's successful day/cursor. Good
+    // candidates are idempotently marked; omitted/rejected ones remain pending.
+    if(!resultOk)resultBackoff=computeJobBackoff({prevStats:prevConStats,now});
+    if(!realtime){
+      if(resultOk){
+        const extra={...finalStats,failCount:0,backoffMs:0,nextRetryAt:0,errorClass:''};
+        saveJobState('consolidate',{dayKey:today,cursor:cand.since,state:'done',lastRunAt:now,lastError:'',stats:extra},{db});
+        saveJobState('dream',{dayKey:today,cursor:cand.since,state:'done',lastRunAt:now,lastError:'',stats:{...extra,stage:'dream',via:'consolidate'}},{db});
+      }else{
+        const extra={...finalStats,...resultBackoff,errorClass:'candidate_incomplete',lastAttemptDay:today};
+        saveJobState('consolidate',{state:'failed',lastRunAt:now,lastError:'candidate_incomplete',stats:extra},{db});
+        saveJobState('dream',{state:'failed',lastRunAt:now,lastError:'candidate_incomplete',stats:{...extra,stage:'dream',via:'consolidate'}},{db});
       }
-      fragments += 1;
-    } catch {}
+    }
+    db.exec('RELEASE SAVEPOINT '+savepointName);
+  }catch(err){
+    try{db.exec('ROLLBACK TO SAVEPOINT '+savepointName);}catch{}
+    try{db.exec('RELEASE SAVEPOINT '+savepointName);}catch{}
+    const backoff=computeJobBackoff({prevStats:prevConStats,now}),code='write_failed:consolidate';
+    if(!realtime)try{saveJobState('consolidate',{state:'failed',lastRunAt:now,lastError:code,stats:{stage:'consolidate',errorClass:'write_failed',topics:cand.topics.length,outputLength,modelCalls,...backoff}},{db});}catch{}
+    return {ok:false,realtime,error:code,errorClass:'write_failed',stage:'consolidate',topics:cand.topics.length,renamed:0,scenes:0,links:0,facts:0,fragments:0,superseded:0,qualityFlags:0,outputLength,modelCalls,...backoff,errors:[code],candidateResults:[...byId.keys()].map(id=>({id,status:'failed',reason:'write_failed'}))};
   }
-
-  const mark = db.prepare('UPDATE topic SET dreamed_at = ? WHERE id = ?');
-  for (const t of cand.topics) { try { mark.run(now, t.id); } catch {} }
-  if (!realtime) {
-    const statsObj = { topics: cand.topics.length, renamed, scenes, links, facts, fragments, superseded, qualityFlags };
-    try { saveJobState('consolidate', { dayKey: today, cursor: cand.since, state: errors.length ? 'failed' : 'done', lastRunAt: now, lastError: errors[0] || '', stats: statsObj }, { db }); } catch {}
-    try { saveJobState('dream', { dayKey: today, cursor: cand.since, state: errors.length ? 'failed' : 'done', lastRunAt: now, lastError: errors[0] || '', stats: { ...statsObj, via: 'consolidate' } }, { db }); } catch {}
-  }
-  log(`[memory] 三合一整理${realtime ? '(准实时)' : ''}：话题 ${cand.topics.length} / 改名 ${renamed} / 情景 ${scenes} / 事实 ${facts} / 覆盖旧事 ${superseded}`);
-  return { ok: errors.length === 0, realtime, topics: cand.topics.length, renamed, scenes, links, facts, fragments, superseded, qualityFlags, errors };
+  log('[memory] 三合一整理：候选 '+cand.topics.length+'、已核对 '+finalStats.completed+'、待重试 '+(cand.topics.length-finalStats.completed));
+  return {ok:resultOk,realtime,...finalStats,...(resultBackoff||{}),errorClass:resultOk?'':'candidate_incomplete',errors:resultOk?[]:['candidate_incomplete']};
 }
 
 /**
  * 概要抽查第 3 层（仅针对 hit_count >= minHits 的高频记忆）：
  * 夜间批量拉取原文比对一次，有偏差则静默重写并记 audit_at，避免错误概要长期误导。
  */
-export async function runSummaryAudit({ now = Date.now(), db: conn, ask = null, log = () => {}, minHits = 3, limit = 5 } = {}) {
+export async function runSummaryAudit({ now = Date.now(), db: conn, ask = null, log = () => {}, minHits = 3, limit = 5, reasoningEffort = '' } = {}) {
   const db = conn || openDb();
   const cands = listTopicsForAudit({ minHits, limit, db });
   if (!cands.length || typeof ask !== 'function') return { ok: true, checked: 0, fixed: 0 };
 
-  const lines = [
-    '下面是被高频引用过的话题「当前概要」与「原始对话」，请核对概要有没有遗漏关键数字/日期/否定反转或写偏。只输出 JSON。',
-    '',
-  ];
-  for (const c of cands) {
-    lines.push(`### ${c.id}（引用 ${c.hitCount} 次）\n现概要：${c.summary}\n原文：\n${c.rawText}\n`);
-  }
-  lines.push('只输出 JSON：{"audits":[{"id":"tp_...","accurate":true,"fixedSummary":"若不准确给≤60字修正版，否则空串"}]}');
-
   let decision = null;
   try {
-    const text = await ask({
-      system: '你是记忆质检员，只输出合法 JSON。',
-      user: lines.join('\n'),
+    const out = await askJsonWithFallback({
+      ask,
+      system: AUDIT_SYSTEM_PROMPT,
+      user: buildAuditPrompt(cands),
       maxTokens: 900,
-      reasoningEffort: 'low',
+      primaryEffort: reasoningEffort || 'none',
+      fallbackEffort: 'low',
+      parse: parseReviewJson,
     });
-    decision = parseReviewJson(text);
+    decision = out.parsed;
   } catch (error) {
     return { ok: false, checked: 0, fixed: 0, error: error?.message ?? String(error) };
   }
@@ -1290,15 +1357,16 @@ export async function runSummaryAudit({ now = Date.now(), db: conn, ask = null, 
   let fixed = 0;
   for (const a of decision.audits) {
     const id = String(a?.id || '').trim();
-    const meta = byId.get(id);
-    if (!meta) continue;
-    checked += 1;
-    if (a.accurate === false && String(a.fixedSummary || '').trim()) {
-      const anchored = normalizeRelativeDatesInText(String(a.fixedSummary).trim(), meta.endedAt).slice(0, 120);
-      const r = updateTopicTitle({ topicId: id, summary: anchored, source: 'audit', reason: 'audit', db });
-      if (r.ok) fixed += 1;
+    const meta=byId.get(id);
+    if(!meta || typeof a.accurate!=='boolean')continue;
+    if(a.accurate===false){
+      if(!String(a.fixedSummary||'').trim())continue;
+      const anchored=normalizeRelativeDatesInText(String(a.fixedSummary).trim(),meta.endedAt).slice(0,80);
+      if(!checkSummaryQuality({summary:anchored,rawText:normalizeRelativeDatesInText(meta.rawText||'',meta.endedAt)}).ok)continue;
+      const r=updateTopicTitle({topicId:id,summary:anchored,source:'audit',reason:'audit',db});
+      if(r.ok)fixed++;else continue;
     }
-    try { markAudit.run(now, id); } catch {}
+    try { if(Number(markAudit.run(now,id).changes)===1)checked++; } catch {}
   }
   if (checked) log(`[memory] 高频概要抽查：核对 ${checked} 条，修正 ${fixed} 条`);
   return { ok: true, checked, fixed };
@@ -1408,75 +1476,58 @@ export function parseProfileJson(text) {
   }
   return { obj: null, partial: false };
 }
-export function buildProfilePrompt(cand) {
-  const lines = [];
-  lines.push('下面是这个人和她聊过的内容的标题与零碎（不是全文）。用一句话写出这个人：他是谁、怎么相处、要注意什么。');
-  lines.push('');
-  if (cand.topics.length) {
-    lines.push('## 聊过的事');
-    for (const item of cand.topics) lines.push('- ' + item);
-  }
-  if (cand.frags.length) {
-    lines.push('');
-    lines.push('## 零碎');
-    for (const item of cand.frags) lines.push('- ' + item);
-  }
-  if (cand.persona || cand.detail) {
-    lines.push('');
-    lines.push('## 现在的侧写（在上面修订，不要从头重写）');
-    if (cand.persona) lines.push('persona：' + cand.persona);
-    if (cand.detail) lines.push('detail：' + cand.detail);
-    if (cand.tags && cand.tags.length) lines.push('tags：' + cand.tags.join('、'));
-    lines.push('');
-    lines.push('上一版里仍然成立的细节要留着（称呼、口味、作息、答应过的事）；新看到的事加进去；');
-    lines.push('只有明显过时或矛盾的才删。detail 如果没什么可加，就把上一版原样抄回来。');
-  }
-  lines.push('');
-  lines.push('只输出 JSON：{"persona":"不超过50字的一句话","detail":"不超过150字的补充","tags":["最多4个词"]}');
-  lines.push('写「习惯与相处方式」，不要写「关系称谓」，不要编原文没有的事。');
-  // 2026-11-16：零碎是长文本截出来的，末尾可能断在半句话上（「生日是6月2」）。
-  // 不提醒的话模型会把断口当事实补全，写出错误日期。
-  lines.push('零碎是从长消息里截出来的，末尾可能断在半句上；没说完的不要补全、不要猜数字和日期。');
-  return lines.join('\n');
-}
 
 /** 每日侧写：有模型通道才跑；每人一次调用，失败不影响别人。 */
 export async function runProfiles(opts = {}) {
   const db = opts.db || openDb();
   const log = typeof opts.log === 'function' ? opts.log : () => {};
   const now = Number(opts.now) || Date.now();
+  const today = ymd(now);
   const ask = typeof opts.ask === 'function' ? opts.ask : null;
   const cands = profileCandidates({ db });
   if (!ask) return { ok: false, skipped: 'model-unavailable', candidates: cands.length };
   if (!cands.length) return { ok: true, skipped: 'no-candidates', candidates: 0 };
   const done = [];
   const errors = [];
+  let totalCalls = 0;
+  let lastOutputLen = 0;
+  let lastErrorClass = '';
   for (const cand of cands.slice(0, 6)) {
     try {
       const user = buildProfilePrompt(cand);
-      // 第一遍：留足预算（思考 token 也算在这个额度里）。
-      // 第二遍：关掉思考 + 更大额度，只在第一遍拿不到可用 persona 时走，避免多花钱。
       const attempts = [
-        { maxTokens: 1200, reasoningEffort: 'low' },
-        { maxTokens: 2000, reasoningEffort: 'off', note: '只输出一行 JSON，不要写解释。' },
+        { maxTokens: 1200, reasoningEffort: opts.reasoningEffort || 'none' },
+        { maxTokens: 1800, reasoningEffort: 'low', note: '只输出一行合法 JSON，不要写解释。' },
       ];
       let obj = null;
       let persona = '';
       let lastText = '';
+      let lastFinish = '';
       for (const attempt of attempts) {
-        const text = await ask({
-          system: '你是 Stellar 的侧写器。只输出 JSON。',
+        totalCalls += 1;
+        const rawResp = await ask({
+          system: PROFILE_SYSTEM_PROMPT,
           user: attempt.note ? user + '\n\n' + attempt.note : user,
           maxTokens: attempt.maxTokens,
           reasoningEffort: attempt.reasoningEffort,
         });
-        lastText = String(text || '');
+        if (rawResp && typeof rawResp === 'object' && !Array.isArray(rawResp)) {
+          lastText = String(rawResp.text ?? rawResp.content ?? '');
+          lastFinish = String(rawResp.finishReason || rawResp.finish_reason || '');
+        } else {
+          lastText = String(rawResp || '');
+          lastFinish = '';
+        }
+        lastOutputLen = lastText.length;
         const parsed = parseProfileJson(lastText);
         const got = String((parsed.obj && parsed.obj.persona) || '').replace(/\s+/g, ' ').trim().slice(0, 50);
         // 抠到 persona 才算这遍成立；只有 detail 的 JSON 也要再试一次。
         if (parsed.obj && got) { obj = parsed.obj; persona = got; break; }
       }
-      if (!obj) throw new Error('模型没有返回 JSON（原文：' + lastText.replace(/\s+/g, ' ').slice(0, 80) + '）');
+      if (!obj) {
+        lastErrorClass = classifyModelJsonFailure({ text: lastText, parsed: null, finishReason: lastFinish });
+        throw new Error(`${lastErrorClass}:profile`);
+      }
       // 模型有时把 detail 留空：那就保留上一版，别把好不容易攒的细节洗掉。
       const nextDetail = String(obj.detail || '').replace(/\s+/g, ' ').trim().slice(0, 200) || String(cand.detail || '').slice(0, 200);
       const nextTags = (Array.isArray(obj.tags) ? obj.tags.slice(0, 4).map((x) => String(x).slice(0, 12)) : []).filter(Boolean);
@@ -1489,13 +1540,34 @@ export async function runProfiles(opts = {}) {
       if (res && res.ok) done.push(cand.ownerId);
       else errors.push(cand.ownerId + ': ' + ((res && res.reason) || 'upsert failed'));
     } catch (error) {
-      errors.push(cand.ownerId + ': ' + (error && error.message ? error.message : String(error)));
+      if (!lastErrorClass) lastErrorClass = classifyModelJsonFailure({ error });
+      errors.push(cand.ownerId + ': ' + (error && error.message && /^(non_json|truncated|schema_mismatch|upstream_error|unknown):/.test(error.message) ? error.message : `${lastErrorClass}:profile`));
     }
   }
+  const prevProf = jobState('profile', { db });
+  if (errors.length) {
+    const backoff = computeJobBackoff({ prevStats: readJobStats(prevProf), now });
+    try {
+      saveJobState('profile', {
+        state: 'failed',
+        lastRunAt: now,
+        lastError: errors[0] || '',
+        stats: { stage: 'profile', errorClass: lastErrorClass || 'unknown', candidates: cands.length, written: done.length, outputLength: lastOutputLen, modelCalls: totalCalls, failCount: backoff.failCount, backoffMs: backoff.backoffMs, nextRetryAt: backoff.nextRetryAt, lastAttemptDay: today },
+      }, { db });
+    } catch {}
+    if (done.length) log('[memory] 侧写更新 ' + done.length + ' 人');
+    log(`[memory] 侧写失败（${Math.round(backoff.backoffMs / 60_000)}m 后重试）：${lastErrorClass || 'unknown'} candidates=${cands.length} calls=${totalCalls}`);
+    return { ok: false, errorClass: lastErrorClass || 'unknown', stage: 'profile', candidates: cands.length, written: done.length, owners: done, errors, outputLength: lastOutputLen, modelCalls: totalCalls, nextRetryAt: backoff.nextRetryAt, backoffMs: backoff.backoffMs };
+  }
   try {
-    saveJobState('profile', { lastRunAt: now, lastError: errors[0] || '', stats: { candidates: cands.length, written: done.length } }, { db });
+    saveJobState('profile', {
+      dayKey: today,
+      state: 'done',
+      lastRunAt: now,
+      lastError: '',
+      stats: { stage: 'profile', errorClass: '', candidates: cands.length, written: done.length, outputLength: lastOutputLen, modelCalls: totalCalls, failCount: 0, backoffMs: 0, nextRetryAt: 0 },
+    }, { db });
   } catch {}
   if (done.length) log('[memory] 侧写更新 ' + done.length + ' 人');
-  if (errors.length) log('[memory] 侧写失败：' + errors.slice(0, 2).join(' | '));
-  return { ok: errors.length === 0, candidates: cands.length, written: done.length, owners: done, errors };
+  return { ok: true, candidates: cands.length, written: done.length, owners: done, errors, outputLength: lastOutputLen, modelCalls: totalCalls };
 }

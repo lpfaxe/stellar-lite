@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { townPluginUserAgent } from './plugin-meta.js';
 
 // 鱼缸小镇「外来的鱼」接口的本地网关：把插件的 town-client 方法包成模型可调用的动作。
 // 只读动作随时可用；花钱/会动的动作要模型自己决定（和插件里的 fishbowl_town_* 工具同义）。
@@ -147,7 +148,7 @@ export function createTownApi({ getConfig, paths, logger = null, modules = null,
       e.code = 'NO_CODE';
       throw e;
     }
-    const key = code + '|' + str(b.base, 300);
+    const key = code + '|' + str(b.base, 300) + '|' + str(b.pluginLib, 500);
     if (client && key === clientKey) return client;
     const m = await loadModules();
     const create = m.townClient?.createTownClient;
@@ -159,7 +160,7 @@ export function createTownApi({ getConfig, paths, logger = null, modules = null,
     client = create({
       base: str(b.base, 300) || undefined,
       code,
-      userAgent: 'stellar-lite-cetus',
+      userAgent: townPluginUserAgent(b.pluginLib),
       log: (msg) => { try { logger?.info?.('town', 'town.client', { msg: String(msg).slice(0, 200) }); } catch { /* 忽略 */ } },
     });
     clientKey = key;

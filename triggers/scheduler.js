@@ -3,23 +3,10 @@ import path from 'node:path';
 import { atomicWriteJson } from '../core/config.js';
 import { localDayKey } from '../core/brain/usage-ledger.js';
 
-function parseHm(str) {
-  const m = /^(\d{1,2}):(\d{2})$/.exec(String(str || '').trim());
-  if (!m) return null;
-  const h = Number(m[1]);
-  const min = Number(m[2]);
-  if (h < 0 || h > 23 || min < 0 || min > 59) return null;
-  return h * 60 + min;
-}
-
-function fmtHm(mins) {
-  const h = Math.floor(mins / 60) % 24;
-  const m = mins % 60;
-  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
-}
-
 export class LiteScheduler {
-  constructor({ paths, getConfig, eventBus, outbox, onebot, memoryService, inboxStore = null, biliTool, rssStore, askDream, mind = null, logger, governor = null }) {
+  constructor({ paths, getConfig, eventBus, outbox, onebot, memoryService, inboxStore = null, askDream, mind = null, logger, governor = null, runHousekeeping = null, delegationService = null, purgeExpiredDelegations = null }) {
+    this.delegationService = delegationService;
+    this.purgeExpiredDelegations = typeof purgeExpiredDelegations === 'function' ? purgeExpiredDelegations : null;
     this.paths = paths;
     this.getConfig = getConfig;
     this.eventBus = eventBus;
@@ -27,36 +14,82 @@ export class LiteScheduler {
     this.onebot = onebot;
     this.memoryService = memoryService;
     this.inboxStore = inboxStore;
-    this.biliTool = biliTool;
-    this.rssStore = rssStore || null;
     this.askDream = askDream || null;
     this.mind = mind || null;
     this.logger = logger;
     this.governor = governor;
-    this.planFile = path.join(paths.stateDir, 'daily-plan.json');
+    this.runHousekeeping = runHousekeeping || null;
+    this.lastHousekeepingDay = '';
     this.todosFile = path.join(paths.stateDir, 'todos.json');
-    this.commentCursorFile = path.join(paths.biliDir, 'comment-watch-cursor.json');
     this.qzoneCursorFile = path.join(paths.stateDir, 'qzone-watch-cursor.json');
     this.timer = null;
-    this.lastTripleDay = '';
     this.lastMaintAt = 0;
     this.lastRealtimeConsolidateAt = 0;
     this.lastDreamDay = '';
     this.lastProfileDay = '';
     this.pendingDream = false;
     this.pendingProfile = false;
+    this.dreamBackoffMs = 0;
+    this.dreamNextRetryAt = 0;
+    this.profileBackoffMs = 0;
+    this.profileNextRetryAt = 0;
+    this.realtimeBackoffMs = 0;
+    this.realtimeNextRetryAt = 0;
     this.maintNextRetryAt = 0;
     this.maintBackoffMs = 0;
-    this.lastCommentWatchAt = 0;
+    this._jobStateHydrated = false;
     this.lastQzoneWatchAt = 0;
     this.lastInboxTriageAt = 0;
     this.lastInboxArchiveDay = '';
     this.pendingInboxArchive = false;
     this.archiveNextRetryAt = 0;
     this.archiveBackoffMs = 0;
-    this.lastRssPollAt = 0;
     this.ticking = false;
     this.lastErrors = {};
+  }
+
+  _syncLegacyMaintRetry() {
+    const times = [];
+    if (this.pendingDream && this.dreamNextRetryAt > 0) times.push(this.dreamNextRetryAt);
+    if (this.pendingProfile && this.profileNextRetryAt > 0) times.push(this.profileNextRetryAt);
+    this.maintNextRetryAt = times.length ? Math.min(...times) : 0;
+    this.maintBackoffMs = Math.max(this.pendingDream ? this.dreamBackoffMs : 0, this.pendingProfile ? this.profileBackoffMs : 0);
+  }
+
+  _hydrateJobStateOnce() {
+    if (this._jobStateHydrated) return;
+    this._jobStateHydrated = true;
+    if (typeof this.memoryService?.jobStates !== 'function') return;
+    let states = [];
+    try { states = this.memoryService.jobStates() || []; } catch { return; }
+    const byName = new Map(states.map((s) => [s.name, s]));
+    const con = byName.get('consolidate');
+    const drm = byName.get('dream');
+    const pick = (con && (con.state === 'failed' || con.day)) ? con : drm;
+    if (pick) {
+      if (pick.state === 'done' && pick.day) this.lastDreamDay = String(pick.day);
+      if (pick.state === 'failed') {
+        const retryAt = Number(pick.stats?.nextRetryAt) || 0;
+        if (retryAt > 0) {
+          this.pendingDream = true;
+          this.dreamNextRetryAt = retryAt;
+          this.dreamBackoffMs = Math.max(2 * 60_000, Number(pick.stats?.backoffMs) || 2 * 60_000);
+        }
+      }
+    }
+    const prof = byName.get('profile');
+    if (prof) {
+      if (prof.state === 'done' && prof.day) this.lastProfileDay = String(prof.day);
+      if (prof.state === 'failed') {
+        const retryAt = Number(prof.stats?.nextRetryAt) || 0;
+        if (retryAt > 0) {
+          this.pendingProfile = true;
+          this.profileNextRetryAt = retryAt;
+          this.profileBackoffMs = Math.max(2 * 60_000, Number(prof.stats?.backoffMs) || 2 * 60_000);
+        }
+      }
+    }
+    this._syncLegacyMaintRetry();
   }
 
   status() {
@@ -65,9 +98,15 @@ export class LiteScheduler {
       pendingDream: this.pendingDream,
       pendingProfile: this.pendingProfile,
       maintNextRetryAt: this.maintNextRetryAt,
+      dreamNextRetryAt: this.dreamNextRetryAt,
+      profileNextRetryAt: this.profileNextRetryAt,
+      realtimeNextRetryAt: this.realtimeNextRetryAt,
+      dreamBackoffMs: this.dreamBackoffMs,
+      profileBackoffMs: this.profileBackoffMs,
       lastDreamDay: this.lastDreamDay,
       lastProfileDay: this.lastProfileDay,
       lastInboxArchiveDay: this.lastInboxArchiveDay,
+      lastHousekeepingDay: this.lastHousekeepingDay,
       pendingInboxArchive: this.pendingInboxArchive,
       archiveNextRetryAt: this.archiveNextRetryAt,
       inbox: this.inboxStore ? this.inboxStore.stats() : null,
@@ -79,47 +118,7 @@ export class LiteScheduler {
     return cfg?.proactive?.enabled === true;
   }
 
-  generateDailyPlan({ force = false } = {}) {
-    const today = localDayKey();
-    const cfg = this.getConfig();
-    if (!this._proactiveAllowed(cfg) || cfg.bili?.enabled === false || cfg.bili?.night?.enabled !== true) {
-      const disabledPlan = { day: today, slots: [], disabled: true, updatedAt: Date.now() };
-      atomicWriteJson(this.planFile, disabledPlan);
-      return disabledPlan;
-    }
-    if (!force && fs.existsSync(this.planFile)) {
-      try {
-        const cur = JSON.parse(fs.readFileSync(this.planFile, 'utf8'));
-        if (cur.day === today && !cur.disabled && Array.isArray(cur.slots)) return cur;
-      } catch {}
-    }
-    const windows = Array.isArray(cfg.bili?.night?.windows) ? cfg.bili.night.windows : [];
-    const slots = [];
-    let idx = 1;
-    for (const w of windows) {
-      const s = parseHm(w.start);
-      const e = parseHm(w.end);
-      const count = Math.max(1, Math.min(6, Number(w.slots) || 1));
-      if (s === null || e === null || e <= s) continue;
-      const span = e - s;
-      for (let i = 0; i < count; i += 1) {
-        const atMin = Math.round(s + ((i + 0.5) * span) / count);
-        slots.push({
-          id: `slot-${idx++}`,
-          time: fmtHm(atMin),
-          minutes: atMin,
-          status: 'pending',
-          triggeredAt: 0,
-        });
-      }
-    }
-    const plan = { day: today, slots, updatedAt: Date.now() };
-    atomicWriteJson(this.planFile, plan);
-    return plan;
-  }
-
   start() {
-    this.generateDailyPlan();
     this.timer = setInterval(() => {
       this.tick().catch((err) => this.logger?.warn('triggers', 'scheduler.tick.error', { error: err?.message ?? String(err) }));
     }, 30_000);
@@ -129,78 +128,6 @@ export class LiteScheduler {
   stop() {
     clearInterval(this.timer);
     this.timer = null;
-  }
-
-  async pollCommentWatch({ fetchDigest } = {}) {
-    if (!this.biliTool && !fetchDigest) return { checked: false, newCount: 0 };
-    let cursor = { lastId: '' };
-    if (fs.existsSync(this.commentCursorFile)) {
-      try { cursor = JSON.parse(fs.readFileSync(this.commentCursorFile, 'utf8')) || { lastId: '' }; } catch {}
-    }
-    const data = fetchDigest
-      ? await fetchDigest()
-      : await this.biliTool({ action: 'comment_digest' }, { isOwner: true, trusted: true });
-    const items = Array.isArray(data?.items) ? data.items : [];
-    if (!items.length) return { checked: true, newCount: 0 };
-
-    const latestId = String(items[0]?.id || items[0]?.cursor?.id || '');
-    if (!cursor.lastId) {
-      atomicWriteJson(this.commentCursorFile, { lastId: latestId, at: Date.now() });
-      return { checked: true, initialized: true, newCount: 0 };
-    }
-    const fresh = [];
-    for (const item of items) {
-      const id = String(item?.id || '');
-      if (id && id === cursor.lastId) break;
-      fresh.push(item);
-    }
-    if (latestId && latestId !== cursor.lastId) {
-      atomicWriteJson(this.commentCursorFile, { lastId: latestId, at: Date.now() });
-    }
-    if (fresh.length) {
-      if (this.inboxStore) {
-        for (const item of fresh) {
-          const id = String(item?.id || item?.cursor?.id || '');
-          const sender = String(item?.user?.nickname || '网友');
-          const content = String(item?.item?.source_content || '');
-          this.inboxStore.ingest({
-            source: 'bili',
-            channelKey: 'bili:reply',
-            kind: 'reply',
-            dedupKey: id ? `bili:reply:${id}` : '',
-            senderId: String(item?.user?.mid || ''),
-            senderName: sender,
-            summary: `${sender} 回复：${content.slice(0, 140)}`,
-            detail: content.slice(0, 800),
-            ref: {
-              id,
-              rpid: String(item?.item?.target_id || item?.item?.source_id || id),
-              oid: item?.item?.subject_id || '',
-              root: item?.item?.root_id || '',
-              parent: item?.item?.source_id || '',
-              uri: String(item?.item?.uri || ''),
-            },
-            audience: 'public',
-            priority: 'normal',
-            status: 'pending',
-          });
-        }
-      } else {
-        this.eventBus.enqueue({
-          sessionKey: 'bili:main',
-          conversationKey: 'bili:main',
-          category: 'bili',
-          audience: 'owner',
-          isOwner: true,
-          trusted: true,
-          executionSource: 'scheduled',
-          eventType: 'bili:comment_reply',
-          eventSummary: `B站收到 ${fresh.length} 条新评论回复，首条来自「${fresh[0]?.user?.nickname || '网友'}」：${String(fresh[0]?.item?.source_content || '').slice(0, 100)}。请调用 bili(action="comment_digest") 决定是否回复。`,
-          queryText: 'B站评论回复',
-        });
-      }
-    }
-    return { checked: true, newCount: fresh.length, latestId };
   }
 
   async pollQzoneWatch({ fetchMine, fetchDetail, now = Date.now() } = {}) {
@@ -395,46 +322,6 @@ export class LiteScheduler {
 
       const proactive = this._proactiveAllowed(cfg);
 
-      // B站生物钟槽位（仅显式开启主动任务时运行）
-      if (proactive && cfg.bili?.enabled !== false && cfg.bili?.night?.enabled === true && cfg.runMode !== 'minimal') {
-        const plan = this.generateDailyPlan();
-        let changed = false;
-        for (const slot of plan.slots || []) {
-          if (slot.status === 'pending' && curMin >= slot.minutes && curMin - slot.minutes <= 15) {
-            slot.status = 'triggered';
-            slot.triggeredAt = now;
-            changed = true;
-            this.eventBus.enqueue({
-              sessionKey: 'bili:main',
-              conversationKey: 'bili:main',
-              category: 'bili',
-              audience: 'owner',
-              isOwner: true,
-              trusted: true,
-              executionSource: 'scheduled',
-              eventType: 'bili:clock',
-              eventSummary: `B站生物钟到点（${slot.time}）：按需调用 bili(action="status") 查看今日进度与 focus/feed，浏览感兴趣的内容并按状态决定是否评论、发动态或写日记。`,
-              queryText: 'B站生物钟',
-            });
-          }
-        }
-        if (changed) atomicWriteJson(this.planFile, plan);
-      }
-
-      // 评论区守望（仅显式开启主动任务时运行）
-      const cwInterval = Math.max(60_000, Number(cfg.bili?.commentWatch?.intervalMs) || 300_000);
-      if (proactive && cfg.bili?.enabled !== false && (cfg.bili?.commentWatch?.enabled === true || cfg.capabilities?.listenComment === true) && now - this.lastCommentWatchAt >= cwInterval) {
-        this.lastCommentWatchAt = now;
-        try {
-          await this.pollCommentWatch();
-          delete this.lastErrors.commentWatch;
-        } catch (err) {
-          const msg = err?.message ?? String(err);
-          this.lastErrors.commentWatch = { at: now, error: msg };
-          this.logger?.warn('triggers', 'scheduler.comment_watch.error', { error: msg });
-        }
-      }
-
       // QQ 空间增量轮询（仅显式开启主动任务与 qzonePollEnabled 时运行）
       const qzInterval = Math.max(120_000, Number(cfg.inbox?.qzonePollIntervalMs) || 300_000);
       if (proactive && this.inboxStore && cfg.inbox?.enabled !== false && cfg.inbox?.qzonePollEnabled === true && cfg.qzone?.enabled !== false && cfg.snowluma?.enabled && now - this.lastQzoneWatchAt >= qzInterval) {
@@ -463,64 +350,9 @@ export class LiteScheduler {
         }
       }
 
-      // RSS 订阅 0 token 定时拉取（仅显式开启主动任务且启用 autoPoll 时运行）
-      const rssInterval = Math.max(120_000, Number(cfg.rss?.pollIntervalMs) || 1_800_000);
-      if (proactive && this.rssStore && cfg.rss?.enabled !== false && cfg.rss?.autoPoll === true && now - this.lastRssPollAt >= rssInterval) {
-        this.lastRssPollAt = now;
-        try {
-          const res = await this.rssStore.pollAll({ limitPerFeed: 5 });
-          delete this.lastErrors.rss;
-          if (res.newCount > 0 && cfg.rss?.autoNotify && cfg.ownerQQ) {
-            const preview = res.newItems.slice(0, 3).map((x) => `· ${x.title} (${x.link})`).join('\n');
-            this.eventBus.enqueue({
-              sessionKey: 'owner:private',
-              conversationKey: `private:${cfg.ownerQQ}`,
-              category: 'other',
-              audience: 'owner',
-              isOwner: true,
-              trusted: true,
-              executionSource: 'scheduled',
-              eventType: 'rss:new_items',
-              eventSummary: `RSS 订阅有 ${res.newCount} 条新更新，可整理要点通过 qq 分享给主人：\n${preview}`,
-              queryText: 'RSS 订阅更新',
-            });
-          }
-        } catch (err) {
-          const msg = err?.message ?? String(err);
-          this.lastErrors.rss = { at: now, error: msg };
-          this.logger?.warn('triggers', 'scheduler.rss.error', { error: msg });
-        }
-      }
-
-      // 每日三连（仅显式开启主动任务时运行）
-      const tripleMin = parseHm(cfg.bili?.triple?.time || '22:30');
-      if (proactive && cfg.bili?.enabled !== false && cfg.bili?.triple?.enabled === true && this.lastTripleDay !== today && tripleMin !== null && curMin >= tripleMin && curMin - tripleMin <= 10) {
-        try {
-          const scoresFile = path.join(this.paths.biliDir, 'scores.json');
-          if (fs.existsSync(scoresFile)) {
-            const sdata = JSON.parse(fs.readFileSync(scoresFile, 'utf8'));
-            const todayScores = (sdata.days?.[today] || []).slice().sort((a, b) => (b.score || 0) - (a.score || 0));
-            if (todayScores[0]?.bvid && this.biliTool) {
-              const tripleArgs = { action: 'triple', bvid: todayScores[0].bvid, go: true };
-              const tripleCtx = { isOwner: true, trusted: true, executionSource: 'scheduled', sessionKey: 'bili:main', conversationKey: 'bili:main' };
-              if (this.governor && typeof this.governor.invoke === 'function') {
-                await this.governor.invoke('bili', tripleArgs, tripleCtx, (a, c) => this.biliTool(a, c));
-              } else {
-                await this.biliTool(tripleArgs, tripleCtx);
-              }
-            }
-          }
-          this.lastTripleDay = today;
-          delete this.lastErrors.triple;
-        } catch (err) {
-          const msg = err?.message ?? String(err);
-          this.lastErrors.triple = { at: now, error: msg };
-          this.logger?.warn('triggers', 'scheduler.triple.error', { error: msg });
-        }
-      }
-
       // 待办到点检查
-      if (cfg.capabilities?.todo !== false && fs.existsSync(this.todosFile)) {
+      // legacy todo wake-up path disabled in favour of core/reminders runner (prevents double delivery)
+      if (false && cfg.capabilities?.todo !== false && fs.existsSync(this.todosFile)) {
         try {
           const tdata = JSON.parse(fs.readFileSync(this.todosFile, 'utf8'));
           const items = Array.isArray(tdata?.items) ? tdata.items : [];
@@ -583,19 +415,29 @@ export class LiteScheduler {
         }
       }
 
-      // 记忆库定期切分与情景维护（每 15 分钟）+ 每日谷期做梦/复核/侧写（失败指数退避 2m→30m，防止上游故障时每 30s 风暴重试）
+      // 记忆库定期切分与情景维护（每 15 分钟）+ 每日谷期做梦/复核/侧写（分任务独立指数退避 2m→30m，轻量维护绝不越过退避期限）
+      if (cfg.memory?.worker !== false) this._hydrateJobStateOnce();
+      const winCfg = cfg.memory?.window || {};
+      const profCfg = cfg.memory?.profile || {};
+      const winHour = Number.isFinite(Number(winCfg.hour)) ? Number(winCfg.hour) : 6;
+      const winMin = Number.isFinite(Number(winCfg.minute)) ? Number(winCfg.minute) : 35;
+      const profHour = Number.isFinite(Number(profCfg.hour)) ? Number(profCfg.hour) : 7;
+      const profMin = Number.isFinite(Number(profCfg.minute)) ? Number(profCfg.minute) : 0;
+      const modelAllowed = Boolean(this.askDream && cfg.memory?.model !== false);
+
+      const dreamWaitingBackoff = this.pendingDream && now < this.dreamNextRetryAt;
+      const dreamRetryDue = this.pendingDream && now >= this.dreamNextRetryAt;
+      const dreamDueToday = this.lastDreamDay !== today && curMin >= winHour * 60 + winMin;
+      const shouldDreamNow = modelAllowed && !dreamWaitingBackoff && (dreamDueToday || dreamRetryDue);
+
+      const profileWaitingBackoff = this.pendingProfile && now < this.profileNextRetryAt;
+      const profileRetryDue = this.pendingProfile && now >= this.profileNextRetryAt;
+      const profileDueToday = this.lastProfileDay !== today && curMin >= profHour * 60 + profMin;
+      const shouldProfileNow = modelAllowed && !profileWaitingBackoff && (profileDueToday || profileRetryDue);
+
       const dueScheduled = now - this.lastMaintAt > 15 * 60_000;
-      const duePending = (this.pendingDream || this.pendingProfile) && now >= this.maintNextRetryAt;
+      const duePending = dreamRetryDue || profileRetryDue || shouldDreamNow || shouldProfileNow;
       if (cfg.memory?.worker !== false && (dueScheduled || duePending)) {
-        const winCfg = cfg.memory?.window || {};
-        const profCfg = cfg.memory?.profile || {};
-        const winHour = Number.isFinite(Number(winCfg.hour)) ? Number(winCfg.hour) : 6;
-        const winMin = Number.isFinite(Number(winCfg.minute)) ? Number(winCfg.minute) : 35;
-        const profHour = Number.isFinite(Number(profCfg.hour)) ? Number(profCfg.hour) : 7;
-        const profMin = Number.isFinite(Number(profCfg.minute)) ? Number(profCfg.minute) : 0;
-        const modelAllowed = Boolean(this.askDream && cfg.memory?.model !== false);
-        const shouldDreamNow = modelAllowed && ((this.lastDreamDay !== today && curMin >= winHour * 60 + winMin) || (this.pendingDream && now >= this.maintNextRetryAt));
-        const shouldProfileNow = modelAllowed && ((this.lastProfileDay !== today && curMin >= profHour * 60 + profMin) || (this.pendingProfile && now >= this.maintNextRetryAt));
         try {
           const maintRes = await this.memoryService.runMaintenance({
             runDreamJob: shouldDreamNow,
@@ -603,60 +445,90 @@ export class LiteScheduler {
             runProfileJob: shouldProfileNow,
             ask: modelAllowed ? this.askDream : null,
             contactsFile: path.join(this.paths.stateDir, 'contacts.json'),
-            window: { hour: winHour, minute: winMin, days: Number(winCfg.days) || 3 },
+            window: { hour: winHour, minute: winMin, days: Number(winCfg.days) || 14 },
             now,
           });
           this.lastMaintAt = now;
-          let failedPending = false;
-          if (shouldDreamNow) {
-            if (maintRes?.dream?.ok === false) {
-              this.pendingDream = true;
-              failedPending = true;
-            } else {
-              this.lastDreamDay = today;
-              this.pendingDream = false;
-              if (this.mind && typeof this.mind.reflectDaily === 'function' && cfg.mind?.autoReflect !== false) {
-                try {
-                  await this.mind.reflectDaily({ ask: this.askDream, source: 'dream', now });
-                } catch (err) {
-                  this.logger?.warn?.('mind', 'reflect.failed', { error: err?.message ?? String(err) });
+          if (maintRes?.reason === 'maintenance_running') {
+            delete this.lastErrors.memoryMaint;
+          } else {
+            if (shouldDreamNow) {
+              if (maintRes?.dream?.ok === false) {
+                this.pendingDream = true;
+                if (maintRes.dream.skipped === 'backoff' && Number(maintRes.dream.nextRetryAt) > now) {
+                  this.dreamNextRetryAt = Number(maintRes.dream.nextRetryAt);
+                  this.dreamBackoffMs = Math.max(this.dreamBackoffMs || 0, Number(maintRes.dream.backoffMs) || 2 * 60_000);
+                } else {
+                  this.dreamBackoffMs = this.dreamBackoffMs ? Math.min(30 * 60_000, this.dreamBackoffMs * 2) : 2 * 60_000;
+                  this.dreamNextRetryAt = now + this.dreamBackoffMs;
+                }
+              } else if (maintRes?.ok !== false && maintRes?.dream) {
+                this.lastDreamDay = today;
+                this.pendingDream = false;
+                this.dreamBackoffMs = 0;
+                this.dreamNextRetryAt = 0;
+                if (this.mind && typeof this.mind.reflectDaily === 'function' && cfg.mind?.autoReflect !== false) {
+                  try {
+                    await this.mind.reflectDaily({ ask: this.askDream, source: 'dream', now });
+                  } catch (err) {
+                    this.logger?.warn?.('mind', 'reflect.failed', { error: err?.message ?? String(err) });
+                  }
                 }
               }
             }
-          }
-          if (shouldProfileNow) {
-            if (maintRes?.profile?.ok === false) {
-              this.pendingProfile = true;
-              failedPending = true;
-            } else {
-              this.lastProfileDay = today;
-              this.pendingProfile = false;
+            if (shouldProfileNow) {
+              if (maintRes?.profile?.ok === false) {
+                this.pendingProfile = true;
+                if (maintRes.profile.skipped === 'backoff' && Number(maintRes.profile.nextRetryAt) > now) {
+                  this.profileNextRetryAt = Number(maintRes.profile.nextRetryAt);
+                  this.profileBackoffMs = Math.max(this.profileBackoffMs || 0, Number(maintRes.profile.backoffMs) || 2 * 60_000);
+                } else {
+                  this.profileBackoffMs = this.profileBackoffMs ? Math.min(30 * 60_000, this.profileBackoffMs * 2) : 2 * 60_000;
+                  this.profileNextRetryAt = now + this.profileBackoffMs;
+                }
+              } else if (maintRes?.ok !== false && maintRes?.profile) {
+                this.lastProfileDay = today;
+                this.pendingProfile = false;
+                this.profileBackoffMs = 0;
+                this.profileNextRetryAt = 0;
+              }
             }
+            this._syncLegacyMaintRetry();
+            delete this.lastErrors.memoryMaint;
           }
-          if (failedPending) {
-            this.maintBackoffMs = this.maintBackoffMs ? Math.min(30 * 60_000, this.maintBackoffMs * 2) : 2 * 60_000;
-            this.maintNextRetryAt = now + this.maintBackoffMs;
-          } else if (!this.pendingDream && !this.pendingProfile) {
-            this.maintBackoffMs = 0;
-            this.maintNextRetryAt = 0;
-          }
-          delete this.lastErrors.memoryMaint;
-          if (!shouldDreamNow && modelAllowed && cfg.memory?.realtimeConsolidate?.enabled !== false && now - this.lastRealtimeConsolidateAt >= 30 * 60_000) {
+          const consolidateCooling = this.pendingDream || this.dreamNextRetryAt > now || this.realtimeNextRetryAt > now;
+          if (maintRes?.reason !== 'maintenance_running' && !shouldDreamNow && !consolidateCooling && modelAllowed && cfg.memory?.realtimeConsolidate?.enabled !== false && now - this.lastRealtimeConsolidateAt >= 30 * 60_000) {
             const rtDue = this.memoryService.shouldRealtimeConsolidate?.({ now });
             if (rtDue?.due) {
               this.lastRealtimeConsolidateAt = now;
-              await this.memoryService.runRealtimeConsolidate({ ask: this.askDream, now });
+              const rtRes = await this.memoryService.runRealtimeConsolidate({ ask: this.askDream, now });
+              if (rtRes && rtRes.ok === false && rtRes.reason !== 'maintenance_running') {
+                if (rtRes.skipped === 'backoff' && Number(rtRes.nextRetryAt) > now) {
+                  this.realtimeNextRetryAt = Number(rtRes.nextRetryAt);
+                } else {
+                  this.realtimeBackoffMs = this.realtimeBackoffMs ? Math.min(30 * 60_000, this.realtimeBackoffMs * 2) : 2 * 60_000;
+                  this.realtimeNextRetryAt = now + this.realtimeBackoffMs;
+                }
+              } else if (rtRes?.ok === true) {
+                this.realtimeBackoffMs = 0;
+                this.realtimeNextRetryAt = 0;
+              }
             }
           }
         } catch (err) {
           const msg = err?.message ?? String(err);
-          if (shouldDreamNow) this.pendingDream = true;
-          if (shouldProfileNow) this.pendingProfile = true;
           this.lastMaintAt = now;
-          if (this.pendingDream || this.pendingProfile) {
-            this.maintBackoffMs = this.maintBackoffMs ? Math.min(30 * 60_000, this.maintBackoffMs * 2) : 2 * 60_000;
-            this.maintNextRetryAt = now + this.maintBackoffMs;
+          if (shouldDreamNow) {
+            this.pendingDream = true;
+            this.dreamBackoffMs = this.dreamBackoffMs ? Math.min(30 * 60_000, this.dreamBackoffMs * 2) : 2 * 60_000;
+            this.dreamNextRetryAt = now + this.dreamBackoffMs;
           }
+          if (shouldProfileNow) {
+            this.pendingProfile = true;
+            this.profileBackoffMs = this.profileBackoffMs ? Math.min(30 * 60_000, this.profileBackoffMs * 2) : 2 * 60_000;
+            this.profileNextRetryAt = now + this.profileBackoffMs;
+          }
+          this._syncLegacyMaintRetry();
           this.lastErrors.memoryMaint = { at: now, error: msg };
           this.logger?.warn('triggers', 'scheduler.memory_maint.error', { error: msg });
         }
@@ -676,7 +548,6 @@ export class LiteScheduler {
               memoryService: this.memoryService,
               ask: cfg.memory?.model !== false ? this.askDream : null,
             });
-            this.inboxStore.pruneOldFiles({ now, keepDays: Number(cfg.inbox?.retentionDays) || 30 });
             if (archRes?.ok === false) {
               this.pendingInboxArchive = true;
               this.archiveBackoffMs = this.archiveBackoffMs ? Math.min(30 * 60_000, this.archiveBackoffMs * 2) : 2 * 60_000;
@@ -697,6 +568,31 @@ export class LiteScheduler {
             this.logger?.warn('triggers', 'scheduler.inbox_archive.error', { error: msg });
           }
         }
+      }
+      // 每日低峰自维护（默认 04:20 后执行一次 SQLite WAL 截断 + optimize + 旧会话/备份裁剪）
+      if (typeof this.runHousekeeping === 'function' && this.lastHousekeepingDay !== today && curMin >= 4 * 60 + 20) {
+        try {
+          await this.runHousekeeping({ now });
+          this.lastHousekeepingDay = today;
+          delete this.lastErrors.housekeeping;
+        } catch (err) {
+          const msg = err?.message ?? String(err);
+          this.lastErrors.housekeeping = { at: now, error: msg };
+          this.logger?.warn('triggers', 'scheduler.housekeeping.error', { error: msg });
+        }
+      }
+      if (this.delegationService && cfg?.work?.delegation?.enabled === true) {
+        try {
+          await this.delegationService.tick({ now });
+          delete this.lastErrors.delegation;
+        } catch (err) {
+          this.lastErrors.delegation = { at: now, error: String(err?.code || 'delegation_tick_error').slice(0, 80) };
+          this.logger?.warn?.('triggers', 'scheduler.delegation.error', { code: String(err?.code || 'delegation_tick_error').slice(0, 40) });
+        }
+      } else if (this.purgeExpiredDelegations) {
+        try {
+          this.purgeExpiredDelegations({ now });
+        } catch {}
       }
       return { ok: true };
     } finally {

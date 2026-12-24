@@ -3,6 +3,26 @@
   "ownerQQ": "",
   "ownerName": "主人",
   "selfName": "DeepSeek娘",
+  "life": {
+    "maxActiveProjects": 3,
+    "maxProjects": 5,
+    "projectBackoffMinutes": 30,
+    "projectRecoveryMinutes": 1440,
+    "contextMaxChars": 600,
+    "actionLoop": {
+      "enabled": false,
+      "mode": "shadow",
+      "browseEnabled": true,
+      "contactEnabled": false,
+      "draftEnabled": true,
+      "publishEnabled": false,
+      "publicTopics": [],
+      "browseIntervalHours": 24,
+      "noReplyHours": 36,
+      "sharedAttention": true,
+      "qzoneRight": 4
+    }
+  },
   "model": {
     "provider": "openai-compatible",
     "baseUrl": "https://api.deepseek.com/v1",
@@ -12,14 +32,19 @@
     "maxTokens": 2048,
     "timeoutMs": 90000,
     "maxToolRounds": 10,
-    "reasoningEffort": ""
+    "reasoningEffort": "",
+    "idleReasoningEffort": ""
   },
   "console": {
     "host": "127.0.0.1",
     "port": 3400,
     "passphrase": "",
     "trustProxy": false,
-    "remoteUrl": ""
+    "remoteUrl": "",
+    "instanceId": "",
+    "cookieName": "",
+    "accent": "",
+    "instancesFile": ""
   },
   "snowluma": {
     "enabled": false,
@@ -49,35 +74,31 @@
       "nonAdminDailyCostCNY": 1
     }
   },
+  "qqVisuals": {
+    "enabled": false,
+    "editTtlHours": 24,
+    "artifactTtlDays": 7,
+    "maxConcurrent": 1,
+    "renderTimeoutMs": 15000,
+    "maxOutputBytes": 3145728,
+    "maxHeight": 1920
+  },
   "proactive": {
     "enabled": false
   },
   "bili": {
     "enabled": true,
-    "night": {
-      "enabled": false,
-      "windows": [],
-      "videoTargetPerDay": 0,
-      "weeklyMax": 0
-    },
     "interact": {
       "enabled": true
     },
     "triple": {
-      "enabled": false,
-      "time": "",
-      "coin": 1
-    },
-    "commentWatch": {
-      "enabled": false,
-      "intervalMs": 300000
+      "dailyCap": false
     },
     "autonomyDailyComments": 5,
     "autonomyDailyDynamics": 2
   },
   "qzone": {
     "enabled": true,
-    "watch": false,
     "weeklyMin": 0,
     "dailyLimit": 0,
     "autonomyDailyLikes": 10,
@@ -101,7 +122,15 @@
       "language": "zh",
       "timeoutMs": 45000
     },
-    "localCmd": ""
+    "localCmd": "",
+    "events": {
+      "enabled": false,
+      "workerUrl": "http://127.0.0.1:8792",
+      "timeoutMs": 120000,
+      "maxDurationSec": 60,
+      "includeSed": true,
+      "includeCaption": true
+    }
   },
   "tools": {
     "frequent": [
@@ -127,14 +156,12 @@
       "town": false,
       "rss": true,
       "notes": true,
-      "office": true
+      "office": true,
+      "tieba": false
     }
   },
   "rss": {
-    "enabled": true,
-    "pollIntervalMs": 1800000,
-    "autoPoll": false,
-    "autoNotify": false
+    "enabled": true
   },
   "budget": {
     "dailyCny": 1.5,
@@ -152,18 +179,16 @@
     "dynamics": true,
     "report": true,
     "share": true,
-    "fishGuard": true,
-    "listenComment": false
+    "fishGuard": true
   },
   "context": {
     "memoryIndexMaxChars": 600,
-    "compactThresholdTokens": 40000,
-    "highWaterMsgs": 40,
-    "lowWaterMsgs": 14
+    "compactThresholdTokens": 40000
   },
   "memory": {
     "worker": true,
     "model": true,
+    "dreamReasoningEffort": "none",
     "preserveTimeline": true,
     "decay": {
       "probationDays": 7,
@@ -180,7 +205,7 @@
     "window": {
       "hour": 6,
       "minute": 35,
-      "days": 3
+      "days": 14
     },
     "profile": {
       "hour": 7,
@@ -243,6 +268,7 @@
   "coordinator": {
     "enabled": false,
     "dryRun": true,
+    "exploreWhenIdle": "off",
     "tickIntervalMs": 15000,
     "maxModelRunsPerDay": 6,
     "maxCandidatesPerScreen": 3,
@@ -271,5 +297,53 @@
     "chatPromptMaxChars": 300,
     "injectInChat": true,
     "tickMinutes": 5
+  },
+  "notesOrganize": {
+    "enabled": false,
+    "applyEnabled": false,
+    "maxGroupsPerWeek": 5,
+    "staleDays": 90,
+    "summaryLimit": 3,
+    "summaryMaxChars": 800
+  },
+  "reminders": {
+    "timeZone": "Asia/Shanghai",
+    "tickMs": 15000,
+    "batchSize": 3,
+    "maxPending": 200,
+    "maxAttempts": 3,
+    "retryBackoffMs": [30000, 120000, 600000],
+    "lateGraceMs": 60000,
+    "dedupeWindowMs": 300000,
+    "sentRetentionDays": 7,
+    "errorRetentionDays": 30,
+    "importLegacy": true
+  },
+  "voice": {
+    "enabled": false,
+    "workerUrl": "http://127.0.0.1:8791",
+    "tickMs": 5000,
+    "ttlMs": 120000,
+    "requestTimeoutMs": 120000,
+    "maxTextChars": 120,
+    "maxAttempts": 2,
+    "retryBackoffMs": 5000,
+    "maxPending": 20,
+    "batchSize": 1,
+    "maxAudioBytes": 6000000
+  },
+  "tieba": {
+    "enabled": false,
+    "maxForums": 20,
+    "maxThreads": 20,
+    "searchTtlMs": 300000,
+    "maxSearchTtlMs": 1800000,
+    "cacheTtlMs": 300000,
+    "activityRetentionDays": 30,
+    "loginTimeoutMs": 300000,
+    "requestIntervalMs": 1200,
+    "bridgeTimeoutMs": 30000,
+    "pythonPath": "",
+    "browserPath": ""
   }
 }

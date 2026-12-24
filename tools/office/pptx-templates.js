@@ -130,7 +130,7 @@ function normalizePptxChart(raw, label) {
   return { type, categories, series };
 }
 
-export function normalizePptxSpec(raw) {
+export function normalizePptxSpec(raw, { agentName = '' } = {}) {
   if (!isPlainObject(raw)) invalidSpec('PPT 规格必须是 JSON 对象');
   const data = isPlainObject(raw.data) ? raw.data : {};
   const template = String(raw.template ?? '').trim().toLowerCase();
@@ -143,7 +143,9 @@ export function normalizePptxSpec(raw) {
   const theme = raw.theme === undefined || raw.theme === null || raw.theme === '' ? def.theme : String(raw.theme).trim().toLowerCase();
   if (!Object.prototype.hasOwnProperty.call(THEMES, theme)) invalidSpec('theme 只允许 midnight、paper、forest');
   const author = optionalLine(raw.author, 'author', 80);
-  const footer = optionalLine(raw.footer, 'footer', 100) || (author ? author + '  ·  Stellar Lite' : 'Stellar Lite · Cetus');
+  const cleanAgent = String(agentName || '').trim();
+  const defaultFooter = cleanAgent ? `Stellar Lite · ${cleanAgent}` : 'Stellar Lite';
+  const footer = optionalLine(raw.footer, 'footer', 100) || (author ? author + '  ·  Stellar Lite' : defaultFooter);
   const details = normalizePptDetails(raw.details ?? data.details);
   const rawSections = raw.sections ?? data.sections;
   if (!Array.isArray(rawSections) || rawSections.length < 1 || rawSections.length > MAX_SECTIONS) invalidSpec('sections 必须为 1–' + MAX_SECTIONS + ' 个页面对象');
@@ -318,14 +320,15 @@ function addHeading(slide, pptx, text, spec, theme) {
 }
 function addNotes(slide, notes) { if (notes) slide.addNotes(notes); }
 
-export async function buildPptxDeck(rawSpec, { Pptx } = {}) {
+export async function buildPptxDeck(rawSpec, { Pptx, agentName = '' } = {}) {
   if (typeof Pptx !== 'function') throw new OfficeError('PowerPoint 生成库接口不可用', 'office_dependency_missing');
-  const spec = normalizePptxSpec(rawSpec);
+  const cleanAgent = String(agentName || '').trim();
+  const spec = normalizePptxSpec(rawSpec, { agentName: cleanAgent });
   const def = DEFS[spec.template];
   const t = THEMES[spec.theme];
   const pptx = new Pptx();
   pptx.layout = 'LAYOUT_WIDE';
-  pptx.author = spec.author || 'Stellar Lite · Cetus';
+  pptx.author = spec.author || (cleanAgent ? `Stellar Lite · ${cleanAgent}` : 'Stellar Lite');
   pptx.company = 'Stellar Lite';
   pptx.subject = def.label + ' · 固定模板 v1';
   pptx.title = spec.title;

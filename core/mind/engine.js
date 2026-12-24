@@ -30,7 +30,8 @@ export function parseReflectionJson(rawText = '') {
     || norm.recentFocus.length
     || norm.openThreads.length
     || norm.wishes.length
-    || norm.deltaNote,
+    || norm.deltaNote
+    || (Array.isArray(parsed.projectIdeas) && parsed.projectIdeas.length > 0),
   );
   if (!hasAny) return null;
   return {
@@ -40,6 +41,7 @@ export function parseReflectionJson(rawText = '') {
     openThreads: norm.openThreads,
     wishes: norm.wishes,
     deltaNote: norm.deltaNote,
+    projectIdeas: Array.isArray(parsed.projectIdeas) ? parsed.projectIdeas.filter((x) => x && typeof x === 'object' && !Array.isArray(x)).slice(0, 12).map((x) => ({ ...x })) : [],
   };
 }
 
@@ -55,10 +57,19 @@ export class MindEngine {
     this.memoryService = memoryService;
     this.notesStore = notesStore;
     this.askDream = typeof askDream === 'function' ? askDream : null;
-    this.store = store || new MindStore({ stateDir: this.paths.stateDir || 'data/state' });
+    this.life = null;
+    this.store = store || new MindStore({
+      stateDir: this.paths.stateDir || 'data/state',
+      getSelfName: () => this._selfName(),
+    });
     this.now = typeof now === 'function' ? now : () => Date.now();
     this.timer = null;
     this.lastTickAt = 0;
+  }
+
+  _selfName() {
+    const name = String(this.getConfig()?.selfName || '').trim();
+    return name || 'AI';
   }
 
   enabled() {
@@ -87,7 +98,7 @@ export class MindEngine {
       for (const [key, h] of Object.entries(state.habits)) state.habits[key] = decayHabit(h, now);
       state.schemas = state.schemas.map((x) => decaySchema(x, now));
       state.intentions = state.intentions.filter((it) => it.status === 'open' && (!it.expiresAt || it.expiresAt > now)).slice(-100);
-      state.self = normalizeSelf(state.self);
+      state.self = normalizeSelf(state.self, { selfName: this._selfName() });
       return state;
     });
     this.lastTickAt = now;
@@ -198,6 +209,8 @@ export class MindEngine {
     return { ok: true };
   }
 
+  setLife(life) { if (life && typeof life.ingestProjectIdeas === 'function') this.life = life; return this; }
+  setSocialNeedProvider(fn) { this.socialNeedProvider = typeof fn === 'function' ? fn : null; return this; }
   noteFreeTurn({ toolCalls = 0, successTools = [], replyText = '' } = {}) {
     if (!this.enabled()) return null;
     const tools = Array.isArray(successTools) ? successTools.map((x) => String(x || '').trim()).filter(Boolean) : [];
@@ -281,14 +294,16 @@ export class MindEngine {
       .slice(0, 6);
     const commitments = Array.isArray(state.self?.commitments) ? state.self.commitments.slice(-5) : [];
 
+    const selfName = this._selfName();
     const system = [
-      '你是 Cetus 的每日自我沉淀整理器。请以第一人称站在她的角度，结合最近记忆、见闻与私人笔记，做一次极轻、克制的日常状态整理。',
+      `你是 ${selfName} 的每日自我沉淀整理器。请以第一人称站在自己的角度，结合最近记忆、见闻与私人笔记，做一次极轻、克制的日常状态整理。`,
       '硬原则：',
-      '1. 保持她的核心底色（偏高冷、话不多、松弛、诚实、不端着）绝不跑偏，只做极轻微的口吻与关注微调；',
+      '1. 保持角色卡定义的核心底色与说话气质绝不跑偏，只做极轻微的口吻与关注微调；',
       '2. 自动忽略“再发试试/报错/测试卡片/接口调试”等技术排障噪音；',
       '3. wishes（萌生的小心愿/想装的功能）仅在最近笔记或 B站/空间见闻里真的出现“要是我也能这样就好了”的玩法时才写 1 条短句；没有就返回 []，绝不硬凑；',
       '4. 必须只输出合法 JSON，不要 markdown 以外的多余解释：',
-      '{"moodTone":"一句话心境(<=30字)","styleDrift":"最近和人说话/相处的轻微感觉(<=70字)","recentFocus":["近期在琢磨的事(至多4条)"],"openThreads":["下次空闲还想接着看的小念头(至多3条)"],"wishes":["真想让主人帮忙加的小功能/想法(至多3条，没有就[])"],"deltaNote":"相对上次的一句话变化摘要"}',
+      '{"moodTone":"一句话心境(<=30字)","styleDrift":"最近和人说话/相处的轻微感觉(<=70字)","recentFocus":["近期在琢磨的事(至多4条)"],"openThreads":["下次空闲还想接着看的小念头(至多3条)"],"wishes":["真想让主人帮忙加的小功能/想法(至多3条，没有就[])"],"deltaNote":"相对上次的一句话变化摘要","projectIdeas":[{"title":"自己的小项目标题(<=40字)","origin":"public_explore或personal_create","source":"bili、public_feed或self","sourceRef":"公开条目名或自己的念头标识","question":"想弄明白的问题","nextStep":"一个可动手的小步骤"}]}',
+      '5. projectIdeas 只写你愿意自己持续推进的 0–3 个小方向，绝不硬凑；只能来自自己看到的公开见闻（origin=public_explore, source=bili/public_feed 且须给 sourceRef）或自己的创作念头（origin=personal_create, source=self）。严禁写入主人私事、私人对话/笔记内容、承诺、群聊、提醒、私有委托、凭据或任何人的隐私；来源不明确就不要写。它们只是本地私有候选，宿主会再过滤，不会自动公开、发送或替你行动。',
     ].join('\n');
 
     const user = [
@@ -308,7 +323,12 @@ export class MindEngine {
     }
     const saved = this.store.saveReflection({ ...parsed, day, at, source }, { now: at });
     this.logger?.info?.('mind', 'reflect.saved', { day, source, deltaNote: saved.deltaNote });
-    return { ok: true, reflection: saved };
+    let projectCandidates = null;
+    if (Array.isArray(parsed.projectIdeas) && parsed.projectIdeas.length && this.life && typeof this.life.ingestProjectIdeas === 'function') {
+      try { projectCandidates = this.life.ingestProjectIdeas(parsed.projectIdeas, { roleId: String(this.getConfig()?.characterId || ''), at, publicContext: { bili: biliZones.length > 0 } }); if (projectCandidates?.created?.length) this.logger?.info?.('mind', 'reflect.projects', { created: projectCandidates.created.length, revived: projectCandidates.revived?.length || 0, rejected: projectCandidates.rejected?.length || 0 }); }
+      catch (err) { this.logger?.warn?.('mind', 'reflect.projects_failed', { error: err?.message || String(err) }); projectCandidates = { ok: false, reason: 'ingest_failed', accepted: 0, created: [], revived: [], rejected: [] }; }
+    }
+    return { ok: true, reflection: saved, ...(projectCandidates ? { projectCandidates } : {}) };
   }
 
   rollbackReflection(id) {
@@ -334,7 +354,7 @@ export class MindEngine {
       return lines.join('\n').slice(0, Math.max(100, Number(maxChars) || 600));
     }
     lines.push('心情：' + affectPromptLine(state.affect));
-    lines.push('自我：' + selfPromptLine(state.self, includePrivate !== false ? state.schemas : []));
+    lines.push('自我：' + selfPromptLine(state.self, includePrivate !== false ? state.schemas : [], { selfName: this._selfName() }));
     if (includePrivate !== false) {
       const topSchemas = [...state.schemas].sort((a, b) => b.strength - a.strength).slice(0, 3);
       if (state.lastRumination) lines.push('最近在想：' + state.lastRumination);
@@ -355,13 +375,14 @@ export class MindEngine {
       ...h,
       probability: habitProbability(h, { mood: state.affect.mood }),
     }));
-    return {
+    const selfName = this._selfName();
+    const out = {
       enabled: this.enabled(),
       affect: state.affect,
       affectLabel: affectPromptLine(state.affect),
       self: {
-        ...normalizeSelf(state.self),
-        narrative: selfPromptLine(state.self, state.schemas),
+        ...normalizeSelf(state.self, { selfName }),
+        narrative: selfPromptLine(state.self, state.schemas, { selfName }),
       },
       schemas,
       habits,
@@ -374,5 +395,9 @@ export class MindEngine {
       promptPreviewGroup: this.snapshotForPrompt({ maxChars: 300, includePrivate: false }),
       lastTickAt: this.lastTickAt,
     };
+    if (this.getConfig()?.autonomy?.social?.needEnabled === true && typeof this.socialNeedProvider === 'function') {
+      try { out.socialNeed = this.socialNeedProvider(this.now()); } catch {}
+    }
+    return out;
   }
 }

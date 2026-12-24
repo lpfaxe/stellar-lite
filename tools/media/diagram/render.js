@@ -1,5 +1,7 @@
 // 把 SVG 渲染成 PNG。只写 stellar/generate/diagram/，原子落盘，不碰用户其它目录。
 import fs from 'node:fs/promises';
+import fsSync from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -14,7 +16,53 @@ export const RENDER_FONT_FILES = Object.freeze([
   'C:/Windows/Fonts/msyhbd.ttc',
   'C:/Windows/Fonts/simhei.ttf',
   'C:/Windows/Fonts/simsun.ttc',
+  'C:/Windows/Fonts/cambria.ttc',
+  'C:/Windows/Fonts/seguisym.ttf',
 ]);
+
+const LINUX_FONT_RE = /(NotoSansCJK|NotoSansSC|NotoSansTC|NotoSerifCJK|SourceHanSans|SourceHanSerif|wqy-zenhei|wqy-microhei|DroidSansFallback|ukai|uming)/i;
+function walkFontFiles(dir, out, depth = 0) {
+  if (depth > 4) return;
+  let entries;
+  try { entries = fsSync.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+  for (const ent of entries) {
+    const full = path.join(dir, ent.name);
+    if (ent.isDirectory()) walkFontFiles(full, out, depth + 1);
+    else if (ent.isFile() && /\.(ttf|otf|ttc)$/i.test(ent.name) && LINUX_FONT_RE.test(ent.name)) out.push(full);
+  }
+}
+function familyFromFontFiles(files) {
+  const names = files.map((f) => path.basename(f)).join(' ');
+  if (/msyh|simhei|simsun/i.test(names)) return 'Microsoft YaHei';
+  if (/PingFang/i.test(names)) return 'PingFang SC';
+  if (/NotoSansCJK/i.test(names)) return 'Noto Sans CJK SC';
+  if (/NotoSansSC/i.test(names)) return 'Noto Sans SC';
+  if (/SourceHanSans/i.test(names)) return 'Source Han Sans CN';
+  if (/wqy-zenhei/i.test(names)) return 'WenQuanYi Zen Hei';
+  if (/wqy-microhei/i.test(names)) return 'WenQuanYi Micro Hei';
+  if (/DroidSansFallback/i.test(names)) return 'Droid Sans Fallback';
+  return 'sans-serif';
+}
+/** 按平台找可用中文字体；新可视化与旧绘图共用，缺失时由调用方给出可操作诊断。 */
+export function resolveDiagramFonts({ platform = process.platform, env = process.env, home = os.homedir() } = {}) {
+  const files = [];
+  if (platform === 'win32') {
+    for (const f of RENDER_FONT_FILES) if (fsSync.existsSync(f)) files.push(f);
+  } else if (platform === 'darwin') {
+    for (const f of ['/System/Library/Fonts/PingFang.ttc', '/System/Library/Fonts/STHeiti Medium.ttc', '/Library/Fonts/Arial Unicode.ttf']) if (fsSync.existsSync(f)) files.push(f);
+  } else {
+    const dirs = [
+      ...(env.STELLAR_VISUAL_FONT_DIRS ? String(env.STELLAR_VISUAL_FONT_DIRS).split(path.delimiter).filter(Boolean) : []),
+      '/usr/share/fonts', '/usr/local/share/fonts', '/usr/share/fonts/truetype', '/usr/share/fonts/opentype',
+      path.join(home, '.fonts'), path.join(home, '.local/share/fonts'),
+    ];
+    for (const d of [...new Set(dirs)]) walkFontFiles(d, files);
+  }
+  const unique = [...new Set(files)].filter((f) => fsSync.existsSync(f));
+  // 常规体排在前面，粗体/等宽其次；避免加载太多导致 resvg 慢。
+  unique.sort((a, b) => (/regular|normal|zenhei|microhei|msyh\./i.test(path.basename(b)) ? 1 : 0) - (/regular|normal|zenhei|microhei|msyh\./i.test(path.basename(a)) ? 1 : 0));
+  return { files: unique.slice(0, 8), family: familyFromFontFiles(unique), platform };
+}
 
 export class RenderError extends Error {
   constructor(code, message, hint = '') {
@@ -75,8 +123,7 @@ async function loadResvg() {
   const fallbacks = [
     new URL('../../../../stellar/node_modules/@resvg/resvg-js/index.js', import.meta.url).href,
     new URL('../../../../stellar/node_modules/@resvg/resvg-js/index.mjs', import.meta.url).href,
-    pathToFileURL(path.join(process.env.STELLAR_SOURCE_REPO || 'd:\\桌面\\Dsh\\Robot\\stellar', 'node_modules', '@resvg', 'resvg-js', 'index.js')).href,
-    pathToFileURL(path.join(process.env.STELLAR_SOURCE_REPO || 'd:\\桌面\\Dsh\\Robot\\stellar', 'node_modules', '@resvg', 'resvg-js', 'index.mjs')).href,
+    ...(process.env.STELLAR_SOURCE_REPO && path.isAbsolute(process.env.STELLAR_SOURCE_REPO) ? ['index.js','index.mjs'].map(file => pathToFileURL(path.join(process.env.STELLAR_SOURCE_REPO, 'node_modules', '@resvg', 'resvg-js', file)).href) : []),
   ];
   let lastErr = null;
   for (const url of fallbacks) {
@@ -95,44 +142,54 @@ async function loadResvg() {
   );
 }
 
+/** 纯内存渲染：不写盘、不接受路径或 URL。供受限 worker 与旧函数复用。 */
+export async function renderSvgToPngBuffer(svg, { width = 1080, fontFiles = null, fontFamily = '' } = {}) {
+  assertSafeSvg(svg);
+  const w = Math.max(160, Math.min(2400, Math.round(Number(width) || 1080)));
+  const Resvg = await loadResvg();
+  const resolved = resolveDiagramFonts();
+  const files = Array.isArray(fontFiles) && fontFiles.length ? fontFiles : (resolved.files.length ? resolved.files : RENDER_FONT_FILES);
+  const family = fontFamily || resolved.family || 'Microsoft YaHei';
+  try {
+    const resvg = new Resvg(svg, {
+      fitTo: { mode: 'width', value: w },
+      background: '#ffffff',
+      font: { loadSystemFonts: true, fontFiles: files, defaultFontFamily: family },
+    });
+    const rendered = resvg.render();
+    const png = rendered.asPng();
+    return { buffer: png, width: rendered.width, height: rendered.height };
+  } catch (err) {
+    if (err instanceof RenderError) throw err;
+    throw new RenderError('RENDER_FAILED', 'PNG 渲染失败：' + (err && err.message ? err.message : String(err)), '检查 SVG 与字体配置；缺中文请安装微软雅黑或 Noto Sans CJK SC。');
+  }
+}
+
 /**
  * 渲染并落盘。返回的 file 是 PNG 绝对路径，svgFile 是同时保留的 SVG（方便排查）。
- * 文件名只由前缀/时间/内容哈希决定，不接受调用方给路径。
+ * 文件名只由前缀/时间/内容哈希决定，不接受调用方给路径。旧的三类绘图仍走这里。
  */
-export async function renderSvgToPng(svg, { width = 512, prefix = 'diagram', prune = true } = {}) {
+export async function renderSvgToPng(svg, { width = 512, prefix = 'diagram', prune = true, fontFiles = null, fontFamily = '' } = {}) {
   assertSafeSvg(svg);
   const w = Math.max(160, Math.min(2400, Math.round(Number(width) || 512)));
-  const Resvg = await loadResvg();
   await fs.mkdir(GENERATE_DIR, { recursive: true });
   const safePrefix = String(prefix || 'diagram').replace(/[^a-z0-9_-]/gi, '').slice(0, 24) || 'diagram';
   const hash = crypto.createHash('sha1').update(svg).digest('hex').slice(0, 8);
   const name = safePrefix + '-' + stamp() + '-' + hash;
   const pngFile = path.join(GENERATE_DIR, name + '.png');
   const svgFile = path.join(GENERATE_DIR, name + '.svg');
-  let rendered;
-  try {
-    const fontFiles = RENDER_FONT_FILES;
-    const resvg = new Resvg(svg, {
-      fitTo: { mode: 'width', value: w },
-      background: '#ffffff',
-      font: { loadSystemFonts: true, fontFiles, defaultFontFamily: 'Microsoft YaHei' },
-    });
-    rendered = resvg.render();
-    const png = rendered.asPng();
-    await writeAtomic(svgFile, Buffer.from(svg, 'utf8'));
-    await writeAtomic(pngFile, png);
-    if (prune) await pruneOutputs().catch(() => {});
-    return {
-      file: pngFile,
-      svgFile,
-      width: rendered.width,
-      height: rendered.height,
-      bytes: png.length,
-    };
-  } catch (err) {
-    if (err instanceof RenderError) throw err;
-    throw new RenderError('RENDER_FAILED', 'PNG 渲染失败：' + (err && err.message ? err.message : String(err)), '检查 SVG 是否合法；若提示字体问题，确认 C:/Windows/Fonts 下有微软雅黑。');
-  }
+  const rendered = await renderSvgToPngBuffer(svg, { width: w, fontFiles, fontFamily });
+  const png = rendered.buffer;
+  await writeAtomic(svgFile, Buffer.from(svg, 'utf8'));
+  await writeAtomic(pngFile, png);
+  if (prune) await pruneOutputs().catch(() => {});
+  return {
+    file: pngFile,
+    svgFile,
+    width: rendered.width,
+    height: rendered.height,
+    bytes: png.length,
+  };
 }
 
 /** 只保留最近 200 组、最多 7 天，防止 generate/ 无限增长。 */

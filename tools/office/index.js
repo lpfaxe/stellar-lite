@@ -124,18 +124,19 @@ export function createOfficeTool({ paths = null, getConfig = () => ({}), artifac
     const raw = args?.spec && typeof args.spec === 'object' && !Array.isArray(args.spec) ? args.spec : args;
     const route = resolveTemplate(raw);
     const version = raw.templateVersion ?? raw.template_version ?? (route.family === 'xlsx' ? TEMPLATE_VERSION : 1);
+    const agentName = String(getConfig?.()?.selfName || '').trim();
     const rawForBuild = { ...raw, template: route.template, templateVersion: version }; let normalized; let loader; let builder; let libraryCheck; let ext;
     if (route.family === 'xlsx') {
       normalized = normalizeComparisonSpec(rawForBuild);
-      loader = loadLibrary; builder = (n, lib) => buildComparisonWorkbook(n, { ExcelJS: lib });
+      loader = loadLibrary; builder = (n, lib) => buildComparisonWorkbook(n, { ExcelJS: lib, agentName });
       libraryCheck = (lib) => typeof lib?.Workbook === 'function'; ext = '.xlsx';
     } else if (route.family === 'docx') {
       normalized = normalizeDocxSpec(rawForBuild);
-      loader = loadDocx; builder = (n, lib) => buildDocxWorkbook(n, { docx: lib });
+      loader = loadDocx; builder = (n, lib) => buildDocxWorkbook(n, { docx: lib, agentName });
       libraryCheck = (lib) => typeof lib?.Document === 'function' && typeof lib?.Packer?.toBuffer === 'function'; ext = '.docx';
     } else {
-      normalized = normalizePptxSpec(rawForBuild);
-      loader = loadPptx; builder = (n, lib) => buildPptxDeck(n, { Pptx: lib });
+      normalized = normalizePptxSpec(rawForBuild, { agentName });
+      loader = loadPptx; builder = (n, lib) => buildPptxDeck(n, { Pptx: lib, agentName });
       libraryCheck = (lib) => typeof lib === 'function'; ext = '.pptx';
     }
     // 输入先校验，再加载对应的可选依赖；错误输入不会被伪装成缺包。

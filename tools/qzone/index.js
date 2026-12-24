@@ -6,6 +6,7 @@ import { assertOutboundSafe, assertPathInside } from '../../core/security/guards
 import { safeFetchBuffer } from '../../core/security/safe-fetch.js';
 import { localDayKey } from '../../core/brain/usage-ledger.js';
 import { listToday as listSeenToday, localDay as seenDay, patchItem as patchSeenItem, saveImage as saveSeenImage, upsertItem as upsertSeenItem } from './seen-pool.mjs';
+import { extractQzoneVideos, watchQzoneVideo } from './video.js';
 
 // QQ 虚拟设备不是真实好友空间，读取会返回 10023 无权限，直接跳过避免噪音。
 const VIRTUAL_DEVICE_NAME_RE = /^(?:我的(?:手机|Pad|iPad|电脑|PC|Android|iPhone|手表|终端)|文件传输助手|QQ邮箱提醒|QQ安全中心|群助手)$/i;
@@ -213,7 +214,9 @@ export function mapFeedCell(feed = {}, { includeComments = false, contentLimit =
   const summary = Array.isArray(feed?.cell_summary?.summary)
     ? feed.cell_summary.summary.map((s) => s?.content || '').join('')
     : (feed?.cell_summary?.summary?.content || feed?.content || '');
-  const images = normalizeUrlList(feed?.cell_media?.media_items);
+  const mediaItems = Array.isArray(feed?.cell_media?.media_items) ? feed.cell_media.media_items : [];
+  const images = normalizeUrlList(mediaItems.filter((it) => !it?.video || it?.image));
+  const videos = extractQzoneVideos(feed);
   const comments = Array.isArray(feed?.cell_comment?.comments) ? feed.cell_comment.comments.map(mapCommentCell) : [];
   let text = cleanQzoneText(summary);
   if (contentLimit > 0 && text.length > contentLimit) {
@@ -231,6 +234,9 @@ export function mapFeedCell(feed = {}, { includeComments = false, contentLimit =
     commentCount: feed?.cell_comment?.num ?? comments.length,
     imageCount: images.length,
     images,
+    hasVideo: videos.length > 0,
+    videoCount: videos.length,
+    ...(videos.length ? { videoDurationsSec: videos.map((v) => v.durationSec) } : {}),
     ...(includeComments ? { comments } : {}),
   };
 }
@@ -258,7 +264,7 @@ function toBase64Sources(images) {
   return images.map((img) => 'base64://' + fs.readFileSync(img.path).toString('base64'));
 }
 
-export function createQzoneTool({ paths, getConfig, onebot, memoryService, approvalsStore = null, inboxStore = null, notifyOwner = null }) {
+export function createQzoneTool({ paths, getConfig, onebot, memoryService, approvalsStore = null, inboxStore = null, notifyOwner = null, watchQzoneVideoFn = watchQzoneVideo }) {
   const postsFile = path.join(paths.stateDir, 'qzone-posts.json');
   const guardFile = paths.stateDir ? path.join(paths.stateDir, 'qzone-autonomy-guard.json') : '';
 
@@ -705,6 +711,9 @@ export function createQzoneTool({ paths, getConfig, onebot, memoryService, appro
           commentCount: item.commentCount,
           imageCount: item.images.length,
           images: item.images,
+          hasVideo: item.hasVideo === true,
+          videoCount: item.videoCount || 0,
+          ...(item.videoDurationsSec ? { videoDurationsSec: item.videoDurationsSec } : {}),
           comments,
           ...(visionImages.length ? { __visionImages: visionImages } : {}),
         };
@@ -731,6 +740,24 @@ export function createQzoneTool({ paths, getConfig, onebot, memoryService, appro
         comments,
         ...(visionImages.length ? { __visionImages: visionImages } : {}),
       };
+    }
+
+    if (act === 'video_watch') {
+      const parsedRef = parseQzoneCardRef({ url: args.url, tid: args.tid || args.id, uin: args.uin });
+      const tid = parsedRef.tid;
+      if (!tid) throw new Error('qzone video_watch 需要提供有效说说 tid 或包含说说 id 的空间卡片 url');
+      if (!cfg.snowluma?.enabled) {
+        return { ok: false, tid, code: 'qzone.video_unavailable', error: '当前实例未启用 SnowLuma，无法读取 QQ 空间原生视频', hint: '请在配置中启用 SnowLuma 并登录后再试。' };
+      }
+      let feedDetail = null;
+      try {
+        const d = await onebot.call('get_qzone_feed_detail', { tid });
+        if (d?.feed) feedDetail = d.feed;
+      } catch (err) {
+        return { ok: false, tid, code: 'qzone.video_feed_failed', error: '读取空间动态失败：' + String(err?.message || err).slice(0, 300), hint: '请确认当前账号的空间登录态/访问权限与网络后重试。' };
+      }
+      if (!feedDetail) return { ok: false, tid, code: 'qzone.video_feed_not_found', error: '没有读到这条空间动态（可能已删除或无权访问）', hint: '请检查 tid/卡片链接，并确认当前账号可见。' };
+      return await watchQzoneVideoFn({ feed: feedDetail, tid, cfg, args, paths });
     }
 
     if (act === 'post') {

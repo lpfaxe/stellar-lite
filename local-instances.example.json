@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "instances": [
+    {
+      "id": "example-role",
+      "name": "Example Role",
+      "home": "C:/example/stellar-role-data/example-role",
+      "port": 3400,
+      "qqUin": "10000001",
+      "autostart": false
+    }
+  ]
+}

@@ -184,7 +184,7 @@ export function normalizeRelativeDatesInText(text, anchorMs = Date.now()) {
  * 写入时零成本概要质检（抽查第 1 层）：
  * 检查是否残留 CQ 码/引用壳，以及原文的关键反转词/明确日期数字是否在概要里丢失。
  */
-export function checkSummaryQuality({ summary = '', rawText = '' } = {}) {
+export function checkSummaryQuality({ summary = '', rawText = '', allowedNumbers=[] } = {}) {
   const sum = String(summary || '').trim();
   const raw = String(rawText || '').trim();
   const reasons = [];
@@ -194,6 +194,9 @@ export function checkSummaryQuality({ summary = '', rawText = '' } = {}) {
     if (/(?:取消了?|改成了|换成|不再|作废|别再提)/.test(raw) && !/(?:不|没|取消|改|换|作废|别)/.test(sum)) {
       reasons.push('missing_negation_or_change');
     }
+    const values=x=>String(x||'').match(/\d+(?:\.\d+)?/g)||[];
+    const numbers=new Set([...values(raw),...(Array.isArray(allowedNumbers)?allowedNumbers:[])].map(x=>String(Number(x))));
+    if(values(sum).some(n=>!numbers.has(String(Number(n)))))reasons.push('unsupported_number_or_date');
     const numMatch = /(\d{1,2}月\d{1,2}[日号]?|\d{4,})/.exec(raw);
     if (numMatch && sum.length < 40 && !/\d/.test(sum)) {
       reasons.push('missing_key_number_or_date');

@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { snowLumaHomeCandidates } from './snowluma-conn.js';
 import { execFileSync, spawn } from 'node:child_process';
 
 function cleanHost(raw) {
@@ -17,9 +18,7 @@ export function resolveSnowLumaWebui(cfg = {}) {
   const sl = cfg.snowluma || {};
   let host = '127.0.0.1';
   let port = 0;
-  const roots = [sl.homeDir, sl.launcherPath, process.env.SNOWLUMA_HOME, 'D:\\SnowLuma']
-    .map((x) => String(x || '').trim())
-    .filter(Boolean);
+  const roots = snowLumaHomeCandidates({ cfg });
 
   for (const root of roots) {
     for (const rel of [['config', 'runtime.json'], ['app', 'config', 'runtime.json']]) {
@@ -54,7 +53,8 @@ export function resolveSnowLumaWebui(cfg = {}) {
     return { host, port: port || 5099, url: `${u.protocol}//${host}:${port || 5099}` };
   }
 
-  if (!port) port = 5099;
+  if (!isLoopbackHost(host)) throw makeWebuiError('SNOWLUMA_WEBUI_UNSAFE_HOST', 'SnowLuma 控制台仅允许本机回环地址', '请在配置中改为 http://127.0.0.1:5099');
+  if (!Number.isInteger(port) || port < 1 || port > 65535) port = 5099;
   return { host, port, url: `http://${host}:${port}` };
 }
 
@@ -100,10 +100,7 @@ export function findQqExecutable(cfg = {}) {
   const candidates = [
     sl.qqExePath,
     process.env.QQ_EXE_PATH,
-    'D:\\桌面\\File Directory\\QQ\\QQ.exe',
-    'D:\\qqtencent\\QQ.exe',
-    'C:\\Program Files\\Tencent\\QQNT\\QQ.exe',
-    'C:\\Program Files (x86)\\Tencent\\QQNT\\QQ.exe',
+    ...[process.env.ProgramFiles, process.env['ProgramFiles(x86)']].filter(Boolean).flatMap(base => ['QQ','Tencent/QQ','Tencent/QQNT'].map(rel => path.join(base, rel, 'QQ.exe'))),
     process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'Programs', 'QQ', 'QQ.exe') : '',
   ]
     .map((p) => String(p || '').trim())
@@ -139,7 +136,7 @@ export function launchQqLoginWindow(cfg = {}) {
   }
   const exe = findQqExecutable(cfg);
   if (!exe) {
-    throw new Error('未找到 QQ.exe，请在配置中填入 snowluma.qqExePath（例如 D:\\桌面\\File Directory\\QQ\\QQ.exe）');
+    throw new Error('未找到 QQ.exe，请设置 snowluma.qqExePath 或 QQ_EXE_PATH');
   }
   const child = spawn(exe, [], {
     cwd: path.dirname(exe),

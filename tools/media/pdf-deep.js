@@ -29,6 +29,7 @@ async function withPdfSubprocLimit(fn, limit = 2) {
 const DEFAULT_OCR_URL = 'https://api.deepseek.com/v1/tools/ocr';
 const MAX_OCR_BYTES = 100 * 1024 * 1024;
 const MAX_CHAPTER_SPAN = 30;
+const OUTLINE_CACHE_VERSION = 2;
 
 const OCR_BLOCKS_RE = /<[|｜]ref[|｜]>([\s\S]*?)<[|｜]\/ref[|｜]>\s*<[|｜]box[|｜]>\s*\[\[\s*([^\]]+?)\s*\]\]\s*<[|｜]\/box[|｜]>/g;
 const OCR_REF_RE = /<[|｜]ref[|｜]>([\s\S]*?)<[|｜]\/ref[|｜]>/g;
@@ -121,6 +122,27 @@ function readJsonSafe(file) {
   } catch {
     return null;
   }
+}
+
+function isLikelyTocLine(line) {
+  const s = String(line || '').trim();
+  if (!s) return false;
+  if (/[.…·．‥]{2,}\s*\d{1,4}\s*$/.test(s)) return true;
+  return /\s\d{1,4}\s*$/.test(s) && s.length <= 100;
+}
+
+function readCachedOcrPages(filePath, { paths = null, cfg = {} } = {}) {
+  if (!paths) return null;
+  const abs = path.resolve(String(filePath || ''));
+  if (!fs.existsSync(abs)) return null;
+  try {
+    const ocrCfg = resolveOcrConfig(cfg);
+    const info = fileCacheKey(abs);
+    const cacheFile = path.join(cacheDirFor(paths, info.key), 'deepseek-ocr-' + ocrCfg.purpose + '.json');
+    const cached = readJsonSafe(cacheFile);
+    if (cached && cached.version === 1 && Array.isArray(cached.pages) && cached.pages.length) return cached.pages;
+  } catch {}
+  return null;
 }
 
 export async function ocrWithDeepSeek(filePath, { paths = null, cfg = {}, fetcher = fetch } = {}) {
@@ -303,7 +325,7 @@ export async function pdfOutline(filePath, { paths = null, cfg = {}, ocr = 'auto
   const info = fileCacheKey(abs);
   const outlineCache = paths ? path.join(cacheDirFor(paths, info.key), 'outline.json') : '';
   const cached = outlineCache ? readJsonSafe(outlineCache) : null;
-  if (cached && cached.version === 1 && Array.isArray(cached.chapters)) {
+  if (cached && cached.version === OUTLINE_CACHE_VERSION && Array.isArray(cached.chapters)) {
     return { ok: true, cached: true, ...cached };
   }
 
@@ -340,16 +362,35 @@ export async function pdfOutline(filePath, { paths = null, cfg = {}, ocr = 'auto
   }
   const avgChars = scanCap > 0 ? sampleChars / scanCap : 0;
   const suspectScan = totalPages > 0 && avgChars < 20;
+  let ocrUsed = false;
+  let ocrCacheUsed = false;
+  let ocrError = '';
 
   if (chapters.length < 2) {
     const chRe = /^(?:第\s*[一二三四五六七八九十百0-9]+\s*[章篇节讲]\s*[^\n]{0,50}|chapter\s+\d+\b[^\n]{0,50})/i;
     const seenStarts = new Set();
+    const seenChapters = new Set();
     let tocTextRows = pageTexts;
+    let chapterConfidence = suspectScan ? 'ocr_toc' : 'text_toc';
     if (suspectScan && ocr !== 'off') {
-      const ocrCfg = resolveOcrConfig(cfg);
-      if (ocr === 'deepseek' || ocrCfg.provider === 'deepseek' || (ocrCfg.provider === 'auto' && ocrCfg.apiKey)) {
+      if (ocr === 'deepseek') {
         const res = await ocrWithDeepSeek(abs, { paths, cfg, fetcher });
-        if (res.ok) tocTextRows = res.pages.slice(0, scanCap);
+        if (res.ok) {
+          tocTextRows = res.pages;
+          ocrUsed = true;
+          ocrCacheUsed = Boolean(res.cached);
+          chapterConfidence = 'ocr_toc';
+        } else {
+          ocrError = res.error || res.code || 'OCR 失败';
+        }
+      } else if (ocr !== 'local') {
+        const pages = readCachedOcrPages(abs, { paths, cfg });
+        if (pages) {
+          tocTextRows = pages;
+          ocrUsed = true;
+          ocrCacheUsed = true;
+          chapterConfidence = 'ocr_cache';
+        }
       }
     }
     let idx = 1;
@@ -357,14 +398,18 @@ export async function pdfOutline(filePath, { paths = null, cfg = {}, ocr = 'auto
       for (const line of String(pt.text || '').split('\n').slice(0, 12)) {
         const clean = line.trim();
         const m = chRe.exec(clean);
-        if (m && !seenStarts.has(pt.page)) {
-          seenStarts.add(pt.page);
-          chapters.push({ num: idx++, title: clean.slice(0, 80), startPage: pt.page, endPage: 0, confidence: suspectScan ? 'ocr_toc' : 'text_toc' });
-          break;
-        }
+        if (!m || isLikelyTocLine(clean) || seenStarts.has(pt.page)) continue;
+        const zh = /^第\s*([0-9一二三四五六七八九十百]+)\s*([章篇节讲])/.exec(clean);
+        const en = /^chapter\s+(\d+)/i.exec(clean);
+        const chapterKey = zh ? 'zh:' + zh[1] + ':' + zh[2] : en ? 'en:' + en[1] : clean.replace(/\s+/g, '').slice(0, 24);
+        if (seenChapters.has(chapterKey)) continue;
+        seenChapters.add(chapterKey);
+        seenStarts.add(pt.page);
+        chapters.push({ num: idx++, title: clean.slice(0, 80), startPage: pt.page, endPage: 0, confidence: chapterConfidence });
+        break;
       }
     }
-    if (chapters.length) source = suspectScan ? 'ocr_toc' : 'text_toc';
+    if (chapters.length) source = chapterConfidence;
   }
 
   chapters.sort((a, b) => a.startPage - b.startPage);
@@ -374,13 +419,33 @@ export async function pdfOutline(filePath, { paths = null, cfg = {}, ocr = 'auto
   }
 
   const out = {
-    version: 1,
+    version: OUTLINE_CACHE_VERSION,
     totalPages,
     suspectScan,
     source,
     chapterCount: chapters.length,
     chapters,
   };
+  if (ocrUsed) out.ocrUsed = true;
+  if (ocrCacheUsed) out.ocrCacheUsed = true;
+  if (ocrError) out.ocrError = ocrError;
+  if (ocrCacheUsed) {
+    out.hint = chapters.length
+      ? '章节目录来自已有 OCR 缓存，未发起新的 OCR 请求。'
+      : '已读取已有 OCR 缓存，但未识别到章标题；可用 pdf_read 的 pages 范围按页读取。';
+  } else if (!chapters.length) {
+    if (ocrError) {
+      out.hint = '扫描型 PDF 的文字目录不可用；显式 OCR 失败：' + ocrError + '。可改用 pdf_read 的 pages 范围并显式指定 ocr。';
+    } else if (ocrUsed) {
+      out.hint = '已执行显式 OCR，但未从结果中识别到章标题；可用 pdf_read 的 pages 范围按页读取。';
+    } else if (suspectScan) {
+      out.hint = '这是扫描型 PDF，未发现可用的文字目录；pdf_outline 不会自动发起 OCR。可用 pdf_read 的 pages 范围并显式指定 ocr，或先让该文件生成 OCR 缓存。';
+    } else {
+      out.hint = '未从 PDF 中识别到章节标题；请改用 pdf_read 的 pages 范围。';
+    }
+  } else if (ocrUsed) {
+    out.hint = '章节目录来自本次显式 OCR。';
+  }
   if (outlineCache) atomicWriteJson(outlineCache, out);
   return { ok: true, cached: false, ...out };
 }

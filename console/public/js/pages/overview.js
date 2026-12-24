@@ -29,17 +29,17 @@ function wireInteractiveChart(host, hourly = []) {
   });
 }
 
-export async function renderOverview(host, { refreshStatusBar, openPage, isDevMode, setDevMode }) {
+export async function renderOverview(host, { refreshStatusBar, openPage, isDevMode, setDevMode, getIdentity }) {
   const devMode = typeof isDevMode === 'function' ? isDevMode() : false;
-  const [status, cost, planData, tasksData, outbox, svc, toolsRes] = await Promise.all([
+  const [status, cost, tasksData, outbox, svc, toolsRes] = await Promise.all([
     api.get('/api/status'),
     api.get('/api/cost'),
-    api.get('/api/daily-plan'),
     api.get('/api/daily-tasks'),
     api.get('/api/outbox'),
     api.get('/api/ops/service').catch(() => ({})),
     api.get('/api/brain/tools').catch(() => ({ totalTools: 11, frequentCount: 7 })),
   ]);
+  const selfName = status.instance?.selfName || getIdentity?.()?.selfName || 'AI';
 
   const hourly = cost.hourly || [];
   const maxHour = Math.max(0.001, ...hourly.map((h) => Number(h.costCny) || 0));
@@ -55,6 +55,11 @@ export async function renderOverview(host, { refreshStatusBar, openPage, isDevMo
   const pctBudget = budget.pct;
   const currentEffort = String(status.model?.reasoningEffort || 'high');
   const alerts = [];
+  const busyHtml = (status.activeTurns || []).filter(t => t.elapsedMs >= 10000 || t.waiting > 0 || t.foregroundChat).map(t => {
+    const labels = {clip:'截取视频',video:'分析视频',pdf:'读取 PDF',other:'执行工具'};
+    const steps = t.tools.map(x => (labels[x.kind] || '执行工具') + ' ' + fmtUptime(x.elapsedMs / 1000));
+    return '<p class="muted">本轮已用 ' + fmtUptime(t.elapsedMs / 1000) + ' · ' + (steps.join('、') || '处理中') + (t.foregroundChat ? ' · 正在回复新消息' : '') + ' · 同会话排队 ' + Number(t.waiting) + ' 条</p>';
+  }).join('');
   if (status.lastFailure) {
     alerts.push(`最近回合失败 [${esc(status.lastFailure.code || 'error')}]（${fmtTime(status.lastFailure.at)}）：${esc(status.lastFailure.error || '')} · 建议：${esc(status.lastFailure.hint || '检查接口后重试')}`);
   }
@@ -76,7 +81,7 @@ export async function renderOverview(host, { refreshStatusBar, openPage, isDevMo
     : (town?.enabled ? '自动答回合未跑' : '自动答回合已关');
   const townDesc = town?.townName
     ? `${esc(town.townName)}${town.lastTurn ? ` · 最近回合 ${esc(town.lastTurn.kind || '')}${town.lastTurnAt ? ` (${fmtTime(town.lastTurnAt)})` : ''}` : ' · 点击查看位置、聊天、鲸遇与地图'}`
-    : '查看 Cetus 在鱼缸岛的位置、串门聊天、鲸遇与周边地图';
+    : `查看 ${esc(selfName)} 在鱼缸岛的位置、串门聊天、鲸遇与周边地图`;
 
   if (!devMode) {
     const userEfforts = [
@@ -91,7 +96,8 @@ export async function renderOverview(host, { refreshStatusBar, openPage, isDevMo
           <div class="hero-identity">
             <span class="live-dot ${qqOnline ? 'is-online' : 'is-warn'}" aria-hidden="true"></span>
             <div>
-              <h3>${esc(status.qq?.nickname || 'Cetus')} ${qqOnline ? '在线值守中' : '等待 QQ 连接'}</h3>
+              ${busyHtml}
+              <h3>${esc(status.qq?.nickname || selfName)} ${qqOnline ? '在线值守中' : '等待 QQ 连接'}</h3>
               <p class="muted">${status.lastActivity ? `最近动态：${esc(status.lastActivity.summary)}（${fmtTime(status.lastActivity.at)}）` : '当前安静待命中，随时可以找她聊两句'}</p>
             </div>
           </div>
@@ -106,7 +112,7 @@ export async function renderOverview(host, { refreshStatusBar, openPage, isDevMo
 
       <section class="quick-grid" aria-label="常用入口">
         <button type="button" class="quick-tile js-go-page" data-target="chat">
-          <b>和 Cetus 对话</b>
+          <b>和 ${esc(selfName)} 对话</b>
           <span class="muted">不打扰 QQ 好友，随时问答与测试新工具</span>
         </button>
         <button type="button" class="quick-tile js-go-page" data-target="inbox">
@@ -184,7 +190,6 @@ export async function renderOverview(host, { refreshStatusBar, openPage, isDevMo
   }
 
   // Developer Mode full operational dashboard
-  const slots = planData.plan?.slots || [];
   const autostartOn = Boolean(svc.autostart?.installed);
   const effortOptions = [
     ['', '默认'],
@@ -195,11 +200,19 @@ export async function renderOverview(host, { refreshStatusBar, openPage, isDevMo
     ['max', '极高(max)'],
   ];
 
+  const recent7d = cost.recent7d || null;
+  const r7Hit = recent7d ? `${Math.round((recent7d.cacheHitRate || 0) * 100)}%` : '-';
+  const r7TopHtml = (recent7d?.topSessions || []).slice(0, 6).map((s) => `
+    <div class="list-item">
+      <span><b>${esc(s.sessionKey)}</b><br><small class="muted">${esc(s.calls)} 次 · 命中 ${Math.round((s.cacheHitRate || 0) * 100)}% · 输出 ${esc(s.output || 0)} tok</small></span>
+      <span class="tag">¥${Number(s.costCny || 0).toFixed(4)}</span>
+    </div>`).join('');
+
   host.innerHTML = `
     ${alertHtml}
     <section class="grid-4">
       <div class="stat-tile"><small>今日累计花费</small><b>¥${budget.total.toFixed(3)}</b><span class="muted" title="主人直接聊天只记录花费，不占用每日限额">计入限额 ¥${budget.limited.toFixed(3)} / ¥${esc(budget.limit)}（${pctBudget}%）· 主人聊天 ¥${budget.ownerChat.toFixed(3)} 仅记账</span></div>
-      <div class="stat-tile"><small>缓存命中率</small><b>${Math.round((cost.cacheHitRate || 0) * 100)}%</b><span class="muted">今日共 ${esc(cost.turns || 0)} 次模型往返</span></div>
+      <div class="stat-tile"><small>缓存命中率</small><b>${Math.round((cost.cacheHitRate || 0) * 100)}%</b><span class="muted">今日 ${esc(cost.turns || 0)} 次${recent7d ? ` · 近7日 ${r7Hit}（¥${Number(recent7d.costCny || 0).toFixed(2)}）` : ''}</span></div>
       <div class="stat-tile"><small>记忆库话题</small><b>${esc(status.memory?.topics || 0)}</b><span class="muted">待切分消息 ${esc(status.memory?.cacheNew || 0)} 条</span></div>
       <div class="stat-tile"><small>QQ 登录态 / 补发</small><b>${status.qq?.loggedIn ? esc(status.qq.nickname || status.qq.selfId) : (status.qq?.snowlumaEnabled ? '未登录' : '未启用')}</b><span class="muted">${status.qq?.selfId ? `${esc(status.qq.selfId)} · ` : ''}HTTP ${status.qq?.httpOnline ? '通' : '断'} / WS ${status.qq?.wsConnected ? '通' : '断'} · 待发 ${esc((outbox.items || []).length)}</span></div>
     </section>
@@ -219,7 +232,6 @@ export async function renderOverview(host, { refreshStatusBar, openPage, isDevMo
         <button id="ovRestartSvc" class="btn sm" type="button">重启服务</button>
         <button id="ovReloadCfg" class="btn ghost sm" type="button">热重载配置</button>
         <button id="ovToggleAutostart" class="btn ghost sm" type="button">${autostartOn ? '卸载 Windows 开机自启' : '安装 Windows 开机自启'}</button>
-        <button id="ovReplan" class="btn ghost sm" type="button">刷新今日计划</button>
         <button id="ovFlush" class="btn ghost sm" type="button">立即补发队列</button>
         <button id="ovProbeQq" class="btn ghost sm" type="button">探测 SnowLuma</button>
       </div>
@@ -228,7 +240,8 @@ export async function renderOverview(host, { refreshStatusBar, openPage, isDevMo
     <section class="grid-2">
       <div class="card">
         <div class="card-head">
-          <h3>运行模式与活动</h3>
+          ${busyHtml}
+              <h3>运行模式与活动</h3>
           <span class="tag">${esc(status.runMode)}</span>
         </div>
         <div class="row" style="margin-bottom:14px">
@@ -268,20 +281,19 @@ export async function renderOverview(host, { refreshStatusBar, openPage, isDevMo
       </div>
     </section>
 
-    <section class="grid-2">
-      <div class="card">
-        <div class="card-head"><h3>今日定时巡航计划</h3><span class="muted">${esc(planData.plan?.day || '')}</span></div>
-        <div class="list">
-          ${(planData.plan?.disabled || !slots.length)
-            ? '<p class="muted">已关闭自动巡航任务（仅主人明确要求时执行）</p>'
-            : slots.map((s) => `
-            <div class="list-item">
-              <span><b>${esc(s.time)}</b> · ${esc(s.id)}</span>
-              <span class="tag">${esc(s.status === 'pending' ? '待触发' : '已触发')}</span>
-            </div>`).join('')}
+    ${recent7d ? `
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h3>近 7 天 KV-Cache 命中与会话开销排行</h3>
+          <small class="muted">近 ${esc(recent7d.days || 7)} 天共 ${esc(recent7d.calls || 0)} 次请求 · 命中率 ${r7Hit} · 累计 ¥${Number(recent7d.costCny || 0).toFixed(4)}</small>
         </div>
+        <span class="tag">${esc(r7Hit)}</span>
       </div>
+      <div class="list">${r7TopHtml || '<p class="muted">暂无近 7 天统计</p>'}</div>
+    </section>` : ''}
 
+    <section>
       <div class="card">
         <div class="card-head"><h3>系统任务状态</h3></div>
         <div class="list">
@@ -353,14 +365,6 @@ export async function renderOverview(host, { refreshStatusBar, openPage, isDevMo
         await renderOverview(host, { refreshStatusBar, openPage, isDevMode, setDevMode });
       } catch (err) { toast(err.message, true); }
     });
-  });
-
-  document.getElementById('ovReplan')?.addEventListener('click', async () => {
-    try {
-      await api.post('/api/daily-plan/replan', {});
-      toast('已刷新今日计划');
-      await renderOverview(host, { refreshStatusBar, openPage, isDevMode, setDevMode });
-    } catch (err) { toast(err.message, true); }
   });
 
   document.getElementById('ovFlush')?.addEventListener('click', async () => {

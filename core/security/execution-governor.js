@@ -92,6 +92,17 @@ export class ExecutionGovernor {
     const g = cfg.governance && typeof cfg.governance === 'object' ? cfg.governance : {};
     const lim = (name, fallback) => this._limit(g[name], fallback);
     const act = String(args?.action || '').trim().toLowerCase();
+    // Opt-in life loop owns outward contact/drafts and metadata exploration. The legacy
+    // research fallback remains read-only for outward/social/video actions: it cannot
+    // sidestep a durable receipt or acquire unapproved video/music material.
+    if (principal==='autonomy' && cfg.life?.actionLoop?.enabled===true && ctx.sessionKey==='autonomy:free') {
+      if ((tool==='qq' && ['send','reply_and_finish','send_image','send_file','sticker_send','share_card','ask_owner'].includes(act)) ||
+          (tool==='qzone' && ['post','react','delete','video_watch','watch_video'].includes(act)) ||
+          (tool==='bili' && !['status','feed','search'].includes(act))) {
+        return {deny:true,reason:'life_action_control_required'};
+      }
+    }
+
     // M3：工作台账只允许主人操作；模型身份只能向自己已绑定的 run 提交报告。
     if (tool === 'work') {
       if (principal === 'autonomy' && ctx?.workRunId && ctx?.workItemId && act === 'report') return { bucket: 'work.report', auditOnly: true };
@@ -250,6 +261,9 @@ export class ExecutionGovernor {
     if (principal === 'owner') return await fn();
     const action = String(meta.kind || 'message');
     const target = String(meta.target || '').slice(0, 100);
+    if (principal==='autonomy' && this.getConfig()?.life?.actionLoop?.enabled===true && ctx.sessionKey==='autonomy:free') {
+      this._deny({tool:'qq',action,target,principal,bucket:'',reason:'life_action_control_required'});
+    }
     if (principal === 'autonomy' && ctx?.workRunId) {
       this._deny({ tool: 'qq', action, target, principal, bucket: '', reason: 'work_run_outward_action_disabled' });
     }

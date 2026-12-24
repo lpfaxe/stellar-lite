@@ -81,31 +81,50 @@ export function biliCredentialsFile(paths) {
   return path.join(paths.biliDir, 'credentials.json');
 }
 
+const _biliCredCache = new Map();
+
 export function readBiliCredentials(paths) {
   const file = biliCredentialsFile(paths);
-  if (!fs.existsSync(file)) return null;
+  let st;
+  try {
+    st = fs.statSync(file);
+  } catch {
+    _biliCredCache.delete(file);
+    return null;
+  }
+  const hit = _biliCredCache.get(file);
+  if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
+    return hit.value;
+  }
   try {
     const data = JSON.parse(fs.readFileSync(file, 'utf8'));
-    if (!data?.SESSDATA && !data?.cookie && !data?.cookies) return null;
+    if (!data?.SESSDATA && !data?.cookie && !data?.cookies) {
+      _biliCredCache.set(file, { mtimeMs: st.mtimeMs, size: st.size, value: null });
+      return null;
+    }
     const sess = data.SESSDATA || '';
     const jct = data.bili_jct || data.jct || '';
     const dede = data.DedeUserID || data.mid || '';
     const cookieHeader = data.cookie
       || [sess ? `SESSDATA=${sess}` : '', jct ? `bili_jct=${jct}` : '', dede ? `DedeUserID=${dede}` : ''].filter(Boolean).join('; ');
-    return {
+    const val = {
       mid: String(dede || data.mid || ''),
       name: String(data.name || data.uname || ''),
       SESSDATA: sess,
       bili_jct: jct,
       cookieHeader,
     };
+    _biliCredCache.set(file, { mtimeMs: st.mtimeMs, size: st.size, value: val });
+    return val;
   } catch {
     return null;
   }
 }
 
 export function saveBiliCredentials(paths, creds) {
-  atomicWriteJson(biliCredentialsFile(paths), {
+  const file = biliCredentialsFile(paths);
+  _biliCredCache.delete(file);
+  atomicWriteJson(file, {
     ...creds,
     updatedAt: Date.now(),
   }, { backupsDir: paths.editBackupsDir });

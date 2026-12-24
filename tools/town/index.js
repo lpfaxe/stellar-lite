@@ -1,5 +1,6 @@
 import { assertOutboundSafe } from '../../core/security/guards.js';
 import { WRITE_ACTIONS } from '../../core/town/api.js';
+import { createTownAlbumActions, canInspectTownAlbum } from '../../core/town/album-share.js';
 
 // 鱼缸小镇工具：走真实的小镇接口（core/town/api.js → 插件的 town-client）。
 // 旧版本这里是只读本地 town-state.json 的假实现，模型调 status/act 永远只改本地日志，
@@ -11,7 +12,8 @@ const ALIAS = {
 };
 const TOWN_WRITE_SET = new Set(WRITE_ACTIONS);
 
-export function createTownTool({ paths, getConfig, townApi, townBridge, getBridge } = {}) {
+export function createTownTool({ paths, getConfig, townApi, townBridge, getBridge, onebot, governor } = {}) {
+  const albumAction = createTownAlbumActions({ stateDir: paths?.stateDir, getConfig, townApi, onebot, governor });
   return async function executeTown(args = {}, ctx = {}) {
     const cfg = getConfig();
     if (!cfg.town?.enabled) {
@@ -23,6 +25,16 @@ export function createTownTool({ paths, getConfig, townApi, townBridge, getBridg
     if (!townApi) {
       return { ok: false, code: 'town_api_missing', error: '小镇接口没有装配', hint: '检查 core/app.js 的 createTownApi 接线。' };
     }
+
+    if (act === 'album') {
+      const denied={ok:false,code:'town_album_owner_only',error:'相册清单含私有图片编号，仅向本人或受控自主回合提供。'};
+      if (!canInspectTownAlbum(ctx, cfg)) return denied;
+      const identity=c=>[c?.ownerQQ,c?.console?.instanceId,c?.characterId].map(v=>String(v??'')).join('|');
+      const initial=identity(cfg), list=await townApi.call(act,args), fresh=getConfig();
+      return fresh?.town?.enabled===true && identity(fresh)===initial && canInspectTownAlbum(ctx,fresh) ? list : denied;
+    }
+
+    if (act === 'album_get' || act === 'album_send') return albumAction(act, args, ctx);
 
     if (act === 'status') {
       const bridgeRef = typeof getBridge === 'function' ? getBridge() : townBridge;

@@ -205,20 +205,7 @@ export async function renderMind(host, { refreshStatusBar }) {
       '</div>' +
     '</section>' +
     '<section class="grid-2">' +
-      '<div class="card"><div class="card-head"><h3>自主发起控制</h3><span class="muted">保存后立即生效，无需重启</span></div>' +
-        '<div class="grid-2">' +
-          '<div class="field-stack"><label>模式</label><select id="mindMode"><option value="free"' + (cfg.mode !== 'contact' ? ' selected' : '') + '>自由活动（工具自己选）</option><option value="contact"' + (cfg.mode === 'contact' ? ' selected' : '') + '>联系人模式</option></select></div>' +
-          '<div class="field-stack"><label>启用自主发起</label><select id="mindEnabled"><option value="false"' + (!cfg.enabled ? ' selected' : '') + '>关闭</option><option value="true"' + (cfg.enabled ? ' selected' : '') + '>开启</option></select></div>' +
-          '<div class="field-stack"><label>运行方式</label><select id="mindDryRun"><option value="true"' + (cfg.dryRun ? ' selected' : '') + '>dry-run（只记录）</option><option value="false"' + (!cfg.dryRun ? ' selected' : '') + '>真实发起</option></select></div>' +
-          '<div class="field-stack"><label>每人每天上限</label><input id="mindPerPerson" type="number" min="1" max="50" value="' + esc(String(cfg.maxPerPersonPerDay ?? 5)) + '"></div>' +
-          '<div class="field-stack"><label>全局每天上限</label><input id="mindTotal" type="number" min="1" max="50" value="' + esc(String(cfg.maxTotalPerDay ?? 5)) + '"></div>' +
-          '<div class="field-stack"><label>空闲分钟</label><input id="mindIdle" type="number" min="0" max="1440" value="' + esc(String(cfg.idleMinutes ?? 90)) + '"></div>' +
-          '<div class="field-stack"><label>冷却分钟</label><input id="mindGap" type="number" min="0" max="1440" value="' + esc(String(cfg.minGapMinutes ?? 120)) + '"></div>' +
-          '<div class="field-stack"><label>静默开始</label><input id="mindQuietStart" value="' + esc(quiet[0] || '23:30') + '" placeholder="23:30"></div>' +
-          '<div class="field-stack"><label>静默结束</label><input id="mindQuietEnd" value="' + esc(quiet[1] || '08:30') + '" placeholder="08:30"></div>' +
-        '</div>' +
-        '<div class="row" style="margin-top:10px"><button id="mindSave" class="btn sm">保存配置</button><button id="mindDryRunBtn" class="btn ghost sm">手动 dry-run</button></div>' +
-        '<pre id="mindRunOut" class="preview">点“手动 dry-run”看一次决策，不会发 QQ。</pre>' +
+      '<div class="card"><div class="card-head"><h3>自主运行模式</h3><span class="tag">已统一入口</span></div><p class="muted">自主发起、协调器、探索节奏、预算与安静时段现在只在「自主生活 → 运行模式」修改，避免两个表单互相覆盖。这里只保留心智状态、反馈测试与历史。</p></div>' +
       '</div>' +
       '<div class="card"><div class="card-head"><h3>反馈测试</h3><span class="muted">夸奖 / 斥责会更新 mood 与承诺</span></div>' +
         '<div class="field-stack"><label>类型</label><select id="mindFbKind"><option value="reprimand">斥责</option><option value="praise">夸奖</option><option value="ignore">忽略</option></select></div>' +
@@ -280,37 +267,6 @@ export async function renderMind(host, { refreshStatusBar }) {
       } catch (err) { toast(err.message, true); }
     });
   }
-  document.getElementById('mindSave')?.addEventListener('click', async () => {
-    const patch = {
-      enabled: document.getElementById('mindEnabled').value === 'true',
-      mode: document.getElementById('mindMode').value,
-      dryRun: document.getElementById('mindDryRun').value === 'true',
-      maxPerPersonPerDay: num(document.getElementById('mindPerPerson').value, 5),
-      maxTotalPerDay: num(document.getElementById('mindTotal').value, 5),
-      idleMinutes: num(document.getElementById('mindIdle').value, 90),
-      minGapMinutes: num(document.getElementById('mindGap').value, 120),
-      quietHours: [document.getElementById('mindQuietStart').value.trim(), document.getElementById('mindQuietEnd').value.trim()],
-    };
-    try {
-      await api.post('/api/brain/autonomy', patch);
-      toast('自主发起配置已保存');
-      await refreshStatusBar();
-      await renderMind(host, { refreshStatusBar });
-    } catch (err) { toast(err.message, true); }
-  });
-  document.getElementById('mindDryRunBtn')?.addEventListener('click', async () => {
-    const out = document.getElementById('mindRunOut');
-    out.textContent = '正在让她想一次…';
-    try {
-      const result = await api.post('/api/brain/autonomy/run', { dryRun: true });
-      out.textContent = safeJson(result);
-      toast(result.action === 'no_action' ? '这次她不想说话' : '已生成一次 dry-run');
-      await refreshStatusBar();
-    } catch (err) {
-      out.textContent = '执行失败：' + err.message;
-      toast(err.message, true);
-    }
-  });
   document.getElementById('mindFbSubmit')?.addEventListener('click', async () => {
     const out = document.getElementById('mindFbOut');
     out.textContent = '提交中…';

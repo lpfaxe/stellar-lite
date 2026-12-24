@@ -494,7 +494,7 @@ export async function runAutonomyGovernanceTests({ testCase, app, tmpRoot }) {
     }
   });
 
-  await testCase('Test 91: P0 定时主动面 — 每日三连经同一治理审计且急停优先于 outbox 补发', async () => {
+  await testCase('Test 91: P0 定时主动面 — 旧自动三连即使遗留开关开启也不会执行，急停优先于 outbox 补发', async () => {
     const dir = fs.mkdtempSync(path.join(tmpRoot, 'gov-91-'));
     try {
       const stateDir = path.join(dir, 'state');
@@ -525,22 +525,16 @@ export async function runAutonomyGovernanceTests({ testCase, app, tmpRoot }) {
       assert.equal(r.stopped, undefined);
       assert.equal(flushCalls, 1);
       assert.equal(lastFlush.governor, governor);
-      assert.equal(biliCalls.length, 1);
-      assert.deepEqual(biliCalls[0].args, { action: 'triple', bvid: 'BVgovtest', go: true });
-      assert.equal(biliCalls[0].ctx.isOwner, true);
-      assert.equal(biliCalls[0].ctx.executionSource, 'scheduled');
-      assert.equal(biliCalls[0].ctx.executionPrincipal, 'scheduled');
-      assert.equal(scheduler.lastErrors.triple, undefined);
-      assert.equal(governor.status(noon).totals['bili.triple'] || 0, 0, '定时任务只审计，不占自主额度');
-      const audit = readAudit(governor);
-      assert.ok(audit.some((e) => e.principal === 'scheduled' && e.tool === 'bili' && e.action === 'triple' && e.verdict === 'allowed'));
+      assert.equal(biliCalls.length, 0, '退役的自动三连不得再执行');
+      assert.equal(governor.status(noon).totals['bili.triple'] || 0, 0);
+      assert.equal(readAudit(governor).some(e=>e.tool==='bili' && e.action==='triple'), false);
 
       schedStopped = true;
       const rStop = await scheduler.tick(noon + 1000);
       assert.equal(rStop.ok, true);
       assert.equal(rStop.stopped, true);
       assert.equal(flushCalls, 1, '急停后不能先补发旧 outbox');
-      assert.equal(biliCalls.length, 1, '急停后不能再触发定时主动动作');
+      assert.equal(biliCalls.length, 0, '急停后不能再触发定时主动动作');
     } finally {
       fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }

@@ -1,7 +1,8 @@
 import { api } from '../api.js';
-import { esc, fmtBytes, fmtTime, toast } from '../ui.js';
+import { esc, fmtTime, toast } from '../ui.js';
 
-export async function renderChannels(host, { refreshStatusBar }) {
+export async function renderChannels(host, { refreshStatusBar, getIdentity }) {
+  const selfName = getIdentity?.()?.selfName || 'AI';
   const [caps, qq, qqLogin, stickersRes, bili, qzone, files, rss] = await Promise.all([
     api.get('/api/capabilities'),
     api.get('/api/qq/summary'),
@@ -35,7 +36,6 @@ export async function renderChannels(host, { refreshStatusBar }) {
     ['report', 'B站看后日报'],
     ['share', 'B站视频分享'],
     ['fishGuard', '鱼群保护'],
-    ['listenComment', '评论区倾听'],
   ];
 
   host.innerHTML = `
@@ -68,10 +68,6 @@ export async function renderChannels(host, { refreshStatusBar }) {
       </div>
       <div class="grid-3" style="padding-top:10px;border-top:1px solid var(--border)">
         <label class="switch-row"><span>允许主动巡航总闸（关闭=纯被动按需）</span><input type="checkbox" id="polProactive" ${caps.proactive?.enabled === true ? 'checked' : ''}></label>
-        <label class="switch-row"><span>B站定时生物钟</span><input type="checkbox" id="polBiliNight" ${caps.biliNight?.enabled === true ? 'checked' : ''}></label>
-        <label class="switch-row"><span>B站定时每日三连</span><input type="checkbox" id="polBiliTriple" ${caps.biliTriple?.enabled === true ? 'checked' : ''}></label>
-        <label class="switch-row"><span>RSS 自动定时拉取</span><input type="checkbox" id="polRssAuto" ${caps.rss?.autoPoll === true ? 'checked' : ''}></label>
-        <label class="switch-row"><span>RSS 新条自动通知主人</span><input type="checkbox" id="polRssNotify" ${caps.rss?.autoNotify === true ? 'checked' : ''}></label>
         <label class="switch-row"><span>记忆后台切分 &amp; 做梦整理</span><input type="checkbox" id="polMemWorker" ${caps.memory?.worker !== false ? 'checked' : ''}></label>
       </div>
       <div class="grid-2" style="margin-top:10px">
@@ -88,7 +84,7 @@ export async function renderChannels(host, { refreshStatusBar }) {
           <span class="tag ${qqStateBadge.cls}">${esc(qqStateBadge.text)}</span>
         </div>
         <p class="muted" style="margin-bottom:6px">
-          当前账号：<b>${ql.uin ? `${esc(ql.nickname || qcfg.selfName || 'Cetus')}（${esc(ql.uin)}）` : '未检测到在线 QQ'}</b>
+          当前账号：<b>${ql.uin ? `${esc(ql.nickname || qcfg.selfName || selfName)}（${esc(ql.uin)}）` : '未检测到在线 QQ'}</b>
           ${qcfg.targetUin ? ` · 绑定目标：${esc(qcfg.targetUin)}` : ''}
         </p>
         <p class="muted" style="margin-bottom:10px">
@@ -180,7 +176,7 @@ export async function renderChannels(host, { refreshStatusBar }) {
         <div class="card-head"><h3>QQ 手动发消息、会话与待办</h3><span class="muted">表情 ${esc(qq.stickersCount)} · 黑话 ${esc(qq.slangCount)}</span></div>
         <div class="row" style="margin-bottom:10px">
           <input id="qqSendKey" placeholder="会话 key（如 private:${esc(qcfg.ownerQQ || '123456')}）" value="${qcfg.ownerQQ ? `private:${esc(qcfg.ownerQQ)}` : ''}" style="max-width:190px">
-          <input id="qqSendMsg" placeholder="通过 Cetus 发送一条 QQ 消息">
+          <input id="qqSendMsg" placeholder="通过 ${esc(qcfg.selfName || selfName)} 发送一条 QQ 消息">
           <button id="qqSendBtn" class="btn sm" style="flex-shrink:0">发送</button>
         </div>
         <div class="list" style="margin-bottom:12px">
@@ -298,22 +294,15 @@ export async function renderChannels(host, { refreshStatusBar }) {
       </div>
 
       <div class="card">
-        <div class="card-head"><h3>主人文件柜（在线预览 / 原地编辑）</h3><span class="muted">防穿越 / 禁读索引</span></div>
-        <div class="row" style="margin-bottom:8px">
-          <input id="cabName" placeholder="文件名（如 note.txt）" style="max-width:190px">
-          <label class="row" style="gap:4px;font-size:12px"><input type="checkbox" id="cabOverwrite" style="width:auto"> 覆盖同名</label>
-          <button id="cabSave" class="btn sm" style="flex-shrink:0">保存</button>
-        </div>
-        <textarea id="cabText" rows="4" placeholder="文件内容（点击下方文件名可加载编辑）" style="margin-bottom:10px"></textarea>
-        <div class="list">
-          ${(files.files || []).slice(0, 12).map((f) => `
-            <div class="list-item">
-              <span><b>${esc(f.name)}</b> <small class="muted">${fmtBytes(f.bytes)}</small></span>
-              <div class="row">
-                <button class="btn ghost sm js-cab-read" data-name="${esc(f.name)}">预览编辑</button>
-                <button class="btn danger sm js-cab-del" data-name="${esc(f.name)}">删除</button>
-              </div>
-            </div>`).join('') || '<p class="muted">文件柜为空</p>'}
+        <div class="card-head"><h3>主人文件柜</h3><span class="tag">独立入口 · 事务</span></div>
+        <p class="muted" style="margin-bottom:8px">
+          当前角色共 <b>${esc((files.files || []).length)}</b> 份文件。流式上传（上限 512 MiB）、流式下载、完整 UTF-8 文本预览与编辑、改名防覆盖与可恢复回收站已统一迁移至简洁模式「事务 → 文件柜」。
+        </p>
+        <p class="muted" style="margin-bottom:12px">
+          QQ 主人私聊发送由对话工具完成（单次直发上限 128 MiB；128～512 MiB 会无损生成临时 ZIP，压缩后 ≤ 128 MiB 方可发送）。
+        </p>
+        <div class="row">
+          <button type="button" class="btn sm" data-go-page="cabinet">打开独立文件柜</button>
         </div>
       </div>
     </section>
@@ -375,18 +364,12 @@ export async function renderChannels(host, { refreshStatusBar }) {
         },
         bili: {
           enabled: document.getElementById('swBili').checked,
-          night: { enabled: document.getElementById('polBiliNight').checked },
-          triple: { enabled: document.getElementById('polBiliTriple').checked },
         },
         qzone: {
           enabled: document.getElementById('swQzone').checked,
           dailyLimit: Math.max(0, Number(document.getElementById('polQzLimit').value) || 0),
         },
         town: { enabled: document.getElementById('swTown').checked },
-        rss: {
-          autoPoll: document.getElementById('polRssAuto').checked,
-          autoNotify: document.getElementById('polRssNotify').checked,
-        },
         memory: {
           worker: document.getElementById('polMemWorker').checked,
         },
@@ -578,40 +561,6 @@ export async function renderChannels(host, { refreshStatusBar }) {
       try {
         await api.post('/api/qzone/delete', { tid: btn.dataset.tid });
         toast('已删除说说');
-        await renderChannels(host, { refreshStatusBar });
-      } catch (err) { toast(err.message, true); }
-    });
-  });
-
-  document.getElementById('cabSave')?.addEventListener('click', async () => {
-    try {
-      await api.post('/api/media/files', {
-        name: document.getElementById('cabName').value,
-        text: document.getElementById('cabText').value,
-        overwrite: document.getElementById('cabOverwrite').checked,
-      });
-      toast('已存入文件柜');
-      await renderChannels(host, { refreshStatusBar });
-    } catch (err) { toast(err.message, true); }
-  });
-
-  host.querySelectorAll('.js-cab-read').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      try {
-        const r = await api.get(`/api/media/files/read?name=${encodeURIComponent(btn.dataset.name)}`);
-        document.getElementById('cabName').value = r.name;
-        document.getElementById('cabText').value = r.text || '';
-        document.getElementById('cabOverwrite').checked = true;
-        toast(`已加载 ${r.name}${r.truncated ? '（仅预览前 64KB）' : ''}`);
-      } catch (err) { toast(err.message, true); }
-    });
-  });
-
-  host.querySelectorAll('.js-cab-del').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      try {
-        await api.post('/api/media/files/delete', { name: btn.dataset.name });
-        toast('已删除文件');
         await renderChannels(host, { refreshStatusBar });
       } catch (err) { toast(err.message, true); }
     });

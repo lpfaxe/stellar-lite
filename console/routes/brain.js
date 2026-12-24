@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { sendJson, readJsonBody } from '../http-util.js';
 import { redactConfig } from '../../core/config.js';
 import { ensurePersonaCard, readPersonaCard, savePersonaCard } from '../../core/persona/index.js';
@@ -8,7 +9,7 @@ import { inspectContextBreakdown } from '../../core/brain/context-assembler.js';
 import { normalizeReasoningEffort } from '../../core/brain/llm-client.js';
 
 export async function handleBrainRoutes({ req, res, url, app, auth }) {
-  const { paths, getConfig, updateConfig, registry, memoryService, socialStore, sessionStore, agentLoop } = app;
+  const { paths, getConfig, updateConfig, registry, memoryService, socialStore, sessionStore } = app;
 
   if (url.pathname === '/api/brain/context' && req.method === 'GET') {
     const sessionKey = url.searchParams.get('sessionKey') || 'owner:private';
@@ -43,7 +44,12 @@ export async function handleBrainRoutes({ req, res, url, app, auth }) {
           active: card.characterId === (cfg.characterId || 'deepseek'),
         };
       });
-    return sendJson(res, 200, { ok: true, current: cfg.characterId || 'deepseek', characters: entries });
+    return sendJson(res, 200, {
+      ok: true,
+      current: cfg.characterId || 'deepseek',
+      characters: entries,
+      multiInstanceHint: '切换角色仅切换当前实例的人设与记忆库；多 AI 并行请使用【多角色管理】独立实例以防串台',
+    });
   }
 
   if (url.pathname === '/api/brain/characters/switch' && req.method === 'POST') {
@@ -160,6 +166,7 @@ export async function handleBrainRoutes({ req, res, url, app, auth }) {
     if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
     const body = await readJsonBody(req);
     const key = String(body.sessionKey || 'console:chat');
+    if(app.eventBus?.hasSessionWork(key))return sendJson(res,409,{ok:false,message:'会话正在处理任务，稍后再清空'});
     sessionStore.reset(key);
     return sendJson(res, 200, { ok: true, reset: key });
   }
@@ -178,6 +185,7 @@ export async function handleBrainRoutes({ req, res, url, app, auth }) {
         trusted: true,
         sessionKey: 'console:tool',
         conversationKey: cfg.ownerQQ ? `private:${cfg.ownerQQ}` : '',
+        requestMessageId: 'console-tool:' + randomUUID(),
       });
       app.logger.audit('brain.tool_exec', { tool, action: args.action || '', ok: true });
       return sendJson(res, 200, { ok: true, tool, durationMs: Date.now() - started, result });
@@ -187,46 +195,42 @@ export async function handleBrainRoutes({ req, res, url, app, auth }) {
     }
   }
 
-  if (url.pathname === '/api/brain/chat' && req.method === 'POST') {
+  if (['/api/brain/chat','/api/brain/chat/stream'].includes(url.pathname) && req.method === 'POST') {
     if (!auth.requireLocalOrAllowedWrite(req, res)) return true;
-    const body = await readJsonBody(req);
-    const message = String(body.message || '').trim();
-    if (!message) return sendJson(res, 400, { ok: false, message: '消息不能为空' });
-    const cfg = getConfig();
-    const sessionKey = String(body.sessionKey || 'console:chat');
-    const convKey = sessionKey === 'owner:private' && cfg.ownerQQ
-      ? `private:${cfg.ownerQQ}`
-      : '';
-    if (convKey && app.memoryService) {
-      app.memoryService.appendMessage({
-        conversationKey: convKey,
-        speakerId: String(cfg.ownerQQ),
-        speakerName: cfg.ownerName || '主人',
-        role: 'user',
-        text: message,
-      });
+    const body=await readJsonBody(req),message=String(body.message||'').trim();
+    const sessionKey=String(body.sessionKey||'console:chat');
+    if(!message||sessionKey.length>180)return sendJson(res,400,{ok:false,message:'消息或会话标识无效'});
+    const cfg=getConfig(), owner=String(cfg.ownerQQ||''), role=String(cfg.characterId||'');
+    const conversationKey=sessionKey==='owner:private'&&owner?'private:'+owner:'';
+    const messageAt=Date.now(),requestMessageId='console:'+randomUUID();
+    const task={sessionKey,conversationKey,category:'other',audience:'owner',isOwner:true,trusted:true,ownerChat:true,eventType:'console:chat',eventSummary:message,queryText:message,requestMessageId,messageAt,
+      beforeRun(){
+        const live=getConfig();
+        if(String(live.characterId||'')!==role || String(live.ownerQQ||'')!==owner)return {ok:false,blocked:true,reason:'角色或主人已变更'};
+        if(conversationKey)memoryService?.appendMessage({conversationKey,speakerId:owner,speakerName:cfg.ownerName||'主人',role:'user',text:message,factText:message,messageId:requestMessageId,roleKey:role,at:messageAt});
+      },
+      afterRun(result){
+        const live=getConfig();
+        if(conversationKey&&String(live.ownerQQ||'')===owner&&String(live.characterId||'')===role&&result?.ok&&result.replyText)memoryService?.appendSelf({conversationKey,speakerName:cfg.selfName||'Cetus',text:result.replyText});
+      }
+    };
+    if(url.pathname==='/api/brain/chat'){
+      const result=await app.eventBus.enqueue(task);
+      return sendJson(res,result?.ok?200:400,result);
     }
-    const result = await agentLoop.run({
-      sessionKey,
-      conversationKey: convKey,
-      category: 'other',
-      audience: 'owner',
-      isOwner: true,
-      trusted: true,
-      // 此接口只供主人控制台直接对话（独立沙箱或主人私聊视角），不属于后台任务。
-      ownerChat: true,
-      eventType: 'console:chat',
-      eventSummary: message,
-      queryText: message,
-    });
-    if (convKey && app.memoryService && result?.ok && result?.replyText) {
-      app.memoryService.appendSelf({
-        conversationKey: convKey,
-        speakerName: cfg.selfName || 'Cetus',
-        text: result.replyText,
-      });
-    }
-    return sendJson(res, result.ok ? 200 : 400, result);
+    res.writeHead(200,{'content-type':'text/event-stream; charset=utf-8','cache-control':'no-cache, no-transform',connection:'keep-alive','x-accel-buffering':'no'});
+    const ctrl=new AbortController();
+    let closed=false;
+    res.on('close',()=>{closed=true;if(!res.writableEnded)ctrl.abort(new Error('client_disconnected'));});
+    const sendEvent=(event,data)=>{
+      if(!closed&&!res.writableEnded){try{res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);}catch{}}
+    };
+    try{
+      const r=await app.eventBus.enqueue({...task,signal:ctrl.signal,onStreamEvent:ev=>sendEvent(ev.type,ev)});
+      sendEvent('done',{ok:Boolean(r?.ok),blocked:Boolean(r?.blocked),replyText:r?.replyText||'',costCny:r?.costCny||0,durationMs:r?.durationMs||0,toolCalls:r?.toolCalls||0,reason:r?.reason||r?.error||''});
+    }catch(err){sendEvent('error',{ok:false,message:err?.message??String(err)})}
+    finally{if(!closed&&!res.writableEnded)res.end()}
+    return true;
   }
 
   if (url.pathname === '/api/brain/mind' && req.method === 'GET') {

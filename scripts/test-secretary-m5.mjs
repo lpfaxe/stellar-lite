@@ -638,9 +638,10 @@ export async function runSecretaryM5Tests({ testCase, app, tmpRoot, srv }) {
     assert.ok(pageText.includes('默认不发送'));
     assert.ok(pageText.includes('影子'));
     const home = await call('GET', '/');
-    const homeText = await home.text();
-    assert.ok(homeText.includes('data-page="initiative"'));
-    assert.ok(homeText.includes('自主总闸'));
+    const homeText = await home.text(); assert.ok(homeText.includes('id="mainNav"'), '壳保留配置生成的导航挂载点');
+    const { NAV_GROUPS: FRIEND_NAV } = await import('../console/public/js/navigation.js');
+    assert.ok(FRIEND_NAV.some((g) => g.panels.some((p) => p.legacy === 'initiative' && p.page === 'initiative' && !p.dev)), '朋友/自主入口仍在普通导航中');
+    assert.ok(pageText.includes('自主总闸'), '页内仍展示自主总闸控制');
 
     // 默认配置：总闸关闭、影子 dryRun、朋友与旧自主都默认关闭；新依赖在 package optionalDependencies 精确锁定。
     const example = JSON.parse(fs.readFileSync(new URL('../config.example.json', import.meta.url), 'utf8'));

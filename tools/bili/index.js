@@ -1,3 +1,4 @@
+import { acquirePart } from './verified-source.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -9,7 +10,12 @@ import { FOCUS_TOPICS, parseSearchItem, selectFocusPicks } from './focus-core.mj
 import { biliGet, biliGetWbi, biliPostForm, extractBvid, fetchBiliView, readBiliCredentials } from './api.js';
 import { buildSubtitleOutline, fetchAndCacheSubtitles, searchSubtitleBody } from './subtitles.js';
 import { buildBiliVideoIndex, queryBiliVideoIndex } from './video-index.js';
+import { extractBiliVideoClip } from './video-clip.js';
 import { listToday, localDay, patchItem, saveCover, upsertItem } from './watch-pool.mjs';
+import { analyzeShareUrl, selectBiliPage } from '../../core/qq/share-card.js';
+import { resolveShareCardInput, isShareCardRef, shareCardRoleKey } from '../../core/qq/share-card-registry.js';
+import { BILI_CACHE_VERSION, biliRoleKey, biliVideoIndexDir, resolveBiliTarget } from './target-part.js';
+import { runVideoWatchFlow } from '../../core/video/watch-flow.js';
 
 function readJson(file, fallback) {
   if (!fs.existsSync(file)) return fallback;
@@ -25,7 +31,133 @@ const BILI_APPROVAL_ACTIONS = new Set([
   'comment_post', 'dynamic_post', 'daily_dynamic', 'share_dynamic',
 ]);
 
-export function createBiliTool({ paths, getConfig, qqToolExec, memoryService, socialStore, approvalsStore = null, inboxStore = null, notifyOwner = null }) {
+// Only record delivered content, never search results, misses or failed extraction.
+export function recordBiliWatch(paths,action,result) {
+  if(!result?.bvid || result.ok===false)return result;
+  if(action==='video_query'&&!result.hits?.length&&!result.__visionImages?.length)return result;
+  if(action==='video_index'&&result.capabilities?.subtitles!=='ready'&&result.capabilities?.storyboard!=='ready')return result;
+  const at=Date.now(),day=localDayKey(at),bvid=String(result.bvid);
+  const cid=result.cid===undefined||result.cid===null?'':String(result.cid).trim();
+  // 有 cid 的新记录只合并没有同一 cid 的行；旧无 cid 记录只和旧无 cid 行合并，绝不把不同分P合并成一条观看记录。
+  const sameTarget=(x)=>String(x?.bvid||'')===bvid&&(cid?String(x?.cid??'')===cid:!String(x?.cid??'').trim());
+  const file=path.join(paths.biliDir,'watch-history.json');
+  const history=readJson(file,{items:[]});
+  const items=Array.isArray(history.items)?history.items:[];
+  const prev=items.find(sameTarget)||{};
+  const page=Number(result.page)||Number(prev.page)||1;
+  const entryRole=result.roleKey||prev.role||'';
+  const entry={bvid,...(cid?{cid}:{}),...(entryRole?{role:String(entryRole)}:{}),
+    cacheVersion:Number(result.cacheVersion)||BILI_CACHE_VERSION,
+    aid:result.aid||prev.aid,title:result.title||prev.title||bvid,
+    ...(result.videoTitle?{videoTitle:result.videoTitle}:{}),
+    ...(result.partTitle?{partTitle:result.partTitle}:{}),...(result.part?{part:String(result.part)}:{}),
+    ...(result.partId?{partId:String(result.partId)}:{}),page,
+    author:result.author||prev.author||'',day,at,action};
+  history.items=[entry,...items.filter(x=>!sameTarget(x))].slice(0,300);
+  atomicWriteJson(file,history);
+  upsertItem(paths,{...entry,watchedAt:at,url:'https://www.bilibili.com/video/'+bvid+(page>1?'?p='+page:''),
+    ...(result.cover?{cover:result.cover}:{}),...(result.coverFile?{coverFile:result.coverFile}:{})},{day});
+  return result;
+}
+
+const BILI_NO_LOCAL_STREAM_MESSAGE = '没有本地可读视频流；仅故事板/字幕可用';
+function normalizeBiliWatchLevel(value) {
+  return ['detailed', 'detail', 'deep'].includes(String(value || '').trim().toLowerCase()) ? 'detailed' : 'fast';
+}
+
+function biliWatchSubtitleRows(result, paths) {
+  try {
+    if (!result?.bvid || !result?.cid || !result?.roleKey) return [];
+    const dir = biliVideoIndexDir({ biliDir: paths.biliDir, bvid: result.bvid, cid: result.cid, role: result.roleKey });
+    const mf = readJson(path.join(dir, 'manifest.json'), null);
+    if (!mf || mf.version !== BILI_CACHE_VERSION || mf.role !== result.roleKey || mf.bvid !== result.bvid || String(mf.cid ?? '') !== String(result.cid)) return [];
+    return (Array.isArray(mf.utterances) ? mf.utterances : [])
+      .map((u) => ({ startSec: Number(u?.startSec) || 0, endSec: Number(u?.endSec ?? u?.startSec) || 0, text: String(u?.text || '') }))
+      .filter((u) => u.text);
+  } catch { return []; }
+}
+
+function markBiliNoLocalWatchStream(result, detailLevel, rejectedLocalArg = false) {
+  const message = BILI_NO_LOCAL_STREAM_MESSAGE;
+  const timeline = result.timeline && typeof result.timeline === 'object' && !Array.isArray(result.timeline) ? result.timeline : {};
+  timeline.videoStream = { available: false, hasVideo: false, code: 'video.no_stream', message };
+  timeline.frameScan = { status: 'skipped_no_video_stream', complete: false, processedThisRun: 0, chunksTotal: 0, chunksDone: 0, remainingChunks: 0, resumed: false };
+  // Keep the old subtitle/storyboard timeline (and its available flag) intact.
+  result.timeline = timeline;
+  result.videoStream = timeline.videoStream;
+  result.frameScan = timeline.frameScan;
+  result.videoWatch = { status: 'no_video_stream', code: 'video.no_stream', available: false, mode: detailLevel, detailLevel, message, ...(rejectedLocalArg ? { reason: 'local_file_not_in_owned_cache_or_not_readable' } : {}) };
+  return result;
+}
+
+// Only service-resolved, verified material can be attached to this part.
+async function attachBiliWatchFlowToQuery(result, args, { paths, cfg, roleKey, watchFlowFn, acquire, cookie, fetchPlayStreamsFn }) {
+  if (!result || typeof result !== 'object') return result;
+  const detailLevel = normalizeBiliWatchLevel(args.detailLevel || args.timelineDetail || 'fast');
+  if ([args.localFile,args.videoPath,args.localVideoPath,args.videoFile,args.file].some(Boolean)) {
+    return markBiliNoLocalWatchStream(result, detailLevel, true);
+  }
+  if (detailLevel !== 'detailed' || result.ok === false || result.roleKey !== roleKey || !result.cid) {
+    return markBiliNoLocalWatchStream(result, detailLevel);
+  }
+  let verified;
+  try {
+    verified = await acquire({target:result,home:paths.dataDir,cookieHeader:cookie,
+      streams:fetchPlayStreamsFn,ffmpegBin:cfg.ffmpegBin || 'ffmpeg',refresh:args.refresh===true});
+  } catch { /* no signed URL or path in user-visible errors */ }
+  if (!verified) return markBiliNoLocalWatchStream(result,detailLevel);
+  const localPath = verified.file;
+  const cid = String(result.cid ?? '');
+  const hasAtSec = args.atSec !== undefined && args.atSec !== null && args.atSec !== '' && Number.isFinite(Number(args.atSec));
+  const queryText = String(args.query ?? args.q ?? '');
+  const input = {
+    file: localPath, cfg, rootDir:verified.root, expectedHash:verified.hash,
+    roleId: result.roleKey || roleKey || 'default',
+    contentId: 'bili:' + String(result.bvid || '') + ':' + cid,
+    cid, partId: String(result.partId || (cid ? 'cid-' + cid : 'main')),
+    page: result.page,
+    title: result.partTitle || result.title || '',
+    durationSec: Number(result.duration) || 0,
+    scope: 'private',
+    subtitles: biliWatchSubtitleRows(result, paths),
+    detailLevel,
+    ...(hasAtSec ? { atSec: Number(args.atSec) } : {}),
+    ...(queryText ? { query: queryText } : {}),
+    refresh: args.refresh === true,
+  };
+  let flow;
+  try { flow = await watchFlowFn(input); }
+  catch (err) { flow = { ok: false, status: 'failed', code: 'video.flow_failed', error: String(err?.message || err).slice(0, 800), mode: detailLevel, detailLevel, timeline: null }; }
+  if (!flow || typeof flow !== 'object') flow = { ok: false, status: 'failed', code: 'video.flow_failed', error: '视频观看流程未返回有效结果', mode: detailLevel, detailLevel, timeline: null };
+  result.videoWatch = flow;
+  if (flow.detailLevel) result.detailLevel = flow.detailLevel;
+  if (flow.error) result.timelineError = flow.error;
+  const timeline = result.timeline && typeof result.timeline === 'object' && !Array.isArray(result.timeline) ? result.timeline : {};
+  result.timeline = timeline;
+  const flowTimeline = flow.timeline && typeof flow.timeline === 'object' && !Array.isArray(flow.timeline) ? flow.timeline : null;
+  if (flowTimeline) {
+    // Non-destructive: keep legacy storyboard/subtitle timeline fields; expose the unified view under videoWatch.
+    timeline.videoWatch = flowTimeline;
+    const stream = flow.videoStream || flowTimeline.videoStream;
+    if (stream) timeline.videoStream = stream;
+    const frameScan = flowTimeline.frameScan || flow.frameScan;
+    if (frameScan) timeline.frameScan = frameScan;
+    result.videoStream = stream || undefined;
+    result.frameScan = frameScan || undefined;
+    for (const key of ['timelineFile', 'timelineCache', 'resource', 'metrics', 'localOcr', 'localAsr', 'evidence', 'events', 'visualEvents']) {
+      if (flow[key] !== undefined) result[key] = flow[key];
+    }
+  } else {
+    const message = flow.error || flow.message || BILI_NO_LOCAL_STREAM_MESSAGE;
+    timeline.videoStream = flow.videoStream || { available: false, hasVideo: false, code: flow.code || 'video.source_missing', error: message };
+    timeline.frameScan = { status: 'skipped_no_video_stream', complete: false, processedThisRun: 0, chunksTotal: 0, chunksDone: 0, remainingChunks: 0, resumed: false };
+    result.videoStream = timeline.videoStream;
+    result.frameScan = timeline.frameScan;
+  }
+  return result;
+}
+
+export function createBiliTool({ paths, getConfig, qqToolExec, memoryService, socialStore, approvalsStore = null, inboxStore = null, notifyOwner = null, fetchViewFn = fetchBiliView, fetchSubsFn = fetchAndCacheSubtitles, biliGetFn = biliGet, fetchBufferFn = safeFetchBuffer, fetchPlayStreamsFn, fetchShortLinkFn = safeFetch, ffmpegExec, analyzeEventsFn, transcribeFn, acquire = acquirePart, watchFlowFn = runVideoWatchFlow } = {}) {
   const stateFiles = {
     watchHistory: path.join(paths.biliDir, 'watch-history.json'),
     scores: path.join(paths.biliDir, 'scores.json'),
@@ -87,6 +219,15 @@ export function createBiliTool({ paths, getConfig, qqToolExec, memoryService, so
     if (cfg.bili?.enabled === false) {
       throw new Error('B站通道已被控制台关闭');
     }
+    // QQ 分享卡片的临时引用：只解析到本次调用的局部 resolvedUrl（带当前会话上下文）；不写回 args，审批/日志只看到原引用。
+    const inputUrl = args && typeof args.url === 'string' ? args.url : '';
+    let resolvedUrl = inputUrl;
+    if (inputUrl && isShareCardRef(inputUrl)) {
+      const resolvedCard = resolveShareCardInput(inputUrl, { roleKey: shareCardRoleKey(paths, cfg), context: ctx });
+      resolvedUrl = resolvedCard.url;
+    }
+    const targetArgs = resolvedUrl && resolvedUrl !== inputUrl ? { ...args, url: resolvedUrl } : args;
+    const roleKey = biliRoleKey({ biliDir: paths.biliDir, role: '', cfg });
     const act = String(args.action || '').trim().toLowerCase();
     if (BILI_WRITE_ACTIONS.has(act) && ctx && ctx.isOwner === false && !ctx.autonomySelf) {
       if (BILI_APPROVAL_ACTIONS.has(act) && approvalsStore && approvalsStore.isEnabled()) {
@@ -230,15 +371,12 @@ export function createBiliTool({ paths, getConfig, qqToolExec, memoryService, so
     }
 
     if (act === 'debrief' || act === 'link') {
-      let bvid = extractBvid(args.bvid || args.url || '');
-      if (!bvid && args.url && /b23\.tv/i.test(String(args.url))) {
-        const hopped = await safeFetch(args.url, 4096);
-        bvid = extractBvid(hopped.url || hopped.body);
-      }
-      if (!bvid) throw new Error('未找到有效的 BV 号');
-      const view = await fetchBiliView(bvid, { cookieHeader: cookie });
-      const aid = view.aid;
-      const cid = view.cid;
+      const target = await resolveBiliTarget(targetArgs, { cookieHeader: cookie, fetchViewFn, fetchShortLinkFn, role: roleKey, cfg, biliDir: paths.biliDir });
+      const { bvid, aid, view, cid, page, pageCount, part, startSec } = target;
+      const partTitle = target.partTitle || view.title || '';
+      const targetRole = target.roleKey || roleKey;
+      const partId = target.partId;
+      const chosenDuration = target.duration;
       const replyData = await biliGet(`https://api.bilibili.com/x/v2/reply/main?type=1&oid=${aid}&mode=3&ps=15`, { cookieHeader: cookie }).catch(() => null);
       const topComments = (replyData?.replies || []).slice(0, 8).map((r) => ({
         rpid: r.rpid_str || String(r.rpid),
@@ -248,11 +386,11 @@ export function createBiliTool({ paths, getConfig, qqToolExec, memoryService, so
         text: String(r.content?.message || '').slice(0, 160),
       }));
 
-      // 尝试拉取官方字幕摘要目录（无登录或无字幕时优雅降级，不报错阻断看视频）
+      // 尝试拉取目标分P的官方字幕摘要目录（无登录或无字幕时优雅降级，不报错阻断看视频）
       let subtitleOutline = [];
       let subtitleLan = '';
       try {
-        const subRes = await fetchAndCacheSubtitles({ bvid, aid, cid, cookieHeader: cookie, biliDir: paths.biliDir });
+        const subRes = await fetchSubsFn({ bvid, aid, cid, cookieHeader: cookie, biliDir: paths.biliDir, role: targetRole });
         if (subRes.body?.length) {
           subtitleOutline = buildSubtitleOutline(subRes.body, 300);
           subtitleLan = subRes.lan || '';
@@ -268,12 +406,7 @@ export function createBiliTool({ paths, getConfig, qqToolExec, memoryService, so
         } catch {}
       }
 
-      // 记录观看历史、今日图片池与见闻
-      const wh = readJson(stateFiles.watchHistory, { items: [] });
       const day = localDayKey();
-      wh.items = [{ bvid, aid, title: view.title, author: view.owner?.name || '', day, at: Date.now() }, ...(wh.items || []).filter((x) => x.bvid !== bvid)].slice(0, 300);
-      atomicWriteJson(stateFiles.watchHistory, wh);
-
       // 今日「刷过的视频」池：标题 + 封面（当天留、跨天自动清），控制台「今天刷了什么」页与发图都从这里取。
       const picUrl = view.pic ? (String(view.pic).startsWith('http') ? String(view.pic) : 'https:' + String(view.pic)) : '';
       let coverFile = '';
@@ -283,56 +416,70 @@ export function createBiliTool({ paths, getConfig, qqToolExec, memoryService, so
           coverFile = saveCover(paths, day, bvid, dl.buffer, dl.mime || 'image/jpeg');
         } catch {}
       }
-      upsertItem(paths, {
-        bvid,
-        title: view.title,
-        author: view.owner?.name || '',
-        cover: picUrl,
-        coverFile,
-        url: `https://www.bilibili.com/video/${bvid}`,
-        watchedAt: Date.now(),
-      }, { day });
+      recordBiliWatch(paths, act, { bvid, aid, cid, page, part, partTitle, partId, roleKey: targetRole, cacheVersion: BILI_CACHE_VERSION, title: partTitle, videoTitle: view.title || '', author: view.owner?.name, cover: picUrl, coverFile });
 
       memoryService?.insertZoneNote({
         zone: 'bili',
         day,
-        text: `看了 B站视频 ${bvid}「${view.title}」（UP：${view.owner?.name || '未知'}）`,
-        items: [{ bvid, title: view.title }],
+        text: `看了 B站视频 ${bvid}「${view.title}」${page > 1 ? ` 第${page}P「${partTitle}」` : ''}（UP：${view.owner?.name || '未知'}）`,
+        items: [{ bvid, ...(cid ? { cid: String(cid) } : {}), page, title: view.title, ...(page > 1 ? { partTitle } : {}) }],
       });
 
+      const targetLabel = `bvid="${bvid}", cid="${cid}"` + (page > 1 ? `, p=${page}` : '');
       return {
         bvid,
         aid,
         cid,
-        title: view.title,
+        page,
+        pageCount,
+        part: part || '',
+        partTitle,
+        partId,
+        videoTitle: view.title || '',
+        roleKey: targetRole,
+        cacheVersion: BILI_CACHE_VERSION,
+        startSec,
+        title: partTitle,
         author: view.owner?.name || '',
         mid: view.owner?.mid || '',
-        duration: view.duration,
+        duration: chosenDuration,
         pubdate: view.pubdate,
         stat: { view: view.stat?.view, like: view.stat?.like, coin: view.stat?.coin, fav: view.stat?.favorite },
         desc: String(view.desc || '').slice(0, 400),
         subtitleLan,
         subtitleOutline,
         subtitleHint: subtitleOutline.length
-          ? `已缓存字幕（${subtitleLan}），追问文字调用 bili(action="find", bvid="${bvid}", query="...")；要看演示画面或多次追问可调用 bili(action="video_index", bvid="${bvid}")`
-          : `该视频无官方字幕或未登录；若需查看画面拼图可调用 bili(action="video_index", bvid="${bvid}")`,
+          ? `已缓存字幕（${subtitleLan}），追问文字调用 bili(action="find", ${targetLabel}, query="...")；要看演示画面或多次追问可调用 bili(action="video_index", ${targetLabel})；要看高清片段或识别拍门/脚步等非人声音效可调用 bili(action="video_clip", ${targetLabel}, startSec=${startSec}, durationSec=32)`
+          : `该视频无官方字幕或未登录；若需查看画面拼图可调用 bili(action="video_index", ${targetLabel})，或调 bili(action="video_clip", ${targetLabel}, startSec=${startSec}, durationSec=32) 看高清抽帧与识别音效`,
         topComments,
-        url: `https://www.bilibili.com/video/${bvid}`,
+        url: 'https://www.bilibili.com/video/' + bvid + (page > 1 ? '?p=' + page : '') + (startSec > 0 ? (page > 1 ? '&' : '?') + 't=' + startSec : ''),
         ...(visionImages.length ? { __visionImages: visionImages } : {}),
       };
     }
-
     if (act === 'subtitles' || act === 'find') {
-      const bvid = extractBvid(args.bvid || args.url || '');
-      if (!bvid) throw new Error(`${act} 需要有效 bvid`);
-      const view = await fetchBiliView(bvid, { cookieHeader: cookie });
-      const subRes = await fetchAndCacheSubtitles({ bvid, aid: view.aid, cid: view.cid, cookieHeader: cookie, biliDir: paths.biliDir });
+      const target = await resolveBiliTarget(targetArgs, { cookieHeader: cookie, fetchViewFn, fetchShortLinkFn, role: roleKey, cfg, biliDir: paths.biliDir });
+      const { bvid, aid, view, cid, page, pageCount, part, startSec } = target;
+      const partTitle = target.partTitle || view.title || '';
+      const targetRole = target.roleKey || roleKey;
+      const partId = target.partId;
+      const subRes = await fetchSubsFn({ bvid, aid, cid, cookieHeader: cookie, biliDir: paths.biliDir, role: targetRole });
       if (!subRes.body?.length) {
-        return { bvid, found: false, note: '该视频没有官方/AI字幕（或需要登录 B站凭据后获取）' };
+        return { bvid, cid, page, pageCount, part: part || '', partTitle, partId, videoTitle: view.title || '', roleKey: targetRole, cacheVersion: BILI_CACHE_VERSION, startSec, found: false, note: '该视频没有官方/AI字幕（或需要登录 B站凭据后获取）' };
       }
+      recordBiliWatch(paths, act, { bvid, aid, cid, page, part, partTitle, partId, roleKey: targetRole, cacheVersion: BILI_CACHE_VERSION, title: partTitle, videoTitle: view.title || '', author: view.owner?.name, cover: view.pic });
       if (act === 'subtitles') {
         return {
           bvid,
+          cid,
+          page,
+          pageCount,
+          part: part || '',
+          partTitle,
+          partId,
+          videoTitle: view.title || '',
+          roleKey: targetRole,
+          cacheVersion: BILI_CACHE_VERSION,
+          startSec,
           found: true,
           lan: subRes.lan,
           srtPath: subRes.srtPath || '',
@@ -348,36 +495,86 @@ export function createBiliTool({ paths, getConfig, qqToolExec, memoryService, so
       });
       return {
         bvid,
+        cid,
+        page,
+        pageCount,
+        part: part || '',
+        partTitle,
+        partId,
+        videoTitle: view.title || '',
+        roleKey: targetRole,
+        cacheVersion: BILI_CACHE_VERSION,
+        startSec,
         lan: subRes.lan,
         hits,
         outline: hits.length ? undefined : buildSubtitleOutline(subRes.body, 300),
       };
     }
-
     if (act === 'video_index') {
-      const bvid = extractBvid(args.bvid || args.url || '');
-      if (!bvid) throw new Error('video_index 需要有效 bvid');
-      return await buildBiliVideoIndex({
-        bvid,
-        cookieHeader: cookie,
-        biliDir: paths.biliDir,
+      const target = await resolveBiliTarget(targetArgs, { cookieHeader: cookie, fetchViewFn, fetchShortLinkFn, role: roleKey, cfg, biliDir: paths.biliDir });
+      const built = await buildBiliVideoIndex({
+        bvid: target.bvid, cid: target.cid, page: target.page, role: target.roleKey, cfg, view: target.view,
+        cookieHeader: cookie, biliDir: paths.biliDir,
         refresh: args.refresh === true || args.force === true,
+        timeline: args.timeline === true || cfg?.videoTimeline?.enabled === true,
+        fetchViewFn, fetchSubsFn, biliGetFn, fetchBufferFn,
       });
+      return recordBiliWatch(paths, act, built);
     }
 
     if (act === 'video_query') {
-      const bvid = extractBvid(args.bvid || args.url || '');
-      if (!bvid) throw new Error('video_query 需要有效 bvid');
-      return queryBiliVideoIndex({
-        bvid,
-        biliDir: paths.biliDir,
-        query: args.query || args.q || '',
-        atSec: args.atSec,
-        mode: args.mode || 'auto',
-        limit: Number(args.limit) || 3,
-      });
+      const hasQueryTarget = Boolean(String(targetArgs.url || '').trim() || args.p != null || args.page != null || args.cid != null || args.startSec != null || args.t != null);
+      const wantTimeline = args.timeline === true || cfg?.videoTimeline?.enabled === true || normalizeBiliWatchLevel(args.detailLevel || args.timelineDetail) === 'detailed';
+      let result;
+      if (hasQueryTarget) {
+        const target = await resolveBiliTarget(targetArgs, { cookieHeader: cookie, fetchViewFn, fetchShortLinkFn, role: roleKey, cfg, biliDir: paths.biliDir });
+        result = queryBiliVideoIndex({
+          bvid: target.bvid, cid: target.cid, page: target.page, role: target.roleKey, cfg,
+          biliDir: paths.biliDir,
+          query: args.query || args.q || '',
+          atSec: args.atSec,
+          mode: args.mode || 'auto',
+          limit: Number(args.limit) || 3,
+          timeline: wantTimeline,
+          detailLevel: args.detailLevel || args.timelineDetail || 'fast',
+        });
+        if (target.startSec > 0) result.startSec = target.startSec;
+      } else {
+        const bvid = extractBvid(args.bvid || '');
+        if (!bvid) throw new Error('video_query 需要有效 bvid');
+        result = queryBiliVideoIndex({
+          bvid, biliDir: paths.biliDir, role: roleKey, cfg,
+          query: args.query || args.q || '',
+          atSec: args.atSec,
+          mode: args.mode || 'auto',
+          limit: Number(args.limit) || 3,
+          timeline: wantTimeline,
+          detailLevel: args.detailLevel || args.timelineDetail || 'fast',
+        });
+      }
+      if (wantTimeline) await attachBiliWatchFlowToQuery(result, args, { paths, cfg, roleKey, watchFlowFn, acquire, cookie, fetchPlayStreamsFn });
+      return recordBiliWatch(paths, act, result);
     }
 
+    if (act === 'video_clip') {
+      const target = await resolveBiliTarget(targetArgs, { cookieHeader: cookie, fetchViewFn, fetchShortLinkFn, includeAtSec: true, role: roleKey, cfg, biliDir: paths.biliDir });
+      const clip = await extractBiliVideoClip({
+        bvid: target.bvid, cid: target.cid, page: target.page, role: target.roleKey, view: target.view,
+        cookieHeader: cookie,
+        biliDir: paths.biliDir,
+        cfg,
+        startSec: target.startSec,
+        durationSec: args.durationSec ?? 32,
+        withFrames: args.withFrames !== false,
+        withAudio: args.withAudio !== false,
+        withAsr: args.withAsr === true,
+        maxFrames: args.maxFrames ?? 4,
+        prompt: String(args.prompt || ''),
+        timeline: args.timeline === true || cfg?.videoTimeline?.enabled === true,
+        fetchViewFn, fetchSubsFn, fetchPlayStreamsFn, ffmpegExec, analyzeEventsFn, transcribeFn,
+      });
+      return recordBiliWatch(paths, act, clip);
+    }
     if (act === 'comments') {
       const bvid = extractBvid(args.bvid || '');
       let oid = Number(args.oid) || 0;
@@ -549,7 +746,7 @@ export function createBiliTool({ paths, getConfig, qqToolExec, memoryService, so
       // 自己拼 structmsg 会被 QQ 判「发送者版本过低」；card:false 可强制只发文本。
       if (args.card !== false) {
         try {
-          const view = await fetchBiliView(bvid, { cookieHeader: cookie });
+          const view = await fetchViewFn(bvid, { cookieHeader: cookie });
           const pic = view.pic ? (String(view.pic).startsWith('http') ? String(view.pic) : 'https:' + String(view.pic)) : '';
           const content = [note, view.owner?.name ? 'UP：' + view.owner.name : ''].filter(Boolean).join(' · ').slice(0, 120);
           await qqToolExec({

@@ -1,0 +1,22 @@
+{
+  "pythonExe": "data/state/audio-worker/venv/Scripts/python.exe",
+  "ffmpegBin": "ffmpeg",
+  "cedModelDir": "data/state/audio-worker/models/ced-base",
+  "captionModelDir": "data/state/audio-worker/models/midashenglm-0.6b-fp32",
+  "hfCacheDir": "data/state/audio-worker/hf-cache",
+  "captionDtype": "float32",
+  "captionChunkSec": 10.0,
+  "torchThreads": 6,
+  "maxDurationSec": 60,
+  "sed": {
+    "windowSec": 2.0,
+    "stepSec": 0.5,
+    "batchSize": 8,
+    "suspectedThreshold": 0.15,
+    "mediumThreshold": 0.25,
+    "highThreshold": 0.35,
+    "maxEvents": 15
+  },
+  "rvcCheckUrl": "http://127.0.0.1:8791/health",
+  "rvcWaitTimeoutMs": 20000
+}

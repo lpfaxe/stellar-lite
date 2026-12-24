@@ -3,9 +3,9 @@ import net from 'node:net';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { atomicWriteJson } from '../core/config.js';
+import { resolveInstanceCookieName, resolveInstanceIdentity } from '../core/instances/registry.js';
 import { sendHtml, sendJson, readJsonBody } from './http-util.js';
 
-const COOKIE_NAME = 'sl_sess';
 const PASSPHRASE_RE = /^[A-Za-z0-9._-]{8,64}$/;
 const CODE_LOCK_WINDOW_MS = 10 * 60 * 1000;
 const CODE_LOCK_MAX_IP = 8;
@@ -98,14 +98,17 @@ export function crossSite(req) {
   return '';
 }
 
-function renderLoginHtml(errMsg = '') {
-  const safeErr = String(errMsg || '').replace(/[<>&"]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;' }[c]));
+function renderLoginHtml(errMsg = '', identity = {}) {
+  const esc = (s) => String(s || '').replace(/[<>&"]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;' }[c]));
+  const safeErr = esc(errMsg);
+  const selfName = esc(identity?.selfName || 'Stellar Lite');
+  const accent = /^#[0-9a-fA-F]{6}$/.test(String(identity?.accent || '')) ? String(identity.accent) : '#3694e0';
   return `<!doctype html>
 <html lang="zh-Hans">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>Stellar Lite 控制台 · 验证口令</title>
+<title>${selfName} · Stellar Lite 控制台 · 验证口令</title>
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/login.css">
 </head>
@@ -119,12 +122,12 @@ function renderLoginHtml(errMsg = '') {
           <rect x="0.75" y="0.75" width="62.5" height="62.5" rx="13.25" stroke="#eceff4" stroke-opacity="0.14" stroke-width="1.5"/>
           <circle cx="32" cy="32" r="18" stroke="#eceff4" stroke-opacity="0.24" stroke-width="1.5"/>
           <circle cx="32" cy="32" r="5" fill="#eceff4"/>
-          <circle cx="44.7" cy="19.3" r="3.5" fill="#3694e0"/>
+          <circle cx="44.7" cy="19.3" r="3.5" fill="${accent}"/>
         </svg>
       </div>
       <div>
         <h1>Stellar Lite</h1>
-        <p>Cetus 云端值守控制台</p>
+        <p>${selfName} 控制台</p>
       </div>
     </div>
     ${safeErr ? `<div class="login-err" role="alert">${safeErr}</div>` : ''}
@@ -156,8 +159,45 @@ export class ConsoleAuth {
     this.consoleTokenFile = path.join(paths.stateDir, 'console-token');
     this.attempts = new Map();
     this.globalAttempts = [];
+    this._fileCache = new Map();
+    this._cookieName = resolveInstanceCookieName(this.getConfig ? this.getConfig() : {});
     this.passphrase = this._initPassphrase();
     this.consoleToken = this._initConsoleToken();
+  }
+
+  _readCachedJson(filePath, fallback) {
+    let st;
+    try {
+      st = fs.statSync(filePath);
+    } catch {
+      this._fileCache.delete(filePath);
+      return Array.isArray(fallback) ? [...fallback] : { ...fallback };
+    }
+    const hit = this._fileCache.get(filePath);
+    if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
+      return Array.isArray(hit.value) ? [...hit.value] : { ...hit.value };
+    }
+    try {
+      const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      const val = Array.isArray(fallback)
+        ? (Array.isArray(parsed) ? parsed : [])
+        : (parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {});
+      this._fileCache.set(filePath, { mtimeMs: st.mtimeMs, size: st.size, value: val });
+      return Array.isArray(val) ? [...val] : { ...val };
+    } catch {
+      this._fileCache.delete(filePath);
+      return Array.isArray(fallback) ? [...fallback] : { ...fallback };
+    }
+  }
+
+  _refreshFileCache(filePath, value) {
+    try {
+      const st = fs.statSync(filePath);
+      const clone = Array.isArray(value) ? [...value] : { ...value };
+      this._fileCache.set(filePath, { mtimeMs: st.mtimeMs, size: st.size, value: clone });
+    } catch {
+      this._fileCache.delete(filePath);
+    }
   }
 
   _initPassphrase() {
@@ -191,8 +231,7 @@ export class ConsoleAuth {
   }
 
   _loadSessions() {
-    if (!fs.existsSync(this.sessionsFile)) return {};
-    try { return JSON.parse(fs.readFileSync(this.sessionsFile, 'utf8')) || {}; } catch { return {}; }
+    return this._readCachedJson(this.sessionsFile, {});
   }
 
   _saveSessions(map) {
@@ -202,11 +241,11 @@ export class ConsoleAuth {
       if (v && v.expiresAt > now) clean[k] = v;
     }
     atomicWriteJson(this.sessionsFile, clean);
+    this._refreshFileCache(this.sessionsFile, clean);
   }
 
   _loadCodes() {
-    if (!fs.existsSync(this.codesFile)) return {};
-    try { return JSON.parse(fs.readFileSync(this.codesFile, 'utf8')) || {}; } catch { return {}; }
+    return this._readCachedJson(this.codesFile, {});
   }
 
   _saveCodes(map) {
@@ -216,6 +255,7 @@ export class ConsoleAuth {
       if (v && v.expiresAt > now) clean[k] = v;
     }
     atomicWriteJson(this.codesFile, clean);
+    this._refreshFileCache(this.codesFile, clean);
   }
 
   _pruneAttempts(now = Date.now()) {
@@ -248,8 +288,16 @@ export class ConsoleAuth {
     return list.length >= CODE_LOCK_MAX_IP || this.globalAttempts.length >= CODE_LOCK_MAX_GLOBAL;
   }
 
+  cookieName() {
+    return this._cookieName || 'sl_sess';
+  }
+
+  _identity() {
+    return resolveInstanceIdentity(this.getConfig ? this.getConfig() : {}, this.paths);
+  }
+
   isAuthed(req) {
-    const sid = parseCookies(req)[COOKIE_NAME];
+    const sid = parseCookies(req)[this.cookieName()];
     if (!sid) return false;
     const map = this._loadSessions();
     const rec = map[sid];
@@ -262,7 +310,8 @@ export class ConsoleAuth {
     map[sid] = { ip, createdAt: Date.now(), expiresAt: Date.now() + 7 * 24 * 3600 * 1000 };
     this._saveSessions(map);
     const secureAttr = isSecureRequest(req) ? '; Secure' : '';
-    res.setHeader('Set-Cookie', `${COOKIE_NAME}=${sid}; Path=/; HttpOnly; SameSite=Lax${secureAttr}; Max-Age=${7 * 24 * 3600}`);
+    const cookieName = this.cookieName();
+    res.setHeader('Set-Cookie', `${cookieName}=${sid}; Path=/; HttpOnly; SameSite=Lax${secureAttr}; Max-Age=${7 * 24 * 3600}`);
     return sid;
   }
 
@@ -295,24 +344,20 @@ export class ConsoleAuth {
 
   isRemoteWriteAllowed(ip) {
     if (isLoopbackIp(ip)) return true;
-    if (!fs.existsSync(this.remoteAllowFile)) return false;
-    try {
-      const list = JSON.parse(fs.readFileSync(this.remoteAllowFile, 'utf8'));
-      return Array.isArray(list) && list.some((prefix) => matchIpPrefix(ip, prefix));
-    } catch {
-      return false;
-    }
+    const list = this.readRemoteAllow();
+    return Array.isArray(list) && list.some((prefix) => matchIpPrefix(ip, prefix));
   }
 
   readRemoteAllow() {
-    if (!fs.existsSync(this.remoteAllowFile)) return [];
-    try { return JSON.parse(fs.readFileSync(this.remoteAllowFile, 'utf8')) || []; } catch { return []; }
+    return this._readCachedJson(this.remoteAllowFile, []);
   }
 
   saveRemoteAllow(prefixes) {
-    atomicWriteJson(this.remoteAllowFile, [...new Set((prefixes || []).map(String).filter(Boolean))], {
+    const clean = [...new Set((prefixes || []).map(String).filter(Boolean))];
+    atomicWriteJson(this.remoteAllowFile, clean, {
       backupsDir: this.paths.editBackupsDir,
     });
+    this._refreshFileCache(this.remoteAllowFile, clean);
   }
 
   addRemoteAllow(prefix) {
@@ -324,7 +369,8 @@ export class ConsoleAuth {
   }
 
   listSessions(currentReq = null) {
-    const currentSid = currentReq ? (parseCookies(currentReq)[COOKIE_NAME] || '') : '';
+    const cookieName = this.cookieName();
+    const currentSid = currentReq ? (parseCookies(currentReq)[cookieName] || '') : '';
     const map = this._loadSessions();
     return Object.entries(map)
       .map(([sid, rec]) => ({
@@ -338,7 +384,8 @@ export class ConsoleAuth {
   }
 
   revokeSessions({ idPrefix = '', allOthers = false, currentReq = null } = {}) {
-    const currentSid = currentReq ? (parseCookies(currentReq)[COOKIE_NAME] || '') : '';
+    const cookieName = this.cookieName();
+    const currentSid = currentReq ? (parseCookies(currentReq)[cookieName] || '') : '';
     const map = this._loadSessions();
     let removed = 0;
     for (const sid of Object.keys(map)) {
@@ -375,24 +422,26 @@ export class ConsoleAuth {
   }
 
   handleLogout(req, res) {
-    const sid = parseCookies(req)[COOKIE_NAME];
+    const cookieName = this.cookieName();
+    const sid = parseCookies(req)[cookieName];
     if (sid) {
       const map = this._loadSessions();
       delete map[sid];
       this._saveSessions(map);
     }
     const secureAttr = isSecureRequest(req) ? '; Secure' : '';
-    res.setHeader('Set-Cookie', `${COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax${secureAttr}; Max-Age=0`);
+    res.setHeader('Set-Cookie', `${cookieName}=; Path=/; HttpOnly; SameSite=Lax${secureAttr}; Max-Age=0`);
     return sendJson(res, 200, { ok: true });
   }
 
   gate(req, res, url) {
     const ip = clientIp(req);
+    const identity = this._identity();
     // 一次性登录码兑换
     const oneTime = url.searchParams.get('code');
     if (oneTime !== null) {
       if (this._isLocked(ip)) {
-        sendHtml(res, 429, renderLoginHtml('登录尝试过于频繁，请稍后再试'));
+        sendHtml(res, 429, renderLoginHtml('登录尝试过于频繁，请稍后再试', identity));
         return false;
       }
       if (this.consumeOneTimeCode(oneTime)) {
@@ -404,7 +453,7 @@ export class ConsoleAuth {
       }
       this._recordFailAndCheckLock(ip);
       this.logger?.audit('auth.code.fail', { ip });
-      sendHtml(res, 401, renderLoginHtml('一次性登录码无效或已过期'));
+      sendHtml(res, 401, renderLoginHtml('一次性登录码无效或已过期', identity));
       return false;
     }
 
@@ -414,7 +463,7 @@ export class ConsoleAuth {
       sendJson(res, 401, { ok: false, code: 'unauthorized', message: '请先登录控制台' });
       return false;
     }
-    sendHtml(res, 401, renderLoginHtml());
+    sendHtml(res, 401, renderLoginHtml('', identity));
     return false;
   }
 

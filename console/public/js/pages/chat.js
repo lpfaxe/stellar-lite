@@ -8,7 +8,7 @@ const STARTERS = [
   '最近记忆库里记了哪些有意思的事？',
 ];
 
-function renderBubbles(box, messages = []) {
+function renderBubbles(box, messages = [], avatarChar = 'A') {
   const list = messages.filter((m) => m.role === 'user' || m.role === 'assistant');
   if (!list.length) {
     box.innerHTML = '<div class="chat-empty"><p class="muted">还没有对话记录。可以直接发一句问候，或点击下方快捷问题。</p></div>';
@@ -22,7 +22,7 @@ function renderBubbles(box, messages = []) {
       : '';
     return `
       <div class="chat-row ${mine ? 'is-user' : 'is-ai'}">
-        <div class="chat-avatar">${mine ? '我' : 'C'}</div>
+        <div class="chat-avatar">${mine ? '我' : esc(avatarChar)}</div>
         <div class="chat-bubble">
           ${calls}
           <div class="chat-text">${esc(raw)}</div>
@@ -32,7 +32,9 @@ function renderBubbles(box, messages = []) {
   box.scrollTop = box.scrollHeight;
 }
 
-export async function renderChat(host, { refreshStatusBar }) {
+export async function renderChat(host, { refreshStatusBar, getIdentity }) {
+  const selfName = getIdentity?.()?.selfName || 'AI';
+  const avatarChar = String(selfName).trim().slice(0, 1).toUpperCase() || 'A';
   let activeKey = 'console:chat';
   try {
     activeKey = sessionStorage.getItem('sl_chat_sess') || 'console:chat';
@@ -45,7 +47,7 @@ export async function renderChat(host, { refreshStatusBar }) {
     <section class="card chat-shell">
       <div class="card-head">
         <div>
-          <h3>和 Cetus 对话</h3>
+          <h3>和 ${esc(selfName)} 对话</h3>
           <small class="muted">不会向真实 QQ 发送消息；支持随时问记忆、查资料、看 B站视频</small>
         </div>
         <div class="row">
@@ -64,7 +66,7 @@ export async function renderChat(host, { refreshStatusBar }) {
       </div>
 
       <div class="chat-composer">
-        <textarea id="uChatInput" rows="2" placeholder="输入想对 Cetus 说的话…（Enter 发送，Shift+Enter 换行）"></textarea>
+        <textarea id="uChatInput" rows="2" placeholder="输入想对 ${esc(selfName)} 说的话…（Enter 发送，Shift+Enter 换行）"></textarea>
         <button id="uChatSend" class="btn" type="button">发送</button>
       </div>
     </section>`;
@@ -72,7 +74,7 @@ export async function renderChat(host, { refreshStatusBar }) {
   const box = document.getElementById('uChatBox');
   const input = document.getElementById('uChatInput');
   const sendBtn = document.getElementById('uChatSend');
-  renderBubbles(box, messages);
+  renderBubbles(box, messages, avatarChar);
 
   let sending = false;
   async function sendText(rawText) {
@@ -94,16 +96,98 @@ export async function renderChat(host, { refreshStatusBar }) {
 
     const typingRow = document.createElement('div');
     typingRow.className = 'chat-row is-ai';
-    typingRow.innerHTML = `<div class="chat-avatar">C</div><div class="chat-bubble"><div class="typing-dots" aria-label="思考中"><span></span><span></span><span></span></div></div>`;
+    typingRow.innerHTML = `<div class="chat-avatar">${esc(avatarChar)}</div><div class="chat-bubble"><div class="chat-tools" style="display:none"></div><div class="chat-text"><div class="typing-dots" aria-label="思考中"><span></span><span></span><span></span></div></div></div>`;
     box.appendChild(typingRow);
     box.scrollTop = box.scrollHeight;
 
+    const liveToolsEl = typingRow.querySelector('.chat-tools');
+    const liveTextEl = typingRow.querySelector('.chat-text');
+    let streamedText = '';
+    const activeTools = [];
+
+    const renderLiveTools = () => {
+      if (!liveToolsEl) return;
+      if (!activeTools.length) {
+        liveToolsEl.style.display = 'none';
+        return;
+      }
+      liveToolsEl.style.display = '';
+      liveToolsEl.innerHTML = `调用：${activeTools.map((t) => `<span>${esc(t)}</span>`).join('')}`;
+    };
+
     try {
-      const r = await api.post('/api/brain/chat', { sessionKey: activeKey, message: text });
+      const resp = await fetch('/api/brain/chat/stream', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ sessionKey: activeKey, message: text }),
+      });
+      if (resp.status === 401) {
+        window.location.reload();
+        throw new Error('登录状态已过期');
+      }
+      if (!resp.ok || !resp.body) {
+        let errMsg = `HTTP ${resp.status}`;
+        try {
+          const j = await resp.json();
+          errMsg = j?.message || j?.error || errMsg;
+        } catch {}
+        throw new Error(errMsg);
+      }
+
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let buf = '';
+      let donePayload = null;
+      let streamError = '';
+
+      const handleEvent = (evName, rawData) => {
+        let data = {};
+        try { data = JSON.parse(rawData); } catch {}
+        if (evName === 'delta' && data.text) {
+          streamedText += data.text;
+          if (liveTextEl) liveTextEl.textContent = streamedText;
+          box.scrollTop = box.scrollHeight;
+        } else if (evName === 'tool_start') {
+          const label = data.action ? `${data.tool}.${data.action}` : (data.tool || 'tool');
+          activeTools.push(label);
+          renderLiveTools();
+          box.scrollTop = box.scrollHeight;
+        } else if (evName === 'done') {
+          donePayload = data;
+        } else if (evName === 'error') {
+          streamError = data.message || '流式对话失败';
+        }
+      };
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        let sep = buf.indexOf('\n\n');
+        while (sep >= 0) {
+          const block = buf.slice(0, sep);
+          buf = buf.slice(sep + 2);
+          let evName = 'message';
+          const dataLines = [];
+          for (const rawLine of block.split('\n')) {
+            const line = rawLine.replace(/\r$/, '');
+            if (line.startsWith('event:')) evName = line.slice(6).trim();
+            else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
+          }
+          if (dataLines.length) handleEvent(evName, dataLines.join('\n'));
+          sep = buf.indexOf('\n\n');
+        }
+      }
+      if (streamError) throw new Error(streamError);
       typingRow.remove();
       const refreshed = await api.get(`/api/brain/session?key=${encodeURIComponent(activeKey)}`);
-      renderBubbles(box, refreshed.session?.messages || []);
-      if (r.costCny) toast(`本轮 ¥${Number(r.costCny).toFixed(4)} · 用时 ${r.durationMs || 0}ms`);
+      renderBubbles(box, refreshed.session?.messages || [], avatarChar);
+      if (donePayload?.blocked && donePayload?.reason) {
+        toast(donePayload.reason, true);
+      } else if (donePayload?.costCny) {
+        toast(`本轮 ¥${Number(donePayload.costCny).toFixed(4)} · 用时 ${donePayload.durationMs || 0}ms`);
+      }
       await refreshStatusBar();
     } catch (err) {
       typingRow.remove();
